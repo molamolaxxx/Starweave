@@ -6,7 +6,7 @@ import java.nio.charset.StandardCharsets;
 
 /** Versioned, length-prefixed UTF-8 frames. Never logs payloads or model credentials. */
 public final class Wire {
-    public static final int VERSION = 1, MAX_FRAME = 32 * 1024 * 1024;
+    public static final int VERSION = 1, MAX_FRAME = 48 * 1024 * 1024;
     private Wire() { }
     public static JsonObject frame(String type, String runtimeId) {
         JsonObject o = new JsonObject(); o.addProperty("type", type);

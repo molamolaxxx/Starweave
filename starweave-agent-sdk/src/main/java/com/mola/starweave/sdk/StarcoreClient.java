@@ -257,7 +257,7 @@ public final class StarcoreClient implements AutoCloseable {
         String id = UUID.randomUUID().toString(); CompletableFuture<JsonObject> future = new CompletableFuture<>(); sessionRequests.put(id, future);
         try {
             request.addProperty("type", "sessions_request"); request.addProperty("requestId", id); connection.send(request);
-            return future.get(25, TimeUnit.SECONDS);
+            return future.get(90, TimeUnit.SECONDS);
         } catch (Exception e) {
             if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             // A timed-out request may still be committing: fence it before retrying on another connection.

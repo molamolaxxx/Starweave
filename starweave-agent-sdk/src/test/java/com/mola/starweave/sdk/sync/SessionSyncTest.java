@@ -93,6 +93,18 @@ public class SessionSyncTest {
         try { authority.exchange(request); fail(); } catch (IOException expected) { }
         assertFalse(Files.exists(central.resolve("one.json")));
     }
+    @Test public void accepts32MiBSnapshotIncludingBase64WireOverhead() throws Exception {
+        byte[] header = snapshot("large", "boundary");
+        byte[] bytes = java.util.Arrays.copyOf(header, 32 * 1024 * 1024);
+        java.util.Arrays.fill(bytes, header.length, bytes.length, (byte) ' ');
+        SessionSnapshots.validate("large", bytes);
+        JsonObject frame = com.mola.starweave.sdk.Wire.frame("sessions_request", null);
+        SessionSnapshots.content(frame, bytes);
+        assertArrayEquals(bytes, SessionSnapshots.decode(frame));
+        assertTrue(frame.toString().getBytes(StandardCharsets.UTF_8).length < com.mola.starweave.sdk.Wire.MAX_FRAME);
+        SessionSnapshots.write(local("large"), bytes);
+        assertArrayEquals(bytes, SessionSnapshots.read(local("large")));
+    }
     @Test public void rejectsSymlinkAndOversizedSnapshot() throws Exception {
         Path outside = temp.newFile("outside").toPath(); Files.createDirectories(data.resolve("java-sessions"));
         Files.createSymbolicLink(local("link"), outside);

@@ -96,6 +96,38 @@ test('real Pi stream executes tools, emits ACP updates, isolates memory, cancels
   assert.equal(coordinator.active, null);
 });
 
+test('one prompt executes more than 100 tools and ends normally', { timeout: 30000 }, async t => {
+  let requests = 0, toolRuns = 0, permissions = 0;
+  const server = http.createServer(async (req, res) => {
+    for await (const chunk of req) { /* drain the model request */ }
+    requests++;
+    if (requests <= 101) sse(res, { tool_calls: [{ index: 0, id: `tabs-${requests}`, type: 'function', function: { name: 'list_tabs', arguments: '{}' } }] }, 'tool_calls');
+    else sse(res, { content: 'long task completed' });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  let runtime;
+  runtime = new BrowserRuntime({ id: 'long-task',
+    config: { baseUrl: `http://127.0.0.1:${server.address().port}`, model: 'browser-model', apiKey: 'test-key', contextWindow: 100000, maxTokens: 1000 },
+    store: new SessionStore(crypto.randomUUID(), indexedDB), snapshots: { queue: () => {} },
+    hostTools: async () => ({ tools: [], cwd: '/workspace', executionNode: 'test', os: 'Linux', shell: '/bin/sh' }),
+    browser: { release: async () => {}, tools: () => [{ name: 'list_tabs', label: 'list_tabs', description: 'List tabs', parameters: { type: 'object', properties: {} }, execute: async () => { toolRuns++; return { content: [{ type: 'text', text: '[]' }] }; } }] },
+    coordinator: { active: null, sessions: new Set() },
+    send: msg => {
+      if (msg.method === 'session/request_permission') {
+        permissions++;
+        queueMicrotask(() => runtime.handle({ id: msg.id, result: { outcome: { outcome: 'selected', optionId: 'allow_once' } } }));
+      }
+    }
+  });
+  t.after(() => runtime.close());
+  const { sessionId } = await runtime.request('session/new', { cwd: '/workspace' });
+  assert.equal((await runtime.request('session/prompt', { sessionId, prompt: [{ type: 'text', text: 'Complete the long task' }] })).stopReason, 'end_turn');
+  assert.equal(toolRuns, 101);
+  assert.equal(permissions, 101);
+  assert.equal(requests, 102);
+});
+
 test('cancel stops waiting for a non-resolving Chrome command without retrying it', async () => {
   let commands = 0;
   const api = { debugger: { attach: async () => {}, sendCommand: () => { commands++; return new Promise(() => {}); } } };

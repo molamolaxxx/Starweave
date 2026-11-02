@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Starweave 浏览器星核",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "连接 Starweave，在当前浏览器运行星核智能体。",
   "minimum_chrome_version": "125",
   "permissions": [

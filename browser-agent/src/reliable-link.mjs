@@ -36,7 +36,7 @@ export class ReliableLink {
   send(payload) {
     const text = JSON.stringify({ type: 'resume_frame', seq: this.sent + 1, payload });
     const bytes = new TextEncoder().encode(text).length;
-    if (bytes > 32 * 1024 * 1024 || this.bytes + bytes > 64 * 1024 * 1024 || this.pending.size >= 8192) throw new Error('续连消息缓存超过上限');
+    if (bytes > 48 * 1024 * 1024 || this.bytes + bytes > 64 * 1024 * 1024 || this.pending.size >= 8192) throw new Error('续连消息缓存超过上限');
     this.sent++; this.pending.set(this.sent, text); this.bytes += bytes;
     this.flush();
   }

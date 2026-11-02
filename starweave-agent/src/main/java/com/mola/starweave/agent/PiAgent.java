@@ -100,7 +100,7 @@ final class PiAgent implements AutoCloseable {
             if (command.startsWith("/skill:")) content.add(Json.text(s.resources.expand(command)));
             s.add(Json.obj("role", "user", "content", content)); store.save(s.snapshot);
             boolean overflowRetried = false;
-            for (int round = 0; round < 100; round++) {
+            while (true) {
                 s.cancel.check();
                 if (estimated(s) >= config.contextWindow - reserve()) compact(s, "", "threshold");
                 OpenAiModel.Completion completion;
@@ -127,7 +127,6 @@ final class PiAgent implements AutoCloseable {
                 appendToolImages(s, calls);
                 store.save(s.snapshot); usage(s);
             }
-            throw new IOException("工具调用轮数达到上限（100），请继续发送消息");
         } catch (Exception e) {
             if (s.cancel.isCancelled()) return Json.obj("stopReason", "cancelled");
             throw e;

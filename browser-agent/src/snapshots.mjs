@@ -13,7 +13,7 @@ export class Snapshots {
     try {
       for (const [id, snapshot] of this.dirty) {
         const text = JSON.stringify(snapshot);
-        if (new TextEncoder().encode(text).length > 16 * 1024 * 1024) throw new Error('会话超过 16 MiB，无法备份');
+        if (new TextEncoder().encode(text).length > 32 * 1024 * 1024) throw new Error('会话超过 32 MiB，无法备份');
         const base = await this.store.access(`base-${id}`) || '';
         const hash = await sha256(text);
         const result = await this.request({ sessionId: id, base, hash, data: encode64(text) });

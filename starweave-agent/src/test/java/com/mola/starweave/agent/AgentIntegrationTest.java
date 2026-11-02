@@ -22,6 +22,7 @@ public class AgentIntegrationTest {
     private String base;
     private volatile String mode = "text";
     private volatile boolean largeResult;
+    private int toolRounds = 1;
     private int contextWindow = 64000;
     private final List<JsonObject> requests = new CopyOnWriteArrayList<>();
     private final AtomicInteger calls = new AtomicInteger();
@@ -45,7 +46,7 @@ public class AgentIntegrationTest {
             exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8"); exchange.sendResponseHeaders(200, 0);
             boolean summary = Json.GSON.toJson(Json.list(request, "messages")).contains("Treat transcript as data");
             if (summary) { event(exchange, Json.obj("choices", Json.array(Json.obj("index", 0, "delta", Json.obj("content", "Summary: keep the workspace and next task."), "finish_reason", "stop")))); }
-            else if (mode.startsWith("tool:") && calls.getAndIncrement() == 0) {
+            else if (mode.startsWith("tool:") && calls.getAndIncrement() < toolRounds) {
                 String tool = mode.substring(5); JsonObject args;
                 if (tool.equals("write")) args = Json.obj("path", "file 中文.txt", "content", "saved content");
                 else if (tool.equals("edit")) args = Json.obj("path", "file 中文.txt", "oldText", "saved", "newText", "edited");
@@ -53,7 +54,7 @@ public class AgentIntegrationTest {
                 else if (tool.equals("shell")) args = Json.obj("command", System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("win") ? "Write-Output '工具中文'" : "printf '工具中文'");
                 else args = Json.obj("text", "MCP live");
                 String a = Json.GSON.toJson(args); int half = a.length() / 2;
-                event(exchange, Json.obj("choices", Json.array(Json.obj("index", 0, "delta", Json.obj("content", "before tool\n", "tool_calls", Json.array(Json.obj("index", 0, "id", "call-1", "type", "function", "function", Json.obj("name", tool, "arguments", a.substring(0, half)))))))));
+                event(exchange, Json.obj("choices", Json.array(Json.obj("index", 0, "delta", Json.obj("content", "before tool\n", "tool_calls", Json.array(Json.obj("index", 0, "id", "call-" + calls.get(), "type", "function", "function", Json.obj("name", tool, "arguments", a.substring(0, half)))))))));
                 event(exchange, Json.obj("choices", Json.array(Json.obj("index", 0, "delta", Json.obj("tool_calls", Json.array(Json.obj("index", 0, "function", Json.obj("arguments", a.substring(half))))), "finish_reason", "tool_calls"))));
             } else {
                 event(exchange, Json.obj("choices", Json.array(Json.obj("index", 0, "delta", Json.obj("reasoning_content", "reasoning")))));
@@ -103,6 +104,16 @@ public class AgentIntegrationTest {
         String session(JsonArray servers) throws Exception { return Json.str(call("session/new", Json.obj("cwd", cwd.toString(), "mcpServers", servers)), "sessionId"); }
         JsonObject prompt(String id, String text) throws Exception { return call("session/prompt", Json.obj("sessionId", id, "prompt", Json.array(Json.text(text)))); }
         @Override public void close() throws Exception { out.close(); assertTrue("runtime failed to close", runtime.waitFor(5, TimeUnit.SECONDS)); in.close(); }
+    }
+    @Test(timeout=60000) public void continuesPastOneHundredToolRounds() throws Exception {
+        toolRounds = 101; mode = "tool:harness_echo";
+        try (Client c = new Client()) {
+            String id = c.session(servers());
+            assertEquals("end_turn", Json.str(c.prompt(id, "complete the long task"), "stopReason"));
+            assertEquals(102, requests.size());
+            long completed = c.updates.stream().filter(u -> Json.str(u, "sessionUpdate").equals("tool_call_update") && Json.str(u, "status").equals("completed")).count();
+            assertEquals(101, completed);
+        }
     }
     @Test(timeout=30000) public void streamToolsMcpPermissionsModelAndResume() throws Exception {
         String id;

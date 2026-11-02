@@ -16,7 +16,9 @@ public final class StreamAcpTransport implements AcpTransport {
     private final String id;
     private final AgentConnection connection;
     private final java.util.function.UnaryOperator<JsonObject> outgoing;
-    private final BlockingQueue<byte[]> incoming = new ArrayBlockingQueue<>(256);
+    private static final int INCOMING_CHUNK_BYTES = 8192;
+    private static final int INCOMING_CAPACITY_BYTES = 32 * 1024 * 1024;
+    private final BlockingQueue<byte[]> incoming = new ArrayBlockingQueue<>(INCOMING_CAPACITY_BYTES / INCOMING_CHUNK_BYTES);
     private final CountDownLatch exited = new CountDownLatch(1);
     private final AtomicBoolean closed = new AtomicBoolean();
     private final byte[] eof = new byte[0];
@@ -60,8 +62,8 @@ public final class StreamAcpTransport implements AcpTransport {
     public void accept(JsonObject message) throws IOException {
         if (closed.get()) return;
         byte[] bytes = (message.toString() + "\n").getBytes(StandardCharsets.UTF_8);
-        for (int off = 0; off < bytes.length; off += 8192) {
-            byte[] chunk = java.util.Arrays.copyOfRange(bytes, off, Math.min(bytes.length, off + 8192));
+        for (int off = 0; off < bytes.length; off += INCOMING_CHUNK_BYTES) {
+            byte[] chunk = java.util.Arrays.copyOfRange(bytes, off, Math.min(bytes.length, off + INCOMING_CHUNK_BYTES));
             if (!incoming.offer(chunk)) { fail("Remote ACP reader queue full"); throw new IOException("Remote ACP reader queue full"); }
         }
     }

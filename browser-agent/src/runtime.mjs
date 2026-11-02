@@ -107,13 +107,12 @@ export class BrowserRuntime {
         },
         beforeToolCall: async ({ toolCall }, signal) => {
           await this.connectionReady(signal);
-          if (++s.steps > 100) return { block: true, reason: '本轮工具调用达到 100 次，请用户继续后再执行' };
           // Preserve ACP permission policy; the plugin itself defaults to all tools enabled.
           const answer = await this.permission(id, toolCall, signal);
           return answer ? undefined : { block: true, reason: '操作未获授权' };
         }
       });
-      const s = { id, role, cwd: p.cwd, agent, mcp, history: repairMessages(snapshot?.history || []), busy: false, steps: 0, compactions: snapshot?.compactions || 0 };
+      const s = { id, role, cwd: p.cwd, agent, mcp, history: repairMessages(snapshot?.history || []), busy: false, compactions: snapshot?.compactions || 0 };
       agent.subscribe(async event => this.event(s, event));
       this.sessions.set(id, s); this.coordinator.sessions.add(id);
       await this.save(s);
@@ -176,7 +175,7 @@ export class BrowserRuntime {
   async prompt(s, blocks) {
     if (s.busy) throw new Error('会话正在执行');
     if (s.role === 'browser' && this.coordinator.active) throw new Error('浏览器正在执行其他任务，请稍后重试');
-    s.busy = true; s.steps = 0; if (s.role === 'browser') this.coordinator.active = s.id;
+    s.busy = true; if (s.role === 'browser') this.coordinator.active = s.id;
     try {
       const command = blocks.filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
       if (/^\/compact(?:\s|$)/.test(command)) { await this.compact(s, true); return { stopReason: 'end_turn' }; }
