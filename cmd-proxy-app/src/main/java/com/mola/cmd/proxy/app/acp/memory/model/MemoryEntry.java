@@ -17,7 +17,7 @@ public class MemoryEntry {
     private List<String> tags = new ArrayList<>();
     private String createdAt;
     private String updatedAt;
-    private String sourceSession;
+    private List<String> sessionRefs = new ArrayList<>(); // MCP session_ref，仅存于明细
     private String lastAccessedAt;
     private int accessCount;
     private List<String> relatedSkills = new ArrayList<>();
@@ -49,8 +49,8 @@ public class MemoryEntry {
     public String getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(String updatedAt) { this.updatedAt = updatedAt; }
 
-    public String getSourceSession() { return sourceSession; }
-    public void setSourceSession(String sourceSession) { this.sourceSession = sourceSession; }
+    public List<String> getSessionRefs() { return sessionRefs; }
+    public void setSessionRefs(List<String> sessionRefs) { this.sessionRefs = sessionRefs; }
 
     public String getLastAccessedAt() { return lastAccessedAt; }
     public void setLastAccessedAt(String lastAccessedAt) { this.lastAccessedAt = lastAccessedAt; }

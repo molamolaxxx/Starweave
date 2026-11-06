@@ -31,6 +31,8 @@ public class PendingMemoryExtractionRecoveryTest {
 
         assertEquals(1, submitted);
         assertEquals(2, memory.messages);
+        assertEquals(com.mola.cmd.proxy.app.acp.sessionquery.ConversationQueryService.sessionReference(
+                history.getQueryRoot(), history.getQueryNamespace(), "session-1"), memory.sourceRef);
         assertEquals(1, memory.sessionCount);
         assertTrue(history.listPendingMemoryExtractions().isEmpty());
         assertTrue(claims.isEmpty());
@@ -87,7 +89,8 @@ public class PendingMemoryExtractionRecoveryTest {
                 new ConcurrentHashMap<>(), "restored-session", 6);
 
         assertEquals(0, submitted);
-        assertEquals("restored-session", memory.resumedSessionId);
+        assertEquals(com.mola.cmd.proxy.app.acp.sessionquery.ConversationQueryService.sessionReference(
+                history.getQueryRoot(), history.getQueryNamespace(), "restored-session"), memory.resumedSessionId);
         assertEquals(6, memory.resumedHistorySize);
         assertEquals(0, memory.activeRecoveries);
     }
@@ -125,6 +128,7 @@ public class PendingMemoryExtractionRecoveryTest {
         private int sessionCount;
         private int activeRecoveries;
         private String resumedSessionId;
+        private String sourceRef;
         private int resumedHistorySize;
 
         private FakeMemoryManager(boolean succeed) {
@@ -164,6 +168,7 @@ public class PendingMemoryExtractionRecoveryTest {
                                       Runnable onSuccess,
                                       Consumer<Throwable> onFailure) {
             messages = history.size();
+            sourceRef = sourceSessionId;
             if (succeed) {
                 onSuccess.run();
             } else {

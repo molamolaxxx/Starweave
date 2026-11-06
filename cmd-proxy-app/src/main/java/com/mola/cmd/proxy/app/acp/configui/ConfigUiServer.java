@@ -783,6 +783,7 @@ public class ConfigUiServer {
         addConfigUiAsset(assets, "js/providers.js", "application/javascript; charset=utf-8", false);
         addConfigUiAsset(assets, "js/chat-history.js", "application/javascript; charset=utf-8", false);
         addConfigUiAsset(assets, "js/starweave.js", "application/javascript; charset=utf-8", false);
+        addConfigUiAsset(assets, "js/highlight.min.js", "application/javascript; charset=utf-8", false);
         addConfigUiAsset(assets, "js/resources.js", "application/javascript; charset=utf-8", false);
         addConfigUiAsset(assets, "js/channels.js", "application/javascript; charset=utf-8", false);
         addConfigUiAsset(assets, "js/agents.js", "application/javascript; charset=utf-8", false);

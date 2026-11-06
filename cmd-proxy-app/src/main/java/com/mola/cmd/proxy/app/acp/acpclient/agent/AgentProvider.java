@@ -295,6 +295,11 @@ public interface AgentProvider {
         return false;
     }
 
+    /** Allow remote runtimes to select image delivery for their execution platform. */
+    default boolean needsInlineImages(AcpRobotParam robotParam) {
+        return needsInlineImages();
+    }
+
     /**
      * 是否为 Provider 在取消/中断等控制流程中生成的展示伪消息。
      * 这类文本不是 Assistant 的业务回答，不应写入历史或推送到对话框。

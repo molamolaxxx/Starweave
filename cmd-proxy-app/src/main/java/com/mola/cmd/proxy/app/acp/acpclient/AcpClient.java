@@ -569,7 +569,7 @@ public class AcpClient extends AbstractAcpClient {
                 historyManager.markMemoryExtractionPending(
                         sleepingSessionId, sleepingTurnCount);
                 memoryManager.submitExtractFull(
-                        sleepingSessionId, workspacePath,
+                        historyReferenceForSession(sleepingSessionId), workspacePath,
                         sleepingHistory,
                         () -> {
                             historyManager.clearMemoryExtractionPending(
@@ -632,7 +632,7 @@ public class AcpClient extends AbstractAcpClient {
     private void requestMemorySleep() {
         if (memoryManager == null || sessionId == null) return;
         try {
-            memoryManager.sleepSession(sessionId);
+            memoryManager.sleepSession(historyReferenceForSession(sessionId));
         } catch (RuntimeException failure) {
             logger.warn("提交后台记忆休眠失败, sessionId={}", sessionId, failure);
         }
@@ -1216,7 +1216,7 @@ public class AcpClient extends AbstractAcpClient {
                                     closingSessionId, pendingTurnCount);
                         } else {
                             memoryManager.submitExtractFull(
-                                    closingSessionId,
+                                    historyReferenceForSession(closingSessionId),
                                     workspacePath,
                                     historyManager.getFullHistory(closingSessionId),
                                     () -> {
@@ -1549,8 +1549,8 @@ public class AcpClient extends AbstractAcpClient {
         textBlock.addProperty("text", fullTextBuilder.toString());
         prompt.add(textBlock);
 
-        // Claude provider: 将本轮新上传的图片作为 image content block 内嵌
-        if (agentProvider.needsInlineImages() && newImagePaths != null && !newImagePaths.isEmpty()) {
+        // 按 provider 和执行平台决定是否内嵌本轮新图片。
+        if (agentProvider.needsInlineImages(robotParam) && newImagePaths != null && !newImagePaths.isEmpty()) {
             for (String imgPath : newImagePaths) {
                 try {
                     byte[] imgBytes = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(imgPath));

@@ -189,11 +189,12 @@ public class AcpClientSleepLifecycleTest {
         client.readyAt(1_000L);
         assertTrue(client.sleepIfIdle(61_000L, 60_000L));
         assertFalse(client.sleepIfIdle(61_000L, 60_000L));
-        assertEquals(Collections.singletonList("memory-owner"), requests);
+        assertEquals(Collections.singletonList(client.historyReferenceForSession("memory-owner")), requests);
         assertTrue(client.wakeIfSleeping());
         assertEquals(1, requests.size());
         assertTrue(client.restoreSleepAfterRestart());
-        assertEquals(java.util.Arrays.asList("memory-owner", "memory-owner"), requests);
+        assertEquals(java.util.Arrays.asList(client.historyReferenceForSession("memory-owner"),
+                client.historyReferenceForSession("memory-owner")), requests);
     }
 
     private static final class RecordingListener implements AcpResponseListener {

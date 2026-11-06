@@ -2,7 +2,7 @@ async function pollStarweaveTeamStates(){if(activePage!=='teams'||starTeams.poll
 function starResourceUrl(action,resourceId){var s=selectedStarSession(),url='/api/starweave/v1/sessions/resources'+(action?'/'+action:'')+'?groupId='+encodeURIComponent(s.groupId)+'&sessionId='+encodeURIComponent(s.sessionId)+'&generation='+encodeURIComponent(s.generation);if(resourceId)url+='&resourceId='+encodeURIComponent(resourceId);if(curInstance&&curInstance.instanceId)url+='&instance='+encodeURIComponent(curInstance.instanceId);return url}
 function openStarweaveResources(){var s=selectedStarSession();if(!s){showSnackbar('请先选择会话');return}if(starSessionOperationPending())return;if(!s.sessionId){showSnackbar('当前会话尚未创建 session，暂无会话文件');return}document.getElementById('starFileSubtitle').textContent=s.robotName+' · '+s.sessionId;showDialog('starFileDialog');loadStarweaveResources()}
 async function loadStarweaveResources(){var list=document.getElementById('starFileList');list.innerHTML='<div class="resource-spinner"></div>';try{var response=await api(starResourceUrl('')),result=await response.json();if(!response.ok||result.accepted===false)throw new Error(result.message||'读取失败');var files=(result.data&&result.data.resources)||[];list.innerHTML=files.length?files.map(function(file){return '<button class="resource-node file" onclick="previewStarweaveResource(\''+esc(file.resourceId)+'\')"><span class="material-icons">description</span><span>'+esc(file.fileName)+'</span><small>'+formatBytes(file.size||0)+'</small></button>'}).join(''):'<div class="resource-empty"><span class="material-icons">folder_off</span><strong>暂无会话文件</strong></div>'}catch(e){list.innerHTML='<div class="resource-empty"><span class="material-icons">error_outline</span><strong>'+esc(e.message)+'</strong></div>'}}
-async function previewStarweaveResource(resourceId){var viewer=document.getElementById('starFilePreview');viewer.innerHTML='<div class="resource-spinner"></div>';try{var response=await api(starResourceUrl('preview',resourceId)),result=await response.json();if(!response.ok||result.accepted===false)throw new Error(result.message||'预览失败');var file=result.data.resource;document.getElementById('starFileName').textContent=file.fileName;var download=document.getElementById('starFileDownload');download.href=starResourceUrl('download',resourceId);download.style.display='inline-flex';if(file.kind==='image')viewer.innerHTML='<img class="resource-image" alt="'+esc(file.fileName)+'" src="data:'+esc(file.contentType)+';base64,'+file.contentBase64+'">';else if(file.kind==='text')viewer.innerHTML='<pre class="resource-code">'+esc(file.content||'')+'</pre>'+(file.truncated?'<div class="resource-truncated">预览已截断，可下载完整文件</div>':'');else viewer.innerHTML='<div class="resource-empty"><span class="material-icons">draft</span><strong>此文件不支持在线预览</strong><small>可使用右上角下载</small></div>'}catch(e){viewer.innerHTML='<div class="resource-empty"><span class="material-icons">error_outline</span><strong>'+esc(e.message)+'</strong></div>'}}
+async function previewStarweaveResource(resourceId){var viewer=document.getElementById('starFilePreview');viewer.innerHTML='<div class="resource-spinner"></div>';try{var response=await api(starResourceUrl('preview',resourceId)),result=await response.json();if(!response.ok||result.accepted===false)throw new Error(result.message||'预览失败');var file=result.data.resource;document.getElementById('starFileName').textContent=file.fileName;var download=document.getElementById('starFileDownload');download.href=starResourceUrl('download',resourceId);download.style.display='inline-flex';if(file.kind==='image')viewer.innerHTML='<img class="resource-image" alt="'+esc(file.fileName)+'" src="data:'+esc(file.contentType)+';base64,'+file.contentBase64+'">';else if(file.kind==='text')viewer.innerHTML=renderResourceTextPreview(file.content||'',file.fileName)+(file.truncated?'<div class="resource-truncated">预览已截断，可下载完整文件</div>':'');else viewer.innerHTML='<div class="resource-empty"><span class="material-icons">draft</span><strong>此文件不支持在线预览</strong><small>可使用右上角下载</small></div>'}catch(e){viewer.innerHTML='<div class="resource-empty"><span class="material-icons">error_outline</span><strong>'+esc(e.message)+'</strong></div>'}}
 var agentImportState=null;
 async function exportAgentResources(index){
 var robot=config.robots[index];if(!robot)return;
@@ -156,23 +156,31 @@ function renderAgentResourceContent(data){
 document.getElementById('resourceFileName').textContent=data.displayName||data.fileName||'文件内容';
 document.getElementById('resourceFileMeta').textContent=(data.lineCount||0)+' 行 · '+formatResourceBytes(data.bytesRead||0)+' · '+(data.charset||'UTF-8');
 var viewer=document.getElementById('resourceViewer'),content=String(data.content||'');
-if(data.renderMode==='markdown')viewer.innerHTML='<article class="markdown-body">'+renderMarkdown(content)+'</article>';
+if(data.renderMode==='markdown')viewer.innerHTML='<article class="markdown-body">'+renderMarkdownDocument(content)+'</article>';
 else if(data.renderMode==='structured')viewer.innerHTML=renderStructuredMemory(content,data.displayName||data.fileName,data.fileName);
-else viewer.innerHTML='<pre class="resource-code"><code>'+highlightResourceCode(content,data.language||'text')+'</code></pre>';
+else viewer.innerHTML='<pre class="resource-code"><code>'+highlightResourceCode(content,data.language&&data.language!=='text'?data.language:fileLinkLanguage(data.fileName))+'</code></pre>';
+}
+function renderResourceTextPreview(content,fileName){
+if(/\.(md|markdown)$/i.test(fileName||''))return '<article class="markdown-body">'+renderMarkdownDocument(content)+'</article>';
+return '<pre class="resource-code"><code>'+highlightResourceCode(content,fileLinkLanguage(fileName))+'</code></pre>';
 }
 function formatResourceBytes(bytes){if(bytes<1024)return bytes+' B';if(bytes<1024*1024)return (bytes/1024).toFixed(1)+' KB';return (bytes/1024/1024).toFixed(1)+' MB'}
 function highlightResourceCode(content,language){
-if(language==='json'){
-var pattern=/("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/g,out='',last=0,match;
-while((match=pattern.exec(content))){out+=esc(content.slice(last,match.index));if(match[1])out+='<span class="'+(match[2]?'syn-key':'syn-string')+'">'+esc(match[1])+'</span>'+(match[2]?esc(match[2]):'');else if(match[3])out+='<span class="syn-literal">'+esc(match[0])+'</span>';else out+='<span class="syn-number">'+esc(match[0])+'</span>';last=pattern.lastIndex}return out+esc(content.slice(last));
+var source=String(content==null?'':content),name=String(language||'text').toLowerCase();
+var aliases={html:'xml',xhtml:'xml',markup:'xml',toml:'ini',properties:'ini',shell:'bash',sh:'bash',js:'javascript',ts:'typescript',py:'python',kt:'kotlin',md:'markdown'};
+name=aliases[name]||name;
+if(name==='text'||name==='plaintext'||typeof hljs==='undefined'||!hljs.getLanguage(name))return esc(source);
+try{return hljs.highlight(source,{language:name,ignoreIllegals:true}).value}catch(error){return esc(source)}
 }
-if(language==='toml'||language==='yaml')return content.split('\n').map(function(line){var trimmed=line.trim();if(trimmed.indexOf('#')===0)return '<span class="syn-comment">'+esc(line)+'</span>';var split=language==='toml'?line.indexOf('='):line.indexOf(':');if(split>0)return '<span class="syn-key">'+esc(line.slice(0,split))+'</span>'+esc(line.charAt(split))+'<span class="syn-string">'+esc(line.slice(split+1))+'</span>';return esc(line)}).join('\n');
-return esc(content);
+function renderMarkdownDocument(markdown){
+var source=String(markdown||'').replace(/\r\n?/g,'\n'),header=source.match(/^\uFEFF?---[ \t]*\n([\s\S]*?)\n(?:---|\.\.\.)[ \t]*(?:\n|$)/);
+if(!header||!header[1].split('\n').some(function(line){return /^[A-Za-z_][\w-]*\s*:/.test(line)}))return renderMarkdown(source);
+return '<section class="markdown-metadata" aria-label="文件信息"><div class="markdown-metadata-title">文件信息</div><pre><code>'+highlightResourceCode(header[1],'yaml')+'</code></pre></section>'+renderMarkdown(source.slice(header[0].length));
 }
 function inlineMarkdown(text){
 var tokens=[],value=String(text==null?'':text),token=function(html){var key='\u0000'+tokens.length+'\u0000';tokens.push(html);return key};
-value=value.replace(/\\([\\`*{}\[\]()#+\-.!_|>~])/g,function(all,ch){return token(esc(ch))});
-value=value.replace(/(`+)([\s\S]*?[^`])\1(?!`)/g,function(all,ticks,code){return token('<code>'+esc(code.trim())+'</code>')});
+// Scan escapes and code together so code contents stay literal, including trailing backslashes.
+value=value.replace(/\\([\\`*{}\[\]()#+\-.!_|>~])|(`+)([\s\S]*?[^`])\2(?!`)/g,function(all,ch,ticks,code){return token(ch!==undefined?esc(ch):'<code>'+esc(code.trim())+'</code>')});
 value=value.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)(?:\s+["']([^"']*)["'])?\)/gi,function(all,alt,url,title){return token('<img src="'+esc(url)+'" alt="'+esc(alt)+'"'+(title?' title="'+esc(title)+'"':'')+' loading="lazy" referrerpolicy="no-referrer">')});
 value=value.replace(/\[([^\]]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)(?:\s+["']([^"']*)["'])?\)/gi,function(all,label,url,title){return token('<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer"'+(title?' title="'+esc(title)+'"':'')+'>'+inlineMarkdown(label)+'</a>')});
 value=value.replace(/\[([^\]]+)\]\(([^\s)]+)(?:\s+["']([^"']*)["'])?\)/g,function(all,label,url,title){var parsed=parseStarFilePreviewTarget(url);if(!parsed||parsed.remote)return all;return token('<a class="star-file-link" href="'+esc(url)+'" data-file-target="'+esc(url)+'"'+(title?' title="'+esc(title)+'"':'')+'>'+inlineMarkdown(label)+'</a>')});
@@ -194,7 +202,7 @@ function renderMarkdown(markdown){
 var lines=String(markdown||'').replace(/\r\n?/g,'\n').split('\n'),html=[],i=0;
 function isBlockStart(index){var line=lines[index]||'',next=lines[index+1]||'';return !line.trim()||/^\s*(?:`{3,}|~{3,})/.test(line)||/^(?:#{1,6})\s+/.test(line)||/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)||/^>/.test(line)||/^\s*(?:[-+*]|\d+[.)])\s+/.test(line)||/^ {4}\S/.test(line)||markdownTableAlignments(next)!==null||index+1<lines.length&&/^\s*(?:=+|-+)\s*$/.test(next)}
 while(i<lines.length){var line=lines[i],next=lines[i+1]||'';if(!line.trim()){i++;continue}
-var fenceStart=line.match(/^\s*(`{3,}|~{3,})\s*([^\s]*)?.*$/);if(fenceStart){var marker=fenceStart[1],language=String(fenceStart[2]||'').replace(/[^\w-]/g,''),fence=[],close=new RegExp('^\\s*'+marker.charAt(0)+'{'+marker.length+',}\\s*$');i++;while(i<lines.length&&!close.test(lines[i]))fence.push(lines[i++]);if(i<lines.length)i++;html.push('<pre><code'+(language?' class="language-'+esc(language)+'"':'')+'>'+esc(fence.join('\n'))+'</code></pre>');continue}
+var fenceStart=line.match(/^\s*(`{3,}|~{3,})\s*([^\s]*)?.*$/);if(fenceStart){var marker=fenceStart[1],language=String(fenceStart[2]||'').replace(/[^\w-]/g,''),fence=[],close=new RegExp('^\\s*'+marker.charAt(0)+'{'+marker.length+',}\\s*$');i++;while(i<lines.length&&!close.test(lines[i]))fence.push(lines[i++]);if(i<lines.length)i++;html.push('<pre><code'+(language?' class="language-'+esc(language)+'"':'')+'>'+highlightResourceCode(fence.join('\n'),language)+'</code></pre>');continue}
 var heading=line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);if(heading){var level=heading[1].length;html.push('<h'+level+'>'+inlineMarkdown(heading[2])+'</h'+level+'>');i++;continue}
 var setext=next.match(/^\s*(=+|-+)\s*$/);if(setext&&line.trim()){var setextLevel=setext[1].charAt(0)==='='?1:2;html.push('<h'+setextLevel+'>'+inlineMarkdown(line.trim())+'</h'+setextLevel+'>');i+=2;continue}
 if(/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)){html.push('<hr>');i++;continue}

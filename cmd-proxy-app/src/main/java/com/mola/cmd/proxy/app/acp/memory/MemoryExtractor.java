@@ -331,7 +331,7 @@ public class MemoryExtractor {
                 // LLM 调用期间存储可能已由其他 manager 更新，应用前必须重载。
                 MemoryIndex currentIndex = fileStore.loadIndex(workspacePath);
                 fileStore.applyActions(workspacePath, actions, currentIndex,
-                        config.getMaxEntriesPerProject());
+                        config.getMaxEntriesPerProject(), sourceSessionId);
             } finally {
                 lock.unlock();
             }

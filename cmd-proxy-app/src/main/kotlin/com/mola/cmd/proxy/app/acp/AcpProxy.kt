@@ -1443,7 +1443,7 @@ object AcpProxy {
             if (turnCount.incrementAndGet() % interval == 0) {
                 log.info("每 {} 轮触发记忆提取, groupId={}", interval, client.groupId)
                 memoryManager.submitExtract(
-                    client.sessionId,
+                    client.currentHistoryReference(),
                     client.workspacePath,
                     client.conversationHistory
                 )

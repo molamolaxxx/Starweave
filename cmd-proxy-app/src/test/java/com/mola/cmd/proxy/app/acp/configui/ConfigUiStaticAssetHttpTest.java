@@ -116,6 +116,18 @@ public class ConfigUiStaticAssetHttpTest {
     }
 
     @Test
+    public void servesBundledSyntaxHighlighterWithoutExternalRequests() throws Exception {
+        HttpURLConnection script = open("/assets/js/highlight.min.js");
+        try {
+            assertEquals(200, script.getResponseCode());
+            assertEquals("application/javascript; charset=utf-8", script.getHeaderField("Content-Type"));
+            assertEquals("no-cache", script.getHeaderField("Cache-Control"));
+            assertTrue(new String(readAll(script.getInputStream()), StandardCharsets.UTF_8)
+                    .contains("Highlight.js v11.11.1"));
+        } finally { script.disconnect(); }
+    }
+
+    @Test
     public void supportsHeadAndRejectsWritesAndUnlistedPaths() throws Exception {
         HttpURLConnection head = open("/assets/js/core.js");
         head.setRequestMethod("HEAD");

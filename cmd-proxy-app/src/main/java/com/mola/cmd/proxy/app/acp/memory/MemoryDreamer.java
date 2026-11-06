@@ -219,6 +219,15 @@ public class MemoryDreamer {
                             logger.warn("MERGE 操作参数不完整，跳过");
                             break;
                         }
+                        // 先恢复所有来源，再归档，避免来源信息随旧明细丢失。
+                        List<String> sessionRefs = new ArrayList<>();
+                        for (MemoryEntry source : index.getMemories()) {
+                            if (action.getSourceIds().contains(source.getId())) {
+                                for (String session : fileStore.readSessionRefs(source)) {
+                                    if (!sessionRefs.contains(session)) sessionRefs.add(session);
+                                }
+                            }
+                        }
                         // 删除旧条目
                         for (String sourceId : action.getSourceIds()) {
                             boolean ok = fileStore.removeAndArchive(workspacePath, index, sourceId);
@@ -235,6 +244,7 @@ public class MemoryDreamer {
                         mergedEntry.setSummary(mr.getSummary());
                         mergedEntry.setDetail(mr.getDetail());
                         mergedEntry.setTags(mr.getTags() != null ? mr.getTags() : new ArrayList<>());
+                        mergedEntry.setSessionRefs(sessionRefs);
                         mergedEntry.setCreatedAt(now);
                         mergedEntry.setUpdatedAt(now);
                         fileStore.writeDetail(workspacePath, mergedEntry);

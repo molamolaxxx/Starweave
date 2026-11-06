@@ -48,11 +48,11 @@ public class MemoryFileStore {
     private static final Logger logger = LoggerFactory.getLogger(MemoryFileStore.class);
     private static final Gson PRETTY_GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    /** 索引专用 Gson：排除 detail 和 sourceSession，这些只属于明细文件 */
+    /** 索引专用 Gson：排除 detail 和来源会话，这些只属于明细文件 */
     private static final Gson INDEX_GSON = new GsonBuilder()
             .setPrettyPrinting()
             .setExclusionStrategies(new ExclusionStrategy() {
-                private final Set<String> EXCLUDED = new HashSet<>(Arrays.asList("detail", "sourceSession"));
+                private final Set<String> EXCLUDED = new HashSet<>(Arrays.asList("detail", "sessionRefs"));
                 @Override
                 public boolean shouldSkipField(FieldAttributes f) {
                     return f.getDeclaringClass() == MemoryEntry.class && EXCLUDED.contains(f.getName());
@@ -162,8 +162,9 @@ public class MemoryFileStore {
             }
             sb.append("createdAt: ").append(entry.getCreatedAt()).append("\n");
             sb.append("updatedAt: ").append(entry.getUpdatedAt()).append("\n");
-            if (entry.getSourceSession() != null) {
-                sb.append("sourceSession: ").append(entry.getSourceSession()).append("\n");
+            List<String> sources = sessionRefs(entry);
+            if (!sources.isEmpty()) {
+                sb.append("session_ref: ").append(new Gson().toJson(sources)).append("\n");
             }
             if (entry.getLastAccessedAt() != null) {
                 sb.append("lastAccessedAt: ").append(entry.getLastAccessedAt()).append("\n");
@@ -207,6 +208,7 @@ public class MemoryFileStore {
             if (position < 0) throw new IllegalArgumentException("Memory is not in the supplied index");
             MemoryEntry next = PRETTY_GSON.fromJson(PRETTY_GSON.toJson(original), MemoryEntry.class);
             next.setDetail(readDetailBody(original));
+            next.setSessionRefs(readSessionRefs(original));
             update.accept(next);
             if (!Objects.equals(original.getId(), next.getId())) throw new IOException("Memory identity cannot change");
             Path root = getProjectDir(workspace).toAbsolutePath().normalize();
@@ -311,6 +313,50 @@ public class MemoryFileStore {
             throw new IOException("记忆明细 frontmatter 格式无效: " + path);
         }
         return trimTrailingLineBreaks(content.substring(matcher.end()));
+    }
+
+    /** 来源只保存在明细 session_ref 中；更新、合并前须恢复。 */
+    public List<String> readSessionRefs(MemoryEntry entry) throws IOException {
+        String content = new String(Files.readAllBytes(Paths.get(entry.getFile())), StandardCharsets.UTF_8);
+        List<String> sources = sessionRefs(entry);
+        for (String source : parseSessionRefs(content)) addSessionRef(sources, source);
+        return sources;
+    }
+
+    private List<String> sessionRefs(MemoryEntry entry) {
+        List<String> sources = new ArrayList<>();
+        if (entry.getSessionRefs() != null) {
+            for (String source : entry.getSessionRefs()) addSessionRef(sources, source);
+        }
+        return sources;
+    }
+
+    private static void addSessionRef(List<String> sources, String source) {
+        if (source != null && !source.trim().isEmpty() && !sources.contains(source.trim())) {
+            sources.add(source.trim());
+        }
+    }
+
+    private List<String> parseSessionRefs(String content) throws IOException {
+        List<String> sources = new ArrayList<>();
+        Matcher matcher = DETAIL_FRONTMATTER.matcher(content);
+        if (!matcher.find()) return sources;
+        for (String line : content.substring(0, matcher.end()).split("\r?\n")) {
+            int colon = line.indexOf(':');
+            if (colon < 0) continue;
+            String key = line.substring(0, colon).trim();
+            String value = line.substring(colon + 1).trim();
+            if ("session_ref".equals(key)) {
+                try {
+                    // 新写入格式为 JSON 数组（也是合法的 YAML flow sequence）。
+                    String[] values = new Gson().fromJson(value, String[].class);
+                    if (values != null) for (String source : values) addSessionRef(sources, source);
+                } catch (RuntimeException e) {
+                    throw new IOException("Invalid session_ref", e);
+                }
+            }
+        }
+        return sources;
     }
 
     private String appendDetail(String oldDetail, String addition, String now) {
@@ -450,17 +496,22 @@ public class MemoryFileStore {
      */
     public void applyActions(String workspacePath, List<MemoryAction> actions,
                              MemoryIndex existingIndex, int maxEntries) {
+        applyActions(workspacePath, actions, existingIndex, maxEntries, null);
+    }
+
+    public void applyActions(String workspacePath, List<MemoryAction> actions,
+                             MemoryIndex existingIndex, int maxEntries, String sourceSessionId) {
         ReentrantLock lock = MemoryScopeLockRegistry.lockForStoragePath(getProjectDir(workspacePath));
         lock.lock();
         try {
-            applyActionsLocked(workspacePath, actions, existingIndex, maxEntries);
+            applyActionsLocked(workspacePath, actions, existingIndex, maxEntries, sourceSessionId);
         } finally {
             lock.unlock();
         }
     }
 
     private void applyActionsLocked(String workspacePath, List<MemoryAction> actions,
-                                    MemoryIndex existingIndex, int maxEntries) {
+                                    MemoryIndex existingIndex, int maxEntries, String sourceSessionId) {
         String now = ZonedDateTime.now().format(ISO_FORMATTER);
         boolean changed = false;
 
@@ -483,6 +534,7 @@ public class MemoryFileStore {
                             ? action.getTags() : new ArrayList<>());
                     newEntry.setRelatedSkills(action.getRelatedSkills() != null
                             ? action.getRelatedSkills() : new ArrayList<>());
+                    addSessionRef(newEntry.getSessionRefs(), sourceSessionId);
                     newEntry.setCreatedAt(now);
                     newEntry.setUpdatedAt(now);
                     writeDetail(workspacePath, newEntry);
@@ -504,6 +556,7 @@ public class MemoryFileStore {
                                 next.setDetail(appendDetail(next.getDetail(), action.getDetailAppend(), now));
                                 if (action.getTags() != null) next.setTags(action.getTags());
                                 if (action.getRelatedSkills() != null) next.setRelatedSkills(action.getRelatedSkills());
+                                addSessionRef(next.getSessionRefs(), sourceSessionId);
                                 next.setUpdatedAt(now);
                             });
                             changed = true;
@@ -797,6 +850,7 @@ public class MemoryFileStore {
         if (fields.containsKey("title") && !fields.get("title").isEmpty()) entry.setTitle(fields.get("title"));
         if (fields.containsKey("tags")) entry.setTags(parseSyncedList(fields.get("tags")));
         if (fields.containsKey("relatedSkills")) entry.setRelatedSkills(parseSyncedList(fields.get("relatedSkills")));
+        entry.setSessionRefs(parseSessionRefs(text));
         String summary = body.trim().replaceAll("\\s+", " "); entry.setSummary(summary.substring(0, Math.min(summary.length(), 400)));
         entry.setDetail(body); entry.setFile(expected.toString()); entry.setUpdatedAt(ZonedDateTime.now().format(ISO_FORMATTER)); return entry;
     }

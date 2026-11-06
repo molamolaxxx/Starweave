@@ -42,6 +42,28 @@ test('keeps code and escaped underscores literal', () => {
         '<code>t_faud_cash_refund_detail</code> _literal_')
 })
 
+test('preserves backslashes inside code without leaking escape placeholders', () => {
+    for (const code of ['workspace\\.kiro\\skills\\enterprise-html-deck',
+        '~/.kiro/skills\\', '.agents\\skills\\', 'C:\\work\\file.txt',
+        '\\*literal\\* \\_name\\_ \\\\server', '<script>\\.']) {
+        const rendered = context.inlineMarkdown('`' + code + '`')
+        assert.equal(rendered, '<code>' + context.esc(code) + '</code>')
+        assert.doesNotMatch(rendered, /\u0000/)
+    }
+})
+
+test('keeps trailing backslashes from consuming code boundaries in the reported list', () => {
+    assert.equal(context.renderMarkdown('- 从 `~/.kiro/skills\\` 移到了 `workspace\\.agents\\skills\\enterprise-html-deck`。'),
+        '<ul><li>从 <code>~/.kiro/skills\\</code> 移到了 <code>workspace\\.agents\\skills\\enterprise-html-deck</code>。</li></ul>')
+    assert.equal(context.inlineMarkdown('``a`b\\.\\`` 移到 `.agents\\skills-disabled`'),
+        '<code>a`b\\.\\</code> 移到 <code>.agents\\skills-disabled</code>')
+})
+
+test('still honors escaped backticks and punctuation outside code', () => {
+    assert.equal(context.inlineMarkdown('\\`literal\\` \\*text\\* `path\\.file`'),
+        '`literal` *text* <code>path\\.file</code>')
+})
+
 test('preserves identifiers in markdown table cells and lists', () => {
     assert.match(context.renderMarkdown('| 表名 |\n| --- |\n| t_faud_cash_refund_detail |'),
         /<td>t_faud_cash_refund_detail<\/td>/)

@@ -115,3 +115,10 @@ html[data-theme="dark"] .file-link-gutter{background:#111b2c;color:#68778e;borde
 html[data-theme="dark"] .file-link-code{color:#b8c4d5}
 html[data-theme="dark"] .file-link-skeleton span{background:linear-gradient(90deg,#233149 20%,#32415a 46%,#233149 72%);background-size:240% 100%}
 @media(prefers-reduced-motion:reduce){.file-link-skeleton span{animation:none}}
+html[data-theme="dark"] :is(.hljs-keyword,.hljs-selector-tag,.hljs-literal,.hljs-section){color:#d4b4f4}
+html[data-theme="dark"] :is(.hljs-string,.hljs-regexp,.hljs-template-tag,.hljs-template-variable){color:#9bdbaf}
+html[data-theme="dark"] :is(.hljs-number,.hljs-symbol,.hljs-bullet){color:#f1b087}
+html[data-theme="dark"] :is(.hljs-comment,.hljs-quote){color:#9aa9bf}
+html[data-theme="dark"] :is(.hljs-title,.hljs-built_in,.hljs-type){color:#9bc6ff}
+html[data-theme="dark"] :is(.hljs-attr,.hljs-attribute,.hljs-name,.hljs-selector-class){color:#f0a3b2}
+html[data-theme="dark"] .hljs-meta{color:#e0c57c}

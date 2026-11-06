@@ -45,6 +45,7 @@ public class AcpClientDeferredMemoryShutdownTest {
         fixture.client.close();
 
         assertEquals(1, fixture.memory.fullSubmissions);
+        assertEquals(fixture.client.historyReferenceForSession("session-1"), fixture.memory.sourceRef);
         assertEquals(1, fixture.memory.sessionCount);
         assertTrue(fixture.client.getHistoryManager()
                 .listPendingMemoryExtractions().isEmpty());
@@ -95,6 +96,7 @@ public class AcpClientDeferredMemoryShutdownTest {
         private int incrementalSubmissions;
         private int fullSubmissions;
         private int sessionCount;
+        private String sourceRef;
 
         @Override
         public String buildMemoryPrompt(String workspacePath) {
@@ -113,6 +115,7 @@ public class AcpClientDeferredMemoryShutdownTest {
                                       Runnable onSuccess,
                                       Consumer<Throwable> onFailure) {
             fullSubmissions++;
+            sourceRef = sourceSessionId;
             onSuccess.run();
         }
 

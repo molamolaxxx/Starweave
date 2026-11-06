@@ -6,3 +6,21 @@
 #fileLinkPreviewDialog{z-index:360}.file-link-download{flex:0 0 auto}.team-card-actions{margin-left:auto;display:flex;align-items:center;gap:5px}.team-card-actions .btn{width:34px;height:34px;min-height:34px;padding:0}.team-card-actions .team-session-entry{margin-left:0}.team-card-actions .btn:disabled{cursor:wait}.team-card-actions .team-edit-unavailable{opacity:1;cursor:wait}
 .memory-index-head{display:flex;align-items:flex-start;justify-content:space-between;gap:18px}.memory-index-count{min-width:72px;padding:8px 12px;border:1px solid #dedbfa;border-radius:11px;background:#fff;color:var(--sw-primary);font-size:12px;font-weight:600;text-align:center}.memory-index-list{display:flex;flex-direction:column;gap:10px}.memory-index-card{width:100%;padding:16px 18px;border:1px solid #e7e9f2;border-radius:12px;background:#fff;color:inherit;font:inherit;text-align:left;cursor:pointer;display:block;box-shadow:0 5px 18px rgba(36,40,70,.025);transition:border-color .18s,box-shadow .18s,transform .18s}.memory-index-card:hover{border-color:#cdc9f4;box-shadow:0 10px 26px rgba(67,58,140,.08);transform:translateY(-1px)}.memory-index-card:focus-visible{outline:3px solid rgba(98,91,216,.16);border-color:var(--sw-primary)}.memory-index-row{display:flex;align-items:center;gap:9px;min-width:0}.memory-index-title{font-size:14px;font-weight:600;color:#2d3748;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.memory-type{flex-shrink:0;padding:3px 8px;border-radius:10px;background:#f0efff;color:#5d55c8;font-size:10px;font-weight:600}.memory-index-arrow{margin-left:auto;color:#aaa7ce;font-size:18px}.memory-index-summary{margin:8px 0 10px;color:#687284;font-size:12px;line-height:1.6}.memory-index-meta{display:flex;align-items:center;gap:7px;flex-wrap:wrap}.memory-tag{padding:3px 8px;border-radius:9px;background:#f3f5f8;color:#737d8d;font-size:10px}.memory-updated{margin-left:auto;color:#9aa2b0;font-size:10px}.memory-index-empty{padding:38px 20px;border:1px dashed #dfe2ed;border-radius:12px;background:#fff;text-align:center;color:#929aaa;font-size:13px}
 .resource-content{padding:20px;overflow:auto;min-width:0}.resource-content pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}.resource-content .btn{margin:4px 4px 4px 0}
+/* File metadata is YAML, separate from the Markdown body. Keep long references inside the viewport. */
+.markdown-body{min-width:0;overflow-wrap:anywhere}
+.markdown-metadata{min-width:0;max-width:100%;margin:0 0 22px;border:1px solid var(--sw-border);border-radius:10px;background:var(--sw-primary-soft);overflow:hidden}
+.markdown-metadata-title{padding:10px 14px;border-bottom:1px solid var(--sw-border);font-size:12px;font-weight:600;color:var(--sw-muted)}
+.markdown-body .markdown-metadata pre{margin:0;padding:12px 14px;border-radius:0;background:transparent;color:inherit;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
+.markdown-metadata code{white-space:inherit;font:inherit}
+.hljs-keyword,.hljs-selector-tag,.hljs-literal,.hljs-section{color:#7943b5}
+.hljs-string,.hljs-regexp,.hljs-template-tag,.hljs-template-variable{color:#167348}
+.hljs-number,.hljs-symbol,.hljs-bullet{color:#a45212}
+.hljs-comment,.hljs-quote{color:#687582;font-style:italic}
+.hljs-title,.hljs-built_in,.hljs-type{color:#215fa8}
+.hljs-attr,.hljs-attribute,.hljs-name,.hljs-selector-class{color:#9d3545}
+.hljs-meta{color:#775610}
+.markdown pre :is(.hljs-string,.hljs-regexp,.hljs-template-variable),.markdown-body pre:not(.markdown-metadata pre) :is(.hljs-string,.hljs-regexp,.hljs-template-variable){color:#9bdbaf}
+.markdown pre :is(.hljs-keyword,.hljs-literal),.markdown-body pre:not(.markdown-metadata pre) :is(.hljs-keyword,.hljs-literal){color:#d4b4f4}
+.markdown pre :is(.hljs-title,.hljs-built_in,.hljs-type),.markdown-body pre:not(.markdown-metadata pre) :is(.hljs-title,.hljs-built_in,.hljs-type){color:#9bc6ff}
+.markdown pre :is(.hljs-number,.hljs-attr,.hljs-name),.markdown-body pre:not(.markdown-metadata pre) :is(.hljs-number,.hljs-attr,.hljs-name){color:#f1b087}
+.markdown pre .hljs-comment,.markdown-body pre:not(.markdown-metadata pre) .hljs-comment{color:#a0adc0}

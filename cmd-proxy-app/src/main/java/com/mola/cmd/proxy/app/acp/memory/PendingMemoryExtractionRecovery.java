@@ -3,6 +3,7 @@ package com.mola.cmd.proxy.app.acp.memory;
 import com.mola.cmd.proxy.app.acp.acpclient.MemoryManagerBridge;
 import com.mola.cmd.proxy.app.acp.acpclient.context.ContextMessage;
 import com.mola.cmd.proxy.app.acp.acpclient.context.ConversationHistoryManager;
+import com.mola.cmd.proxy.app.acp.sessionquery.ConversationQueryService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -78,19 +79,22 @@ public final class PendingMemoryExtractionRecovery {
                                 pending.getSessionId(), error);
                         claims.remove(claimKey, claimToken);
                     };
+            String sourceRef = ConversationQueryService.sessionReference(
+                    historyManager.getQueryRoot(), historyManager.getQueryNamespace(), pending.getSessionId());
             if (active) {
                 memoryManager.submitRecoverActive(
-                        pending.getSessionId(), workspacePath, history,
+                        sourceRef, workspacePath, history,
                         onSuccess, onFailure);
             } else {
                 memoryManager.submitExtractFull(
-                        pending.getSessionId(), workspacePath, history,
+                        sourceRef, workspacePath, history,
                         onSuccess, onFailure);
             }
             submitted++;
         }
         if (activeRestoredSessionId != null && !activePending) {
-            memoryManager.resumeSession(activeRestoredSessionId, activeHistorySize);
+            memoryManager.resumeSession(ConversationQueryService.sessionReference(
+                    historyManager.getQueryRoot(), historyManager.getQueryNamespace(), activeRestoredSessionId), activeHistorySize);
         }
         return submitted;
     }

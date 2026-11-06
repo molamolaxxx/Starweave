@@ -402,12 +402,12 @@ return true;
 }
 
 async function refreshService(btn){
+if(btn&&btn._pendingAction)return;
 if(!await showConfirm('将保存当前页面的全部配置，并刷新运行中的服务使配置立即生效。',{title:'保存并应用全部配置？',confirmText:'保存并应用'}))return;
-btn.disabled=true;btn.innerHTML='<span class="material-icons">hourglass_top</span>应用中...';
-var ok=await saveConfig(true);
-if(!ok){btn.disabled=false;btn.innerHTML='<span class="material-icons">auto_awesome</span><span class="btn-text">保存并应用</span>';return}
-await reloadService('配置已保存并应用');
-btn.disabled=false;btn.innerHTML='<span class="material-icons">auto_awesome</span><span class="btn-text">保存并应用</span>';
+return runButtonAction(btn,'应用中…',async function(){
+if(!await saveConfig(true))return;
+return reloadService('配置已保存并应用');
+});
 }
 
 async function reloadService(successMessage){

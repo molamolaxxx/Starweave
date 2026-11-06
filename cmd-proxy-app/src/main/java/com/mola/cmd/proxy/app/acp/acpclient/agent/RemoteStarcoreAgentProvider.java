@@ -10,6 +10,7 @@ import java.util.*;
 
 /** Remote execution remains a member of its owning Starweave environment. */
 public final class RemoteStarcoreAgentProvider extends EmbeddedPiAgentProvider {
+    public boolean needsInlineImages(AcpRobotParam robot) { return robot == null || !"BROWSER".equals(robot.getRemotePlatform()); }
     public boolean isInProcess() { return true; }
     public String getName() { return "远程引擎 · 星核"; }
     public String getCommand() { return "remote-starcore"; }

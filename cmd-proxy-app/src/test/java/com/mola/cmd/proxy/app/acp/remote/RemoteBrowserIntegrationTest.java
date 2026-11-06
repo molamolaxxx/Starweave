@@ -67,8 +67,11 @@ public class RemoteBrowserIntegrationTest {
         assertFalse(transport.isAlive());
     }
     private JsonObject newToolSession(JsonArray servers) throws Exception {
+        return newToolSession(servers, temp.getRoot().toPath());
+    }
+    private JsonObject newToolSession(JsonArray servers, Path cwd) throws Exception {
         ChannelConfigFileStore.updateConfig(config, root -> {
-            JSONObject r = root.getJSONArray("robots").getJSONObject(0); r.put("model", "test-model"); r.put("workDir", temp.getRoot().toString());
+            JSONObject r = root.getJSONArray("robots").getJSONObject(0); r.put("model", "test-model"); r.put("workDir", cwd.toString());
             r.getJSONObject("embeddedPi").put("apiKey", "secret");
         });
         AcpTransport transport = manager.open(robot());
@@ -85,6 +88,34 @@ public class RemoteBrowserIntegrationTest {
         JsonObject request = session.deepCopy(); request.addProperty("type", "browser_tool"); request.addProperty("requestId", "request-" + java.util.UUID.randomUUID());
         request.addProperty("operation", operation); request.addProperty("callId", id); request.addProperty("name", name); request.add("arguments", arguments); peer.send(request);
         return peer.take("browser_tool_result");
+    }
+    @Test(timeout=15000) public void attachmentsKeepHostPathsAndAreReadableThroughHostTools() throws Exception {
+        // Uploaded attachments live outside the agent workspace as well.
+        Path attachments = temp.newFolder("attachments").toPath();
+        Path text = attachments.resolve("note.txt"), image = attachments.resolve("image.png");
+        Files.write(text, "attachment-on-host".getBytes(StandardCharsets.UTF_8));
+        byte[] png = java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0WQAAAAASUVORK5CYII=");
+        Files.write(image, png);
+        Path cwd = temp.newFolder("workspace").toPath();
+        JsonObject session = newToolSession(new JsonArray(), cwd);
+        AcpRobotParam browser = robot();
+        AcpTransport transport = manager.open(browser);
+        try {
+            java.util.Map<String, String> staged = transport.stageFiles(java.util.Arrays.asList(text.toString(), image.toString()));
+            assertEquals(text.toString(), staged.get(text.toString()));
+            assertEquals(image.toString(), staged.get(image.toString()));
+            assertFalse(peer.messages.stream().anyMatch(f -> "upload".equals(Wire.str(f, "type"))));
+            JsonObject args = new JsonObject(); args.addProperty("path", staged.get(text.toString()));
+            assertTrue(tool(session, "call", "attachment-text", "read", args).toString().contains("attachment-on-host"));
+            args.addProperty("path", staged.get(image.toString()));
+            JsonObject block = tool(session, "call", "attachment-image", "read", args).getAsJsonObject("result").getAsJsonArray("content").get(0).getAsJsonObject();
+            assertEquals("image", Wire.str(block, "type")); assertEquals("image/png", Wire.str(block, "mimeType"));
+            assertArrayEquals(png, java.util.Base64.getDecoder().decode(Wire.str(block, "data")));
+            com.mola.cmd.proxy.app.acp.acpclient.agent.RemoteStarcoreAgentProvider provider = new com.mola.cmd.proxy.app.acp.acpclient.agent.RemoteStarcoreAgentProvider();
+            assertFalse(provider.needsInlineImages(browser));
+            browser.setRemotePlatform("LINUX"); assertTrue(provider.needsInlineImages(browser));
+            assertTrue(new com.mola.cmd.proxy.app.acp.acpclient.agent.EmbeddedPiAgentProvider().needsInlineImages(browser));
+        } finally { transport.close(); }
     }
     @Test(timeout=20000) public void standardToolsUseConfiguredWorkspaceAndRealSkillMemoryPaths() throws Exception {
         JsonObject session = newToolSession(new JsonArray());

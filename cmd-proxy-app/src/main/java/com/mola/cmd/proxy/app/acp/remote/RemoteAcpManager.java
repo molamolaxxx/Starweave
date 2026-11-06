@@ -376,6 +376,8 @@ public final class RemoteAcpManager implements AutoCloseable {
         transport.setFileStager(paths -> {
             Map<String, String> result = new LinkedHashMap<>();
             for (String path : paths) {
+                // Browser file tools execute on this host and consume the original paths.
+                if (peer.browser) { result.put(path, path); continue; }
                 if (!staged.containsKey(path)) staged.put(path, upload(peer, id, path));
                 result.put(path, staged.get(path));
             }

@@ -116,6 +116,7 @@ test('keeps ready upload metadata on the optimistic team user bubble', async () 
         renderTeamSessionDetail() {},
         connectTeamSessionStream() {}
     })
+    vm.runInContext(section('function canContinueAgentSession(state)', '\n'), sendContext)
     vm.runInContext(section('var chatOutbox=', 'function starRequestId('),sendContext)
     vm.runInContext(section('async function sendTeamSessionMessage',
         'function teamSessionKeydown'), sendContext)
@@ -148,6 +149,7 @@ test('runs a new session action for every ready team member and blocks stale ros
             calls.push([team.teamId, member.teamMemberId, action])
         }
     })
+    vm.runInContext(section('function canContinueAgentSession(state)', '\n'), batch)
     vm.runInContext(section('async function runTeamBatchAction', 'function starTeamSourceKey'), batch)
     batch.starTeams.items = [{teamId: 'ready-team', members: [
         {teamMemberId: 'a', state: 'READY'},

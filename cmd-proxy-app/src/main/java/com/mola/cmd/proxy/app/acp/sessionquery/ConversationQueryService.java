@@ -42,7 +42,14 @@ public final class ConversationQueryService implements AutoCloseable {
     }
     public String currentSessionReference() { return sessionReference(sessionId.get()); }
     public String sessionReference(String sid) {
+        return sessionReference(root, namespace, sid);
+    }
+    /** Same stable reference for live queries and background memory extraction. */
+    public static String sessionReference(Path root, Path namespace, String sid) {
         if(sid==null||sid.isEmpty()||sid.contains("/")||sid.contains("\\"))return null;
+        root = root.toAbsolutePath().normalize();
+        namespace = namespace.toAbsolutePath().normalize();
+        if (!namespace.startsWith(root)) throw new IllegalArgumentException("Invalid namespace");
         return hash(root.relativize(namespace.resolve(sid)).toString().replace('\\','/'));
     }
     private final String agent;

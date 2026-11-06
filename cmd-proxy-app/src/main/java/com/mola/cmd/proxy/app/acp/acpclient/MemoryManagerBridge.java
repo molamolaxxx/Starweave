@@ -9,6 +9,7 @@ import java.util.function.Consumer;
 /**
  * 记忆管理器桥接接口，定义在 acpclient 包中，由 memory 包实现。
  * 目的：避免 acpclient 包直接依赖 memory 包，实现依赖倒置。
+ * sourceSessionId 参数统一使用主会话的 MCP session_ref，兼作提取游标和侧车生命周期键。
  */
 public interface MemoryManagerBridge {
 

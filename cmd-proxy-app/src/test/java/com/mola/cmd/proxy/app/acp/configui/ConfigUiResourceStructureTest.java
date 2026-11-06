@@ -39,6 +39,7 @@ public class ConfigUiResourceStructureTest {
                 "assets/js/providers.js",
                 "assets/js/chat-history.js",
                 "assets/js/starweave.js",
+                "assets/js/highlight.min.js",
                 "assets/js/resources.js",
                 "assets/js/channels.js",
                 "assets/js/agents.js",
