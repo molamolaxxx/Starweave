@@ -180,7 +180,10 @@ return '<section class="markdown-metadata" aria-label="文件信息"><div class=
 function inlineMarkdown(text){
 var tokens=[],value=String(text==null?'':text),token=function(html){var key='\u0000'+tokens.length+'\u0000';tokens.push(html);return key};
 // Scan escapes and code together so code contents stay literal, including trailing backslashes.
-value=value.replace(/\\([\\`*{}\[\]()#+\-.!_|>~])|(`+)([\s\S]*?[^`])\2(?!`)/g,function(all,ch,ticks,code){return token(ch!==undefined?esc(ch):'<code>'+esc(code.trim())+'</code>')});
+value=value.replace(/\\\(([\s\S]*?)\\\)|\\\[([^\n]*?)\\\]|\$\$([^\n]+?)\$\$|\$(?![\s$])([^\s$](?:[^$\n]*?[^\s$])?)\$(?![\d$])|((?:\\\(|\\\[|\$\$)[^\n]*$)|\\([\\`*{}\[\]()#+\-.!_|>~$])|(`+)([\s\S]*?[^`])\7(?!`)/g,function(all,paren,bracket,display,dollar,pending,ch,ticks,code){
+if(pending!==undefined)return token(esc(pending));
+if(paren!==undefined||bracket!==undefined||display!==undefined||dollar!==undefined)return token(renderMarkdownMath(paren!==undefined?paren:bracket!==undefined?bracket:display!==undefined?display:dollar,bracket!==undefined||display!==undefined,all));
+return token(ch!==undefined?esc(ch):'<code>'+esc(code.trim())+'</code>')});
 value=value.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)(?:\s+["']([^"']*)["'])?\)/gi,function(all,alt,url,title){return token('<img src="'+esc(url)+'" alt="'+esc(alt)+'"'+(title?' title="'+esc(title)+'"':'')+' loading="lazy" referrerpolicy="no-referrer">')});
 value=value.replace(/\[([^\]]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)(?:\s+["']([^"']*)["'])?\)/gi,function(all,label,url,title){return token('<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer"'+(title?' title="'+esc(title)+'"':'')+'>'+inlineMarkdown(label)+'</a>')});
 value=value.replace(/\[([^\]]+)\]\(([^\s)]+)(?:\s+["']([^"']*)["'])?\)/g,function(all,label,url,title){var parsed=parseStarFilePreviewTarget(url);if(!parsed||parsed.remote)return all;return token('<a class="star-file-link" href="'+esc(url)+'" data-file-target="'+esc(url)+'"'+(title?' title="'+esc(title)+'"':'')+'>'+inlineMarkdown(label)+'</a>')});
@@ -190,27 +193,76 @@ value=value.replace(/(^|[\s(])(https?:\/\/[^\s<>"')\]]+)/gi,function(all,prefix,
 value=esc(value);value=value.replace(/\*\*([^*\n]+)\*\*/g,'<strong>$1</strong>');value=value.replace(/(^|[^\p{L}\p{N}\p{M}_])__([^_\s](?:[^_\n]*?[^_\s])?)__(?![\p{L}\p{N}\p{M}_])/gu,'$1<strong>$2</strong>');value=value.replace(/~~([^~\n]+)~~/g,'<del>$1</del>');value=value.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g,'$1<em>$2</em>');value=value.replace(/(^|[^\p{L}\p{N}\p{M}_])_([^_\s](?:[^_\n]*?[^_\s])?)_(?![\p{L}\p{N}\p{M}_])/gu,'$1<em>$2</em>');
 return value.replace(/\u0000(\d+)\u0000/g,function(all,index){return tokens[Number(index)]||''});
 }
+// Keep formulas out of Markdown escaping, links and emphasis. Each render has isolated macros.
+function renderMarkdownMath(source,display,fallback){
+if(source===null||typeof katex==='undefined')return '<span class="math-source">'+esc(fallback)+'</span>';
+try{return katex.renderToString(source,{displayMode:display,throwOnError:true,trust:false,strict:'ignore',maxExpand:1000,maxSize:20,output:'htmlAndMathml'})}
+catch(error){return '<span class="math-source">'+esc(fallback)+'</span>'}
+}
+function markdownMathBlock(lines,index){
+var match=lines[index].match(/^ {0,3}(\$\$|\\\[)(.*)$/);if(!match)return null;
+var closing=match[1]==='$$'?'$$':'\\]',parts=[],tail=match[2];
+for(var end=index;end<lines.length;end++){
+if(end>index)tail=lines[end];
+var at=tail.indexOf(closing);
+if(at>=0){if(tail.slice(at+closing.length).trim())return null;parts.push(tail.slice(0,at));return {end:end,source:parts.join('\n'),raw:lines.slice(index,end+1).join('\n')}}
+parts.push(tail);
+}
+return {end:lines.length-1,source:null,raw:lines.slice(index).join('\n')};
+}
 function splitMarkdownTableRow(line){
 var value=String(line||'').trim(),cells=[],cell='',escaped=false,inCode=false;if(value.charAt(0)==='|')value=value.slice(1);if(value.charAt(value.length-1)==='|')value=value.slice(0,-1);
 for(var i=0;i<value.length;i++){var ch=value.charAt(i);if(escaped){cell+=ch;escaped=false;continue}if(ch==='\\'){cell+=ch;escaped=true;continue}if(ch==='`'){inCode=!inCode;cell+=ch;continue}if(ch==='|'&&!inCode){cells.push(cell.trim());cell=''}else cell+=ch}cells.push(cell.trim());return cells;
 }
 function markdownTableAlignments(line){var cells=splitMarkdownTableRow(line);if(!cells.length||cells.some(function(cell){return !/^:?-{3,}:?$/.test(cell)}))return null;return cells.map(function(cell){return cell.charAt(0)===':'&&cell.charAt(cell.length-1)===':'?'center':(cell.charAt(cell.length-1)===':'?'right':(cell.charAt(0)===':'?'left':''))})}
-function renderMarkdownList(entries){
-var html=[],stack=[];entries.forEach(function(entry){while(stack.length&&entry.indent<stack[stack.length-1].indent){html.push('</li></'+stack.pop().type+'>')}if(stack.length&&entry.indent===stack[stack.length-1].indent&&entry.type!==stack[stack.length-1].type){html.push('</li></'+stack.pop().type+'>')}if(!stack.length||entry.indent>stack[stack.length-1].indent){html.push('<'+entry.type+'>');stack.push({indent:entry.indent,type:entry.type,hasItem:false})}var current=stack[stack.length-1];if(current.hasItem)html.push('</li>');var task=entry.text.match(/^\[([ xX])\]\s+(.*)$/);html.push('<li'+(task?' class="task-list-item"':'')+'>'+(task?'<input class="markdown-task" type="checkbox" disabled'+(task[1].toLowerCase()==='x'?' checked':'')+'>'+inlineMarkdown(task[2]):inlineMarkdown(entry.text)));current.hasItem=true});while(stack.length)html.push('</li></'+stack.pop().type+'>');return html.join('');
+function markdownListMarker(line){
+var match=line.match(/^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/);if(!match)return null;
+var ordered=/^\d/.test(match[2]),padding=match[3].replace(/\t/g,'    ').length;
+return {indent:match[1].length,type:ordered?'ol':'ul',delimiter:ordered?match[2].slice(-1):match[2],start:ordered?Number.parseInt(match[2],10):null,contentIndent:match[1].length+match[2].length+(padding>4?1:padding),text:(padding>4?' '.repeat(padding-1):'')+match[4]};
 }
-function renderMarkdown(markdown){
+function renderMarkdownList(lines,start){
+var first=markdownListMarker(lines[start]),items=[],i=start,loose=false;
+function sameList(marker){return marker&&marker.indent===first.indent&&marker.type===first.type&&marker.delimiter===first.delimiter}
+while(i<lines.length){
+var marker=markdownListMarker(lines[i]);if(!sameList(marker))break;
+var body=[marker.text],blank=false;i++;
+while(i<lines.length){
+var line=lines[i],next=markdownListMarker(line);
+if(!line.trim()){
+var after=i;while(after<lines.length&&!lines[after].trim())after++;
+if(after===lines.length){i=after;break}
+var following=markdownListMarker(lines[after]),spaces=(lines[after].match(/^ */)||[''])[0].length;
+if(sameList(following)){loose=true;i=after;break}
+if(spaces<marker.contentIndent)break;
+body.push('');blank=true;i=after;continue;
+}
+var indent=(line.match(/^ */)||[''])[0].length;
+if(indent>=marker.contentIndent){body.push(line.slice(marker.contentIndent));if(blank)loose=true;blank=false;i++;continue}
+if(next||blank||/^(?: {0,3})(?:#{1,6}\s|>|`{3,}|~{3,}|([-*_])(?:\s*\1){2,}\s*$)/.test(line))break;
+// Unindented text may continue a paragraph, but cannot continue a fenced/code block.
+if(!body[body.length-1].trim()||/^\s*(?:`{3,}|~{3,})/.test(body[body.length-1]))break;
+body.push(line);i++;
+}
+items.push(body.join('\n'));
+}
+var html='<'+first.type+(first.type==='ol'&&first.start!==1?' start="'+first.start+'"':'')+'>';
+items.forEach(function(body){var task=body.match(/^\[([ xX])\]\s+/),checkbox='';if(task){body=body.slice(task[0].length);checkbox='<input class="markdown-task" type="checkbox" disabled'+(task[1].toLowerCase()==='x'?' checked':'')+'>'}html+='<li'+(task?' class="task-list-item"':'')+'>'+checkbox+renderMarkdown(body,!loose)+'</li>'});
+return {html:html+'</'+first.type+'>',next:i};
+}
+function renderMarkdown(markdown,tightParagraphs){
 var lines=String(markdown||'').replace(/\r\n?/g,'\n').split('\n'),html=[],i=0;
-function isBlockStart(index){var line=lines[index]||'',next=lines[index+1]||'';return !line.trim()||/^\s*(?:`{3,}|~{3,})/.test(line)||/^(?:#{1,6})\s+/.test(line)||/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)||/^>/.test(line)||/^\s*(?:[-+*]|\d+[.)])\s+/.test(line)||/^ {4}\S/.test(line)||markdownTableAlignments(next)!==null||index+1<lines.length&&/^\s*(?:=+|-+)\s*$/.test(next)}
+function isBlockStart(index){var line=lines[index]||'',next=lines[index+1]||'';return markdownMathBlock(lines,index)!==null||!line.trim()||/^\s*(?:`{3,}|~{3,})/.test(line)||/^(?:#{1,6})\s+/.test(line)||/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)||/^>/.test(line)||/^\s*(?:[-+*]|\d+[.)])\s+/.test(line)||/^ {4}\S/.test(line)||markdownTableAlignments(next)!==null||index+1<lines.length&&/^\s*(?:=+|-+)\s*$/.test(next)}
 while(i<lines.length){var line=lines[i],next=lines[i+1]||'';if(!line.trim()){i++;continue}
 var fenceStart=line.match(/^\s*(`{3,}|~{3,})\s*([^\s]*)?.*$/);if(fenceStart){var marker=fenceStart[1],language=String(fenceStart[2]||'').replace(/[^\w-]/g,''),fence=[],close=new RegExp('^\\s*'+marker.charAt(0)+'{'+marker.length+',}\\s*$');i++;while(i<lines.length&&!close.test(lines[i]))fence.push(lines[i++]);if(i<lines.length)i++;html.push('<pre><code'+(language?' class="language-'+esc(language)+'"':'')+'>'+highlightResourceCode(fence.join('\n'),language)+'</code></pre>');continue}
+var mathBlock=markdownMathBlock(lines,i);if(mathBlock){html.push('<div class="markdown-math-block">'+renderMarkdownMath(mathBlock.source,true,mathBlock.raw)+'</div>');i=mathBlock.end+1;continue}
 var heading=line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);if(heading){var level=heading[1].length;html.push('<h'+level+'>'+inlineMarkdown(heading[2])+'</h'+level+'>');i++;continue}
 var setext=next.match(/^\s*(=+|-+)\s*$/);if(setext&&line.trim()){var setextLevel=setext[1].charAt(0)==='='?1:2;html.push('<h'+setextLevel+'>'+inlineMarkdown(line.trim())+'</h'+setextLevel+'>');i+=2;continue}
 if(/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(line)){html.push('<hr>');i++;continue}
 if(/^>/.test(line)){var quotes=[];while(i<lines.length&&/^>/.test(lines[i]))quotes.push(lines[i++].replace(/^>\s?/,''));html.push('<blockquote>'+renderMarkdown(quotes.join('\n'))+'</blockquote>');continue}
 if(/^ {4}\S/.test(line)){var indented=[];while(i<lines.length&&(/^ {4}/.test(lines[i])||!lines[i].trim()))indented.push(lines[i++].replace(/^ {4}/,''));html.push('<pre><code>'+esc(indented.join('\n').replace(/\n+$/,''))+'</code></pre>');continue}
 var alignments=markdownTableAlignments(next);if(line.indexOf('|')>=0&&alignments){var headers=splitMarkdownTableRow(line);if(headers.length===alignments.length){i+=2;var rows=[];while(i<lines.length&&lines[i].indexOf('|')>=0&&lines[i].trim()){var cells=splitMarkdownTableRow(lines[i]);if(cells.length!==headers.length)break;rows.push(cells);i++}var table='<div class="markdown-table-wrap"><table><thead><tr>'+headers.map(function(cell,index){return '<th'+(alignments[index]?' style="text-align:'+alignments[index]+'"':'')+'>'+inlineMarkdown(cell)+'</th>'}).join('')+'</tr></thead><tbody>'+rows.map(function(row){return '<tr>'+row.map(function(cell,index){return '<td'+(alignments[index]?' style="text-align:'+alignments[index]+'"':'')+'>'+inlineMarkdown(cell)+'</td>'}).join('')+'</tr>'}).join('')+'</tbody></table></div>';html.push(table);continue}}
-var listMatch=line.match(/^(\s*)([-+*]|\d+[.)])\s+(.+)$/);if(listMatch){var entries=[];while(i<lines.length){var item=lines[i].match(/^(\s*)([-+*]|\d+[.)])\s+(.+)$/);if(!item)break;entries.push({indent:item[1].replace(/\t/g,'    ').length,type:/\d/.test(item[2].charAt(0))?'ol':'ul',text:item[3]});i++}html.push(renderMarkdownList(entries));continue}
-var paragraph=[];while(i<lines.length&&!isBlockStart(i)){paragraph.push(lines[i++])}if(!paragraph.length){paragraph.push(lines[i++])}html.push('<p>'+paragraph.map(function(value,index){var hard=/ {2,}$/.test(value)||/\\$/.test(value),clean=value.replace(/(?: {2,}|\\)$/,'').trim();return inlineMarkdown(clean)+(hard&&index<paragraph.length-1?'<br>':(index<paragraph.length-1?' ':''))}).join('')+'</p>');
+var listMatch=markdownListMarker(line);if(listMatch){var list=renderMarkdownList(lines,i);html.push(list.html);i=list.next;continue}
+var paragraph=[];while(i<lines.length&&!isBlockStart(i)){paragraph.push(lines[i++])}if(!paragraph.length){paragraph.push(lines[i++])}html.push((tightParagraphs?'':'<p>')+paragraph.map(function(value,index){var hard=/ {2,}$/.test(value)||/\\$/.test(value),clean=value.replace(/(?: {2,}|\\)$/,'').trim();return inlineMarkdown(clean)+(hard&&index<paragraph.length-1?'<br>':(index<paragraph.length-1?' ':''))}).join('')+(tightParagraphs?'':'</p>'));
 }
 return html.join('');
 }

@@ -24,3 +24,9 @@
 .markdown pre :is(.hljs-title,.hljs-built_in,.hljs-type),.markdown-body pre:not(.markdown-metadata pre) :is(.hljs-title,.hljs-built_in,.hljs-type){color:#9bc6ff}
 .markdown pre :is(.hljs-number,.hljs-attr,.hljs-name),.markdown-body pre:not(.markdown-metadata pre) :is(.hljs-number,.hljs-attr,.hljs-name){color:#f1b087}
 .markdown pre .hljs-comment,.markdown-body pre:not(.markdown-metadata pre) .hljs-comment{color:#a0adc0}
+
+/* Display formulas scroll within narrow message bubbles rather than widening the page. */
+.markdown-math-block{max-width:100%;min-width:0;overflow-x:auto;overflow-y:hidden;padding:4px 0}
+.markdown-math-block .katex-display{margin:.65em 0}
+.markdown .katex,.markdown-body .katex{font-size:1.1em}
+.math-source{white-space:pre-wrap;overflow-wrap:anywhere}

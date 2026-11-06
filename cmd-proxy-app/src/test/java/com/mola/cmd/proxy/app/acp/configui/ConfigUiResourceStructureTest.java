@@ -12,7 +12,7 @@ import static org.junit.Assert.assertTrue;
 
 public class ConfigUiResourceStructureTest {
     private static final Pattern LOCAL_RESOURCE = Pattern.compile(
-            "(?:href|src)=\"/(assets/(?:css|js)/[^\"]+)\"");
+            "(?:href|src)=\"/(assets/(?:css|js|vendor)/[^\"]+)\"");
 
     @Test
     public void keepsMarkupThinAndLoadsEveryModuleInDependencyOrder() throws Exception {
@@ -24,6 +24,7 @@ public class ConfigUiResourceStructureTest {
 
         List<String> expected = Arrays.asList(
                 "assets/js/theme.js",
+                "assets/vendor/katex/katex.min.css",
                 "assets/css/base.css",
                 "assets/css/channels.css",
                 "assets/css/starweave.css",
@@ -40,6 +41,7 @@ public class ConfigUiResourceStructureTest {
                 "assets/js/chat-history.js",
                 "assets/js/starweave.js",
                 "assets/js/highlight.min.js",
+                "assets/vendor/katex/katex.min.js",
                 "assets/js/resources.js",
                 "assets/js/channels.js",
                 "assets/js/agents.js",

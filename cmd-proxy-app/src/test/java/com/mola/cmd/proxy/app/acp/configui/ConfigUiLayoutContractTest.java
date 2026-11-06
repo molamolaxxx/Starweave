@@ -562,7 +562,7 @@ public class ConfigUiLayoutContractTest {
         assertTrue(html.contains("id=\"resourceViewer\""));
         assertTrue(html.contains("/api/agent-resources/tree?robot="));
         assertTrue(html.contains("/api/agent-resources/content?robot="));
-        assertTrue(html.contains("function renderMarkdown(markdown)"));
+        assertTrue(html.contains("function renderMarkdown(markdown,"));
         assertTrue(html.contains("function renderStructuredMemory(content,title,fileName)"));
         assertTrue(html.contains("function renderMemoryIndex(index,title)"));
         assertTrue(html.contains("class=\"memory-index-card\""));
@@ -584,7 +584,7 @@ public class ConfigUiLayoutContractTest {
         assertTrue(html.contains("function splitMarkdownTableRow(line)"));
         assertTrue(html.contains("function markdownTableAlignments(line)"));
         assertTrue(html.contains("class=\"markdown-table-wrap\""));
-        assertTrue(html.contains("function renderMarkdownList(entries)"));
+        assertTrue(html.contains("function renderMarkdownList(lines,start)"));
         assertTrue(html.contains("class=\"task-list-item\""));
         assertTrue(html.contains("class=\"markdown-task\" type=\"checkbox\" disabled"));
         assertTrue(html.contains("loading=\"lazy\" referrerpolicy=\"no-referrer\""));

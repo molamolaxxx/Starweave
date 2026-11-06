@@ -128,6 +128,24 @@ public class ConfigUiStaticAssetHttpTest {
     }
 
     @Test
+    public void servesBundledMathRendererStylesAndFonts() throws Exception {
+        String[] paths = {"/assets/vendor/katex/katex.min.js",
+                "/assets/vendor/katex/katex.min.css",
+                "/assets/vendor/katex/fonts/KaTeX_Main-Regular.woff2"};
+        String[] types = {"application/javascript; charset=utf-8",
+                "text/css; charset=utf-8", "font/woff2"};
+        for (int i = 0; i < paths.length; i++) {
+            HttpURLConnection connection = open(paths[i]);
+            try {
+                assertEquals(paths[i], 200, connection.getResponseCode());
+                assertEquals(types[i], connection.getHeaderField("Content-Type"));
+                assertEquals("nosniff", connection.getHeaderField("X-Content-Type-Options"));
+                assertTrue(readAll(connection.getInputStream()).length > 1000);
+            } finally { connection.disconnect(); }
+        }
+    }
+
+    @Test
     public void supportsHeadAndRejectsWritesAndUnlistedPaths() throws Exception {
         HttpURLConnection head = open("/assets/js/core.js");
         head.setRequestMethod("HEAD");
