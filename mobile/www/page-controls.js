@@ -6,6 +6,30 @@ function starweaveInstallPageControls(serverUrl) {
   var bridge = window.cordova_iab || (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cordova_iab);
   if (!bridge || typeof bridge.postMessage !== 'function') return;
   window.starweaveMobileControlsInstalled = true;
+  // Bytes stay in this authenticated WebView; the native picker receives no URL or cookies.
+  var pendingSave = null, saveSequence = 0;
+  window.starweaveCompleteSave = function (id, error, result) {
+    if (!pendingSave || pendingSave.id !== id) return;
+    var pending = pendingSave; pendingSave = null;
+    if (error) pending.reject(new Error(error)); else pending.resolve(result || {});
+  };
+  window.starweaveSaveFile = function (blob, fileName) {
+    if (pendingSave) return Promise.reject(new Error('已有文件正在保存'));
+    if (!blob || blob.size > 20 * 1024 * 1024) return Promise.reject(new Error('文件超过 20 MiB'));
+    return new Promise(function (resolve, reject) {
+      var id = Date.now() + '-' + (++saveSequence) + '-' + Math.random().toString(36).slice(2), reader = new FileReader();
+      pendingSave = {id: id, resolve: resolve, reject: reject};
+      reader.onerror = function () { window.starweaveCompleteSave(id, '读取下载内容失败'); };
+      reader.onload = function () {
+        try {
+          bridge.postMessage(JSON.stringify({type: 'starweave-save-file', id: id,
+            fileName: String(fileName || 'download').replace(/[\\/\x00-\x1f]/g, '_').slice(0, 180),
+            mediaType: blob.type || 'application/octet-stream', contentBase64: String(reader.result).split(',')[1]}));
+        } catch (error) { window.starweaveCompleteSave(id, '无法打开系统保存窗口'); }
+      };
+      reader.readAsDataURL(blob);
+    });
+  };
   // WebView cannot create browser tabs; forward link clicks through the limited bridge.
   function openExternal(value) {
     var url;

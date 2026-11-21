@@ -28,7 +28,16 @@ public class RegistryManagerTest {
             try{client.request(url,"register",input);fail();}catch(IOException expected){}
             int port;try(ServerSocket socket=new ServerSocket(0)){port=socket.getLocalPort();}
             JSONObject settings=new JSONObject();settings.put("serverEnabled",true);settings.put("tunnelPort",port);
+            settings.put("expectedVersion", manager.settings().getString("configVersion"));
             JSONObject result=client.request(url,"settings",settings);assertFalse(result.containsKey("serverCredential"));assertFalse(result.containsKey("clientCredential"));
+            settings.put("serverEnabled", false);
+            try {
+                client.request(url, "settings", settings);
+                fail("Stale registry settings were accepted");
+            } catch (IOException expected) {
+                assertTrue(expected.getMessage().contains("版本已变化"));
+            }
+            assertTrue(manager.settings().getBooleanValue("serverEnabled"));
             assertTrue(tunnel.started.await(3,TimeUnit.SECONDS));
             long deadline=System.currentTimeMillis()+3000;while(!"RUNNING".equals(manager.settings().getString("serverStatus"))&&System.currentTimeMillis()<deadline)Thread.sleep(20);
             assertEquals("RUNNING",manager.settings().getString("serverStatus"));

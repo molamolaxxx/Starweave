@@ -193,19 +193,56 @@ public class RemoteBrowserIntegrationTest {
         assertTrue(Files.exists(RemoteResources.skillRoot(robot()).getParent().resolve("browser-sessions/session-one.json")));
         assertFalse(Files.exists(RemoteResources.skillRoot(robot()).getParent().resolve("sessions/session-one.json")));
     }
-    @Test(timeout=15000) public void rejectsSameNameDifferentIdentityAndWebsiteOrigins() throws Exception {
-        Peer other=new Peer("different-browser-identity-123");other.connect();
-        assertNotNull(other.ended.poll(5,TimeUnit.SECONDS)); assertTrue(RemoteAcpManager.online("browser-test"));
+    @Test(timeout=15000) public void sameNameNewIdentityAndPortRetainsConfigurationAndSnapshots() throws Exception {
+        JSONObject before = JSON.parseObject(new String(Files.readAllBytes(config), StandardCharsets.UTF_8)).getJSONArray("robots").getJSONObject(0);
+        String originalHash = before.getString("remoteIdentityHash");
+        ChannelConfigFileStore.updateConfig(config, root -> root.getJSONArray("robots").getJSONObject(0).put("model", "retained-model"));
+        JsonObject snapshot = JsonParser.parseString("{\"version\":1,\"engine\":\"pi-browser-0.75.3\",\"sessionId\":\"retained-session\",\"cwd\":\"/browser/browser-identity-stable-123\",\"messages\":[],\"history\":[]}").getAsJsonObject();
+        byte[] bytes = snapshot.toString().getBytes(StandardCharsets.UTF_8);
+        JsonObject upload = Wire.frame("sessions_request", null); upload.addProperty("requestId", "backup"); upload.addProperty("sessionId", "retained-session"); upload.addProperty("base", ""); SessionSnapshots.content(upload, bytes); peer.send(upload);
+        assertFalse(peer.take("sessions_response").has("error"));
+        Peer original = peer;
+        base = "http://127.0.0.1:" + (http.getAddress().getPort() + 1);
+        peer = new Peer("different-browser-identity-123"); peer.connect(); peer.take("registered");
+        assertEquals("retained-model", peer.take("config").getAsJsonObject("config").get("model").getAsString());
+        assertNotNull(original.ended.poll(5, TimeUnit.SECONDS));
+        assertTrue(RemoteAcpManager.online("browser-test"));
+        JSONObject saved = JSON.parseObject(new String(Files.readAllBytes(config), StandardCharsets.UTF_8));
+        assertEquals(1, saved.getJSONArray("robots").size());
+        assertEquals(originalHash, saved.getJSONArray("robots").getJSONObject(0).getString("remoteIdentityHash"));
+        JsonObject pull = Wire.frame("sessions_request", null); pull.addProperty("requestId", "restore"); pull.addProperty("sessionId", "retained-session"); pull.addProperty("pull", true); peer.send(pull);
+        assertArrayEquals(bytes, SessionSnapshots.decode(peer.take("sessions_response")));
+    }
+    @Test(timeout=15000) public void rejectsInvalidAccessToken() throws Exception {
+        Peer other = new Peer("different-browser-identity-123"); other.accessToken = "wrong-token";
+        try {
+            other.connect(); assertNotNull(other.ended.poll(5, TimeUnit.SECONDS));
+            assertTrue(RemoteAcpManager.online("browser-test")); assertTrue(peer.ended.isEmpty());
+        } finally { if (other.socket != null) other.socket.cancel(); }
+    }
+    @Test(timeout=15000) public void rejectsNameOwnedByLocalOrJvmAgent() throws Exception {
+        for (boolean jvm : new boolean[]{false, true}) {
+            ChannelConfigFileStore.updateConfig(config, root -> {
+                JSONObject robot = root.getJSONArray("robots").getJSONObject(0);
+                robot.put("agentProvider", jvm ? "REMOTE_STARCORE_ACP" : "JAVA_PI_ACP");
+                robot.put("remoteHostKind", "jvm");
+            });
+            Peer other = new Peer("different-browser-identity-123");
+            try { other.connect(); assertNotNull(other.ended.poll(5, TimeUnit.SECONDS)); }
+            finally { if (other.socket != null) other.socket.cancel(); }
+        }
+    }
+    @Test(timeout=15000) public void rejectsWebsiteOrigins() throws Exception {
         CountDownLatch rejected=new CountDownLatch(1);
         WebSocket bad=client.newWebSocket(new Request.Builder().url(wsUrl).header("Origin","https://untrusted.example").build(),new WebSocketListener(){ public void onFailure(WebSocket ws,Throwable t,Response response){ if(response!=null&&response.code()==403)rejected.countDown(); }});
         assertTrue(rejected.await(5,TimeUnit.SECONDS));bad.cancel();
     }
     private class Peer extends WebSocketListener {
-        final String identity; WebSocket socket;
+        final String identity; WebSocket socket; String accessToken = "browser-test";
         final BlockingQueue<JsonObject> messages=new LinkedBlockingQueue<>(); final BlockingQueue<Boolean> ended=new LinkedBlockingQueue<>();
         Peer(String identity){this.identity=identity;}
         void connect(){socket=client.newWebSocket(new Request.Builder().url(wsUrl).header("Origin","chrome-extension://test").build(),this);}
-        public void onOpen(WebSocket ws,Response response){socket=ws;JsonObject hello=Wire.frame("register",null);hello.addProperty("protocolVersion",1);hello.addProperty("name","browser-test");hello.addProperty("identity",identity);hello.addProperty("workspace","/browser/"+identity);hello.addProperty("platform","BROWSER");hello.addProperty("starweaveUrl",base);hello.addProperty("accessToken","browser-test");hello.addProperty("sessionSyncVersion",1);send(hello);}
+        public void onOpen(WebSocket ws,Response response){socket=ws;JsonObject hello=Wire.frame("register",null);hello.addProperty("protocolVersion",1);hello.addProperty("name","browser-test");hello.addProperty("identity",identity);hello.addProperty("workspace","/browser/"+identity);hello.addProperty("platform","BROWSER");hello.addProperty("starweaveUrl",base);hello.addProperty("accessToken",accessToken);hello.addProperty("sessionSyncVersion",1);send(hello);}
         public void onMessage(WebSocket ws,String text){JsonObject frame=JsonParser.parseString(text).getAsJsonObject();String type=Wire.str(frame,"type");
             if(type.equals("config")){JsonObject ack=Wire.frame("config_ack",null);ack.add("version",frame.get("version"));ack.addProperty("ready",frame.getAsJsonObject("config").has("model")&&!Wire.str(frame.getAsJsonObject("config"),"model").isEmpty());send(ack);}
             if(type.equals("open")){send(Wire.frame("opened",Wire.str(frame,"runtimeId")));return;}

@@ -1,5 +1,8 @@
 package com.mola.cmd.proxy.app.acp.channel;
 
+import com.mola.cmd.proxy.app.acp.AcpRobotParam;
+import com.mola.cmd.proxy.app.acp.acpclient.AcpClient;
+import com.mola.cmd.proxy.app.acp.acpclient.AcpClientIdentity;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelReplyRoute;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelBinding;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelConfig;
@@ -12,6 +15,9 @@ import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnContext;
 import com.mola.cmd.proxy.app.acp.talkto.TalkToContextInjector;
 import com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToRequest;
+import com.mola.cmd.proxy.app.acp.team.TeamClientRegistry;
+import com.mola.cmd.proxy.app.acp.team.ChannelConversationRoutingTest;
+import com.mola.cmd.proxy.app.acp.team.talkto.TeamTalkToDispatcher;
 import com.mola.cmd.proxy.app.acp.team.talkto.TeamTalkToContextInjector;
 import com.mola.cmd.proxy.app.acp.team.model.TeamDefinition;
 import com.mola.cmd.proxy.app.acp.team.model.TeamMemberDefinition;
@@ -53,6 +59,49 @@ public class ChannelTalkToGatewayTest {
         assertTrue(gateway.hasEnabledChannelForGroup("team:team-1:member-a"));
         binding.getConversationMappings().get(0).setTeamMemberId("member-b");
         assertNull(gateway.restoreChannelTurn(context, "team:team-1:member-a"));
+    }
+
+    @Test
+    public void allowlistChecksConversationTypeAndAddressBeforeBinding() throws Exception {
+        CountDownLatch replied = new CountDownLatch(1);
+        RecordingAdapter adapter = new RecordingAdapter() {
+            @Override public ChannelSendResult send(ChannelReplyRoute route, String markdown) {
+                ChannelSendResult result = super.send(route, markdown);
+                replied.countDown();
+                return result;
+            }
+        };
+        ChannelConfig config = com.alibaba.fastjson.JSON.parseObject(
+                "{\"id\":\"wecom-main\",\"inboundAllowlistEnabled\":true,"
+                + "\"inboundAllowlist\":[{\"chatType\":\"group\",\"conversationId\":\"same\"},"
+                + "{\"chatType\":\"single\",\"conversationId\":\"allowed-user\"}]}",
+                ChannelConfig.class);
+        config.setBinding(new ChannelBinding());
+        Map<String, ChannelConfig> configs = Collections.singletonMap(config.getId(), config);
+        ChannelTalkToGateway gateway = new ChannelTalkToGateway(
+                Collections.singletonMap(config.getId(), adapter), configs);
+        ChannelTalkToBridge bridge = new ChannelTalkToBridge(configs, binding -> {
+            throw new AssertionError("unlisted conversation must not resolve a client");
+        }, gateway);
+
+        ChannelReplyRoute group = new ChannelReplyRoute("req", "msg", "other-user", "same", "group", 0);
+        ChannelReplyRoute allowedPrivate = new ChannelReplyRoute("req", "msg", "allowed-user", "other", "single", 0);
+        ChannelReplyRoute deniedPrivate = new ChannelReplyRoute("req", "msg", "same", "same", "single", 0);
+        assertFalse(bridge.rejectUnlistedConversation(config.getId(), group));
+        assertFalse(bridge.rejectUnlistedConversation(config.getId(), allowedPrivate));
+        com.mola.cmd.proxy.app.acp.channel.model.ChannelEvent event =
+                new com.mola.cmd.proxy.app.acp.channel.model.ChannelEvent(
+                        config.getId(), "msg", "same", "sender", "hello", deniedPrivate);
+        assertEquals(ChannelTalkToBridge.CONVERSATION_NOT_ALLOWLISTED, bridge.onEvent(event).getReason());
+        assertTrue(replied.await(5, TimeUnit.SECONDS));
+        assertTrue(adapter.lastMarkdown.contains("无权限"));
+        assertEquals(1, adapter.preciseCalls.get());
+
+        config.setInboundAllowlist(Collections.emptyList());
+        assertFalse(config.isConversationAllowed(group));
+        config.setInboundAllowlistEnabled(false);
+        assertTrue(config.isConversationAllowed(deniedPrivate));
+        assertTrue(new ChannelConfig().isConversationAllowed(deniedPrivate));
     }
 
     @Test
@@ -281,6 +330,45 @@ public class ChannelTalkToGatewayTest {
 
         assertEquals("chat-42", adapter.lastChatId);
         assertEquals(1, adapter.calls.get());
+    }
+
+    @Test
+    public void scheduledTeamClientRestoresAndSendsToItsMappedConversation() throws Exception {
+        RecordingAdapter adapter = new RecordingAdapter();
+        ChannelConfig config = config(null, "different-default");
+        ChannelBinding binding = ChannelConversationRoutingTest.binding();
+        binding.setConversationMappings(Collections.singletonList(
+                ChannelConversationRoutingTest.mapping("group", "chat-42", "member-1")));
+        config.setBinding(binding);
+        ChannelTalkToGateway gateway = new ChannelTalkToGateway(
+                Collections.singletonMap(config.getId(), adapter),
+                Collections.singletonMap(config.getId(), config));
+        TeamTalkToDispatcher dispatcher = new TeamTalkToDispatcher(
+                proactiveTeamRuntime(), new TeamClientRegistry(), event -> {});
+        dispatcher.registerExternalGateway(gateway);
+
+        String owner = "team:team-1:member-1";
+        AcpClientIdentity identity = AcpClientIdentity.team(
+                "team-acp-member-1", "team-acp-instance", "team/team-1/member-1",
+                "owner-1", "team-1", "member-1", "source");
+        AcpRobotParam robot = new AcpRobotParam();
+        robot.setName("source");
+        try (AcpClient client = new AcpClient(".", identity, robot)) {
+            client.setTalkToSupport(dispatcher, new TalkToContextInjector(), Collections.emptyMap());
+            ChannelDeliveryContext delivery = new ChannelDeliveryContext(
+                    config.getId(), "group", "chat-42", "user-42", "Mola", owner);
+
+            ChannelTurnContext restored = client.promptOptionsForScheduleExecution(null, delivery)
+                    .getChannelTurnContext();
+
+            assertNotNull(restored);
+            assertEquals(owner, restored.getOwnerKey());
+            String result = dispatcher.deliver(new TalkToRequest(restored.getReplyTarget(),
+                    "群提醒", 0), "member-1", "owner-1", client.getGroupId(), null);
+            assertTrue(result, result.contains("已发送到当前会话"));
+            assertEquals("chat-42", adapter.lastChatId);
+            assertEquals(1, adapter.proactiveCalls.get());
+        }
     }
 
     @Test

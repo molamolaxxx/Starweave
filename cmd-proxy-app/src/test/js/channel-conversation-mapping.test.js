@@ -124,3 +124,29 @@ test('unnamed groups are distinguishable by ID suffix without expanding the clos
     const {context:c}=fixture()
     assert.equal(c.channelConversationTitle({chatType:'group',displayName:'未提供群名',id:'wr57CoCQAA7xq6K6ZeTVE1VoS45Hxohq'}),'[群聊] 未提供群名 · S45Hxohq')
 })
+
+test('allowlist uses the shared preview picker and keeps entries when switched off', () => {
+    const {context:c, nodes} = fixture()
+    nodes.channelAllowlistSection = {innerHTML:''}
+    c.channelDialogDraft.knownChatTargets = [
+        {id:'same', chatType:'group', displayName:'群名', lastMessagePreview:'群里说的话'},
+        {id:'same', chatType:'single', displayName:'用户', lastMessagePreview:'私聊说的话'}
+    ]
+    c.setChannelAllowlistEnabled(true)
+    c.addChannelAllowlistEntry()
+    assert.match(nodes.channelAllowlistSection.innerHTML, /channelAllowlistChat_0/)
+    assert.match(nodes.channelAllowlistSection.innerHTML, /chooseChannelMappingOption\(0,this.dataset.key,true\)/)
+    assert.match(c.channelMappingOptions(0,'群里说的话',true), /最新消息：群里说的话/)
+    c.setChannelMappingConversation(0,JSON.stringify(['group','same']),true)
+    c.addChannelAllowlistEntry()
+    assert.doesNotMatch(c.channelMappingOptions(1,'',true), /群里说的话/)
+    assert.match(c.channelMappingOptions(1,'',true), /私聊说的话/)
+    c.setChannelMappingConversation(1,JSON.stringify(['single','same']),true)
+    c.setChannelAllowlistEnabled(false)
+    assert.equal(nodes.channelAllowlistSection.innerHTML, '')
+    c.setChannelAllowlistEnabled(true)
+    assert.equal(c.channelDialogDraft.inboundAllowlist.length, 2)
+    c.removeChannelAllowlistEntry(0)
+    assert.equal(c.channelDialogDraft.inboundAllowlist[0].chatType, 'single')
+    assert.equal(c.channelDialogDraft.binding.conversationMappings.length, 0)
+})

@@ -312,7 +312,8 @@ private fun startAcpServices(config: JSONObject) {
     AcpProxy.start(
         groupIdList, robotsJsonStr, chatterIdsJsonStr,
         groupWorkDirMap, groupRobotMap, teamSourceGroupRobotMap,
-        allRobots, channels, agentGatewayServerConfig, agentGateways)
+        allRobots, channels, agentGatewayServerConfig, agentGateways,
+        config.getJSONObject("talkTo")?.getString("busyMode") ?: "QUEUE")
 }
 
 private fun startConfigUiServer(config: JSONObject) {

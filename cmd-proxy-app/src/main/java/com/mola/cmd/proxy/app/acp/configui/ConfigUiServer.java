@@ -1,6 +1,7 @@
 package com.mola.cmd.proxy.app.acp.configui;
 
 import com.alibaba.fastjson.JSON;
+import com.mola.cmd.proxy.app.utils.ConfigVersion;
 import com.alibaba.fastjson.JSONObject;
 import com.alibaba.fastjson.serializer.SerializerFeature;
 import com.mola.cmd.proxy.app.acp.channel.ChannelConfigFileStore;
@@ -309,6 +310,8 @@ public class ConfigUiServer {
         createProtectedContext("/api/item-refresh-status",
                 proxied(this::handleItemRefreshStatus));
         createProtectedContext("/api/browse-dir", proxied(this::handleBrowseDir));
+        createProtectedContext("/api/check-dir", proxied(this::handleCheckDir));
+        createProtectedContext("/api/create-dir", proxied(this::handleCreateDir));
         createProtectedContext("/api/agent-resources/export",
                 proxied(exchange -> handleAgentResourceMigration(exchange, false)));
         createProtectedContext("/api/agent-resources/import",
@@ -333,6 +336,8 @@ public class ConfigUiServer {
                 proxied(exchange -> handleStarweaveResources(exchange, "preview")));
         createProtectedContext("/api/starweave/v1/sessions/resources/download",
                 proxied(exchange -> handleStarweaveResources(exchange, "download")));
+        createProtectedContext("/api/starweave/v1/sessions/file-download",
+                proxied(exchange -> handleStarweaveFileDownload(exchange, false)));
         createProtectedContext("/api/starweave/v1/sessions/file-preview",
                 proxied(exchange -> handleStarweaveFilePreview(exchange, false)));
         createProtectedContext("/api/starweave/v1/sessions/cancel",
@@ -371,6 +376,8 @@ public class ConfigUiServer {
                 proxied(exchange -> handleStarweaveTeamResources(exchange, "preview")));
         createProtectedContext("/api/starweave/v1/teams/resources/download",
                 proxied(exchange -> handleStarweaveTeamResources(exchange, "download")));
+        createProtectedContext("/api/starweave/v1/teams/file-download",
+                proxied(exchange -> handleStarweaveFileDownload(exchange, true)));
         createProtectedContext("/api/starweave/v1/teams/file-preview",
                 proxied(exchange -> handleStarweaveFilePreview(exchange, true)));
         createProtectedContext("/api/update-jar", proxied(this::handleUpdateJar));
@@ -462,8 +469,12 @@ public class ConfigUiServer {
             sendResponse(exchange, 405, "text/plain", "Method Not Allowed"); return;
         }
         JSONObject result;
-        try { result = McpAuthManager.getInstance().updatePolicy(JSON.parseObject(readBody(exchange))); }
-        catch (Exception e) { result = apiError("INVALID_REQUEST", e.getMessage()); }
+        try { result = McpAuthManager.getInstance().updatePolicyVersioned(JSON.parseObject(readBody(exchange))); }
+        catch (ConfigVersion.Conflict e) {
+            sendResponse(exchange, 409, "application/json",
+                    apiError("VERSION_CONFLICT", e.getMessage()).toJSONString());
+            return;
+        } catch (Exception e) { result = apiError("INVALID_REQUEST", e.getMessage()); }
         sendResponse(exchange, result.getBooleanValue("success") ? 200 : 400,
                 "application/json", JSON.toJSONString(result));
     }
@@ -562,8 +573,8 @@ public class ConfigUiServer {
                 if ("GET".equals(method)) result = channel != null ? manager.get(channel, null) : manager.list(owner,
                         param(exchange, "query"), param(exchange, "status"), intParam(exchange, "page", 1), intParam(exchange, "pageSize", 10));
                 else if ("POST".equals(method)) result = manager.create(body.has("ownerPath") ? body.get("ownerPath").getAsString() : "", body);
-                else if ("PUT".equals(method)) result = manager.update(channel, null, body);
-                else if ("DELETE".equals(method)) result = manager.delete(channel, null);
+                else if ("PUT".equals(method)) result = manager.updateVersioned(channel, body);
+                else if ("DELETE".equals(method)) result = manager.deleteVersioned(channel, param(exchange, "expectedVersion"));
                 else { sendResponse(exchange, 405, "application/json", "{\"message\":\"Method Not Allowed\"}"); return; }
             } else if ("/api/observations/v1/test".equals(path) && "POST".equals(method)) {
                 result = manager.test(body.has("ownerPath") ? body.get("ownerPath").getAsString() : "", body);
@@ -576,6 +587,8 @@ public class ConfigUiServer {
             else if ("/api/observations/v1/stats".equals(path) && "GET".equals(method)) result = manager.stats();
             else { sendResponse(exchange,"GET".equals(method)?404:405,"application/json","{\"message\":\"观测接口不存在\"}"); return; }
             sendResponse(exchange,200,"application/json",result.toString());
+        } catch (ConfigVersion.Conflict error) {
+            sendResponse(exchange,409,"application/json",observationError(error.getMessage()));
         } catch (IllegalArgumentException error) {
             sendResponse(exchange,400,"application/json",observationError(error.getMessage()));
         } catch (Exception error) {
@@ -602,11 +615,16 @@ public class ConfigUiServer {
                 } else if ("PUT".equals(method)) {
                     JSONObject body = JSON.parseObject(new String(
                             readAllBytes(exchange.getRequestBody()), StandardCharsets.UTF_8));
+                    if (body == null || body.getString("expectedVersion") == null) {
+                        throw new ConfigVersion.Conflict();
+                    }
                     result = ScheduleAdminApiBridge.update(param(exchange, "ownerPath"),
-                            param(exchange, "taskId"), body == null ? new JSONObject() : body);
+                            param(exchange, "taskId"), body);
                 } else if ("DELETE".equals(method)) {
+                    String expectedVersion = param(exchange, "expectedVersion");
+                    if (expectedVersion == null) throw new ConfigVersion.Conflict();
                     result = ScheduleAdminApiBridge.delete(param(exchange, "ownerPath"),
-                            param(exchange, "taskId"));
+                            param(exchange, "taskId"), expectedVersion);
                 } else {
                     sendResponse(exchange, 405, "application/json",
                             "{\"ok\":false,\"code\":\"METHOD_NOT_ALLOWED\",\"message\":\"Method Not Allowed\"}");
@@ -626,6 +644,9 @@ public class ConfigUiServer {
                 return;
             }
             sendResponse(exchange, 200, "application/json", result.toJSONString());
+        } catch (ConfigVersion.Conflict error) {
+            sendResponse(exchange, 409, "application/json",
+                    apiError("VERSION_CONFLICT", error.getMessage()).toJSONString());
         } catch (ScheduleAdminApiBridge.ApiException error) {
             JSONObject result = new JSONObject(true);
             result.put("ok", false);
@@ -862,19 +883,18 @@ public class ConfigUiServer {
 
     private void handleGetConfig(HttpExchange exchange) throws IOException {
         Path path = Paths.get(CONFIG_PATH);
-        if (!Files.exists(path)) {
-            sendResponse(exchange, 200, "application/json", "{}");
-            return;
-        }
-        String raw = new String(Files.readAllBytes(path), StandardCharsets.UTF_8);
+        String raw = Files.exists(path)
+                ? new String(Files.readAllBytes(path), StandardCharsets.UTF_8) : "{}";
         // 通过 fastjson 解析再序列化，确保输出标准 JSON（消除尾逗号等非标准语法）
         JSONObject json = JSON.parseObject(raw);
+        json.put(ChannelConfigFileStore.UI_VERSION, ChannelConfigFileStore.uiVersion(json));
         if (remoteAcpManager != null) remoteAcpManager.project(json);
         appendDshRuntimeProjection(json);
         appendProviderRuntimeProjection(json);
         maskChannelSecrets(json);
         com.mola.cmd.proxy.app.acp.acpclient.agent.EmbeddedPiConfigStore.mask(json, SECRET_MASK);
         String content = JSON.toJSONString(json, SerializerFeature.PrettyFormat);
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
         sendResponse(exchange, 200, "application/json", content);
     }
 
@@ -888,6 +908,12 @@ public class ConfigUiServer {
         JSONObject json = JSON.parseObject(body);
         try {
             httpThreadPoolSize(json);
+            JSONObject talkTo = json.getJSONObject("talkTo");
+            if (talkTo != null && talkTo.containsKey("busyMode")
+                    && !"QUEUE".equals(talkTo.get("busyMode"))
+                    && !"INTERRUPT".equals(talkTo.get("busyMode"))) {
+                throw new IllegalArgumentException("talkTo.busyMode 必须是 QUEUE 或 INTERRUPT");
+            }
         } catch (IllegalArgumentException e) {
             JSONObject error = new JSONObject(true);
             error.put("error", e.getMessage());
@@ -957,8 +983,14 @@ public class ConfigUiServer {
             sendResponse(exchange, 400, "application/json", JSON.toJSONString(error));
             return;
         }
+        String version;
         try {
-            ChannelConfigFileStore.saveUiConfig(json, SECRET_MASK);
+            version = ChannelConfigFileStore.saveVersionedUiConfig(json, SECRET_MASK);
+        } catch (ConfigVersion.Conflict e) {
+            JSONObject error = apiError("VERSION_CONFLICT", e.getMessage());
+            error.put("error", e.getMessage());
+            sendResponse(exchange, 409, "application/json", error.toJSONString());
+            return;
         } catch (IllegalArgumentException e) {
             JSONObject error = new JSONObject(true);
             error.put("error", e.getMessage());
@@ -978,6 +1010,7 @@ public class ConfigUiServer {
             }
         }
         savedResponse.put("embeddedPiStates", piStates);
+        savedResponse.put(ChannelConfigFileStore.UI_VERSION, version);
         sendResponse(exchange, 200, "application/json", savedResponse.toJSONString());
     }
 
@@ -1688,6 +1721,38 @@ public class ConfigUiServer {
         } catch (Exception e) {
             sendStarweaveError(exchange, requestId, e);
         }
+    }
+
+    private void handleStarweaveFileDownload(HttpExchange exchange, boolean team) throws IOException {
+        if (!allowStarweaveOrigin(exchange)) return;
+        if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, "text/plain", "Method Not Allowed"); return;
+        }
+        String requestId = null;
+        try {
+            JSONObject request = JSON.parseObject(readBody(exchange, 64L * 1024L));
+            if (request == null) throw new IllegalArgumentException("request body is required");
+            requestId = request.getString("requestId");
+            String target = request.getString("target");
+            request.put("path", target);
+            TextFilePreviewResult result = team ? StarweaveTeamApiBridge.downloadFile(request)
+                    : StarweaveSessionApiBridge.downloadFile(requestId, request.getString("groupId"),
+                        request.getString("sessionId"), request.getLongValue("generation"), target);
+            if (!result.isAccepted()) {
+                sendResponse(exchange, filePreviewStatus(false, result.getCode()), "application/json",
+                        JSON.toJSONString(starweaveEnvelope(requestId, false, result.getCode(), result.getMessage(), null)));
+                return;
+            }
+            byte[] bytes = (byte[]) result.getData().get("bytes");
+            String name = (String) result.getData().get("fileName");
+            exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
+            exchange.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            exchange.getResponseHeaders().set("Content-Disposition", "attachment; filename*=UTF-8''"
+                    + java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20"));
+            exchange.sendResponseHeaders(200, bytes.length == 0 ? -1 : bytes.length);
+            try (OutputStream output = exchange.getResponseBody()) { output.write(bytes); }
+        } catch (Exception e) { sendStarweaveError(exchange, requestId, e); }
     }
 
     private static int filePreviewStatus(boolean accepted, String code) {
@@ -2555,7 +2620,19 @@ public class ConfigUiServer {
             dirPath = System.getProperty("user.home");
         }
 
-        File dir = Paths.get(dirPath).toAbsolutePath().normalize().toFile();
+        JSONObject checked = DirectoryAccess.check(dirPath);
+        if (!checked.getBooleanValue("ok")) {
+            checked.put("error", checked.getString("message"));
+            try {
+                File requested = DirectoryAccess.path(dirPath).toFile();
+                checked.put("path", requested.getPath());
+                checked.put("parent", requested.getParent());
+            } catch (IllegalArgumentException ignored) { }
+            checked.put("roots", directoryEntries(File.listRoots()));
+            sendResponse(exchange, 200, "application/json", checked.toJSONString());
+            return;
+        }
+        File dir = DirectoryAccess.path(dirPath).toFile();
         JSONObject result = new JSONObject();
         result.put("path", dir.getPath());
         result.put("parent", dir.getParent());
@@ -2569,11 +2646,36 @@ public class ConfigUiServer {
         }
 
         File[] children = dir.listFiles(File::isDirectory);
+        if (children == null) {
+            result.put("error", "无法读取目录，请检查访问权限");
+        }
         if (children != null) {
             java.util.Arrays.sort(children, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
         }
         result.put("dirs", directoryEntries(children));
         sendResponse(exchange, 200, "application/json", JSON.toJSONString(result));
+    }
+
+    private void handleCheckDir(HttpExchange exchange) throws IOException {
+        if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, "text/plain", "Method Not Allowed");
+            return;
+        }
+        sendResponse(exchange, 200, "application/json", DirectoryAccess.check(param(exchange, "path")).toJSONString());
+    }
+
+    private void handleCreateDir(HttpExchange exchange) throws IOException {
+        if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, "text/plain", "Method Not Allowed");
+            return;
+        }
+        JSONObject result;
+        try {
+            result = DirectoryAccess.create(JSON.parseObject(readBody(exchange, 16L * 1024L)));
+        } catch (Exception e) {
+            result = DirectoryAccess.failure(new IllegalArgumentException("目录请求格式无效"));
+        }
+        sendResponse(exchange, result.getBooleanValue("ok") ? 200 : 422, "application/json", result.toJSONString());
     }
 
     private void handleAgentResourceMigration(HttpExchange exchange, boolean importing) throws IOException {

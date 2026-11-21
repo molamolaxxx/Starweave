@@ -450,8 +450,16 @@ public final class StarweaveTeamApiBridge {
         TeamMemberCommand command = resourceCommand(current, request);
         String requestId = textOr(request.getString("requestId"), UUID.randomUUID().toString());
         com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewResult preview =
-                current.manager.readTextFile(requestId, command);
+                current.manager.previewFile(requestId, command);
         return JSON.parseObject(GSON.toJson(preview));
+    }
+
+    public static com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewResult downloadFile(JSONObject request) {
+        Runtime current = requireRuntime();
+        if (isCoordinated(request)) return com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewResult.error(
+                request.getString("requestId"), "REMOTE_FILE_PREVIEW_UNSUPPORTED",
+                "跨实例团队成员暂不支持文件下载", false);
+        return current.manager.downloadFile(request.getString("requestId"), resourceCommand(current, request));
     }
 
     public static com.mola.cmd.proxy.app.acp.team.TeamResourcePayload downloadResource(

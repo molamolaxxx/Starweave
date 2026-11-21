@@ -84,6 +84,7 @@ public class ChannelUserBehaviorTest {
         configs.put(config.getId(), config);
         RecordingBusyClient client = new RecordingBusyClient();
         RecordingDispatcher dispatcher = new RecordingDispatcher(client);
+        dispatcher.setInterruptWhenBusy(true);
         ChannelTalkToGateway gateway = new ChannelTalkToGateway(
                 Collections.emptyMap(), configs);
         ChannelTalkToBridge bridge = new ChannelTalkToBridge(

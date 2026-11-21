@@ -35,13 +35,13 @@ public class RegistryEnvironmentAccessHttpTest {
         center.createContext("/", exchange -> proxy.forward(exchange, target.getBoundPort())); center.start();
         String base = "http://127.0.0.1:" + center.getAddress().getPort();
         try {
-            for (String path : new String[]{"/api/config", "/api/starweave/v1/sessions", "/api/registry/settings", "/api/starweave/v1/sessions/resources/download", "/api/starweave/v1/sessions/stream", "/api/starweave/v1/teams/stream"}) {
+            for (String path : new String[]{"/api/check-dir", "/api/create-dir", "/api/config", "/api/starweave/v1/sessions", "/api/registry/settings", "/api/starweave/v1/sessions/resources/download", "/api/starweave/v1/sessions/stream", "/api/starweave/v1/teams/stream"}) {
                 try (Response response = browser.newCall(new Request.Builder().url(base + path + "?instance=remote-test").build()).execute()) {
                     assertEquals(path, 401, response.code()); assertTrue(response.body().string().contains("ENVIRONMENT_LOCKED"));
                 }
             }
             String direct = "http://127.0.0.1:" + target.getBoundPort();
-            for (String path : new String[]{"/api/config", "/api/registry/settings", "/api/starweave/v1/sessions", "/api/starweave/v1/sessions/resources/download", "/api/starweave/v1/sessions/stream", "/api/starweave/v1/teams/stream"}) {
+            for (String path : new String[]{"/api/check-dir", "/api/create-dir", "/api/config", "/api/registry/settings", "/api/starweave/v1/sessions", "/api/starweave/v1/sessions/resources/download", "/api/starweave/v1/sessions/stream", "/api/starweave/v1/teams/stream"}) {
                 try (Response response = browser.newCall(new Request.Builder().url(direct + path).build()).execute()) {
                     assertEquals("direct " + path, 401, response.code());
                 }

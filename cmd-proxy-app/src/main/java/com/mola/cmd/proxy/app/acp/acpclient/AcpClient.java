@@ -968,6 +968,7 @@ public class AcpClient extends AbstractAcpClient {
                         "当前 client 状态不允许发送消息: " + state.get()));
                 return false;
             }
+            talkToInterruptRequested = false;
             newSessionCancelled = false;
         }
         acceptedPromptOptions.set(effectiveOptions);
@@ -1147,6 +1148,18 @@ public class AcpClient extends AbstractAcpClient {
             return;
         }
         listener.onScheduleEvent("SCHEDULE_EXECUTE", userInput, true);
+    }
+
+    private boolean talkToInterruptRequested;
+
+    /** Coalesce concurrent Agent interrupts for the currently admitted turn. */
+    public synchronized boolean requestTalkToInterrupt() throws IOException {
+        if (getState() != State.BUSY) return false;
+        if (!talkToInterruptRequested) {
+            cancel();
+            talkToInterruptRequested = true;
+        }
+        return true;
     }
 
     public synchronized void cancel() throws IOException {
@@ -1422,8 +1435,11 @@ public class AcpClient extends AbstractAcpClient {
     public PromptOptions promptOptionsForScheduleExecution(
             com.mola.cmd.proxy.app.acp.mcpauth.AuthPrincipalContext authContext,
             ChannelDeliveryContext deliveryContext) {
+        String channelOwnerKey = clientIdentity.isTeam()
+                ? "team:" + clientIdentity.getTeamId() + ":" + clientIdentity.getTeamMemberId()
+                : groupId;
         ChannelTurnContext restored = talkToDispatcher == null ? null
-                : talkToDispatcher.restoreChannelTurn(deliveryContext, groupId);
+                : talkToDispatcher.restoreChannelTurn(deliveryContext, channelOwnerKey);
         return PromptOptions.forScheduleExecution(authContext, restored);
     }
 
@@ -2037,8 +2053,8 @@ public class AcpClient extends AbstractAcpClient {
      * 检查并投递 inbox 中的待处理消息。
      * 在 turn 结束 state 变为 READY 后调用。
      */
-    private void checkAndDeliverInbox() {
-        if (talkToDispatcher == null) return;
+    private synchronized void checkAndDeliverInbox() {
+        if (getState() != State.READY || talkToDispatcher == null) return;
         String robotName = talkToRoutingName();
         if (robotName == null || robotName.isEmpty()) return;
 

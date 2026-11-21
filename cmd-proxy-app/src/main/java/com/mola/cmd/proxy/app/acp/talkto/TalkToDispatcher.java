@@ -56,6 +56,7 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
     private final AcpClientRegistry clientRegistry;
     private final Map<String, String> robotToGroupId;
     private volatile StarweaveSessionStarter starweaveSessionStarter;
+    private volatile boolean interruptWhenBusy;
 
     /** 普通 MAIN dispatcher 可注册的外部端点；Team dispatcher 不注册。 */
     private final List<ExternalTalkToGateway> externalGateways = new CopyOnWriteArrayList<>();
@@ -98,6 +99,26 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
     /** Enables MAIN Starweave senders to lazily open a missing local target session. */
     public void setStarweaveSessionStarter(StarweaveSessionStarter starter) {
         this.starweaveSessionStarter = starter;
+    }
+
+    public void setInterruptWhenBusy(boolean enabled) { interruptWhenBusy = enabled; }
+
+    public boolean isInterruptWhenBusy() { return interruptWhenBusy; }
+
+    /** Call after inbox admission, under the target client monitor. */
+    protected boolean interruptForAgentMessage(AcpClient client, TalkToMessage message) {
+        if (!interruptWhenBusy || message instanceof ChannelTalkToMessage) return false;
+        try {
+            return client.requestTalkToInterrupt();
+        } catch (IOException failure) {
+            logger.warn("TalkTo cancel failed; admitted message remains in inbox", failure);
+            return false;
+        }
+    }
+
+    protected String queuedInterruptResult(boolean requested) {
+        return !interruptWhenBusy ? "" : requested
+                ? "已请求停止当前轮次，等待处理。" : "未能请求打断，消息仍按队列等待处理。";
     }
 
     // ==================== 消息投递 ====================
@@ -307,49 +328,53 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
                 authPrincipalContext, circuit.getTrace());
 
         // 8. 检查目标状态并投递
-        if (targetClient.getState() == AbstractAcpClient.State.SLEEP
-                    || targetClient.getState() == AbstractAcpClient.State.ERROR) {
-            try {
-                targetClient.prepareForMessage();
-            } catch (IOException | RuntimeException wakeFailure) {
-                recentMessages.remove(dedupKey, now);
-                circuitBreaker.rollback(circuit,
-                        senderGroupId == null ? senderName : senderGroupId, targetGroupId);
-                return "[talkTo 结果]\n发送失败：唤醒 " + target + " 失败："
-                        + wakeFailure.getMessage();
+        synchronized (targetClient) {
+            if (targetClient.getState() == AbstractAcpClient.State.SLEEP
+                        || targetClient.getState() == AbstractAcpClient.State.ERROR) {
+                try {
+                    targetClient.prepareForMessage();
+                } catch (IOException | RuntimeException wakeFailure) {
+                    recentMessages.remove(dedupKey, now);
+                    circuitBreaker.rollback(circuit,
+                            senderGroupId == null ? senderName : senderGroupId, targetGroupId);
+                    return "[talkTo 结果]\n发送失败：唤醒 " + target + " 失败："
+                            + wakeFailure.getMessage();
+                }
             }
-        }
-        if (targetClient.getState() == AbstractAcpClient.State.READY) {
-            // 直接投递：先推送来信卡片到目标前端
-            pushIncomingMessageCard(targetClient, senderName, content);
-            sendInboundMessage(targetClient, message);
-            logger.info("talkTo 直接投递: {} → {}", senderName, target);
-            return "[talkTo 结果]\n已成功将消息发送给 " + target + "。对方会处理你的请求，你可以继续当前工作。";
-        } else {
-            if (targetClient.getState() != AbstractAcpClient.State.BUSY) {
-                recentMessages.remove(dedupKey, now);
-                circuitBreaker.rollback(circuit,
-                        senderGroupId == null ? senderName : senderGroupId, targetGroupId);
-                return "[talkTo 结果]\n发送失败：目标智能体当前不可用，请稍后重试。";
-            }
-            // 放入 inbox
-            // MAIN 的忙碌队列也必须绑定精确 client，不能退回 robotName 后跨 Chatter 串队列。
-            LinkedBlockingQueue<TalkToMessage> inbox = inboxes.computeIfAbsent(
-                    targetGroupId, k -> new LinkedBlockingQueue<>(INBOX_CAPACITY));
-
-            if (inbox.offer(message)) {
-                int queueSize = inbox.size();
-                logger.info("talkTo 入队: {} → {}, 队列位置={}/{}", senderName, target, queueSize, INBOX_CAPACITY);
-                return "[talkTo 结果]\n" + target + " 当前正忙，消息已放入对方的待处理队列（第 "
-                        + queueSize + "/" + INBOX_CAPACITY + " 条）。对方空闲后会自动收到。";
+            if (targetClient.getState() == AbstractAcpClient.State.READY) {
+                // 直接投递：先推送来信卡片到目标前端
+                pushIncomingMessageCard(targetClient, senderName, content);
+                sendInboundMessage(targetClient, message);
+                logger.info("talkTo 直接投递: {} → {}", senderName, target);
+                return "[talkTo 结果]\n已成功将消息发送给 " + target + "。对方会处理你的请求，你可以继续当前工作。";
             } else {
-                logger.warn("talkTo inbox 已满: {} → {}", senderName, target);
-                recentMessages.remove(dedupKey, now);
-                circuitBreaker.rollback(circuit,
-                        senderGroupId == null ? senderName : senderGroupId, targetGroupId);
-                return "[talkTo 结果]\n发送失败：" + target + " 的消息队列已满（"
-                        + INBOX_CAPACITY + "/" + INBOX_CAPACITY + "），无法接收新消息。"
-                        + "你可以稍后再试，或使用 dispatch_subagent 创建独立子进程执行。";
+                if (targetClient.getState() != AbstractAcpClient.State.BUSY) {
+                    recentMessages.remove(dedupKey, now);
+                    circuitBreaker.rollback(circuit,
+                            senderGroupId == null ? senderName : senderGroupId, targetGroupId);
+                    return "[talkTo 结果]\n发送失败：目标智能体当前不可用，请稍后重试。";
+                }
+                // 放入 inbox
+                // MAIN 的忙碌队列也必须绑定精确 client，不能退回 robotName 后跨 Chatter 串队列。
+                LinkedBlockingQueue<TalkToMessage> inbox = inboxes.computeIfAbsent(
+                        targetGroupId, k -> new LinkedBlockingQueue<>(INBOX_CAPACITY));
+
+                if (inbox.offer(message)) {
+                    boolean interrupted = interruptForAgentMessage(targetClient, message);
+                    int queueSize = inbox.size();
+                    logger.info("talkTo 入队: {} → {}, 队列位置={}/{}", senderName, target, queueSize, INBOX_CAPACITY);
+                    return "[talkTo 结果]\n" + target + " 当前正忙，消息已放入对方的待处理队列（第 "
+                            + queueSize + "/" + INBOX_CAPACITY + " 条）。对方空闲后会自动收到。"
+                            + queuedInterruptResult(interrupted);
+                } else {
+                    logger.warn("talkTo inbox 已满: {} → {}", senderName, target);
+                    recentMessages.remove(dedupKey, now);
+                    circuitBreaker.rollback(circuit,
+                            senderGroupId == null ? senderName : senderGroupId, targetGroupId);
+                    return "[talkTo 结果]\n发送失败：" + target + " 的消息队列已满（"
+                            + INBOX_CAPACITY + "/" + INBOX_CAPACITY + "），无法接收新消息。"
+                            + "你可以稍后再试，或使用 dispatch_subagent 创建独立子进程执行。";
+                }
             }
         }
     }
@@ -543,21 +568,22 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
                         routingKey, message.getSender());
                 return InboundDeliveryResult.direct();
             }
-        }
-        if (targetClient.getState() != AbstractAcpClient.State.BUSY) {
-            return InboundDeliveryResult.rejected("agent is not ready: " + targetClient.getState());
-        }
-        LinkedBlockingQueue<TalkToMessage> inbox = inboxes.computeIfAbsent(
-                routingKey, key -> new LinkedBlockingQueue<>(INBOX_CAPACITY));
-        if (message instanceof ChannelTalkToMessage && inbox.size() >= 5) {
+            if (targetClient.getState() != AbstractAcpClient.State.BUSY) {
+                return InboundDeliveryResult.rejected("agent is not ready: " + targetClient.getState());
+            }
+            LinkedBlockingQueue<TalkToMessage> inbox = inboxes.computeIfAbsent(
+                    routingKey, key -> new LinkedBlockingQueue<>(INBOX_CAPACITY));
+            if (message instanceof ChannelTalkToMessage && inbox.size() >= 5) {
+                return InboundDeliveryResult.rejected("inbox full");
+            }
+            if (inbox.offer(message)) {
+                boolean interrupted = interruptForAgentMessage(targetClient, message);
+                return InboundDeliveryResult.queued(inbox.size(), interrupted);
+            }
+            logger.warn("talkTo external inbox full: route={}, sender={}",
+                    routingKey, message.getSender());
             return InboundDeliveryResult.rejected("inbox full");
         }
-        if (inbox.offer(message)) {
-            return InboundDeliveryResult.queued(inbox.size());
-        }
-        logger.warn("talkTo external inbox full: route={}, sender={}",
-                routingKey, message.getSender());
-        return InboundDeliveryResult.rejected("inbox full");
     }
 
     // ==================== Inbox 管理 ====================
@@ -654,6 +680,7 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
 
         private final Status status;
         private final int queuePosition;
+        private boolean interruptRequested;
         private final String reason;
 
         private InboundDeliveryResult(Status status, int queuePosition, String reason) {
@@ -679,6 +706,14 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
         }
 
         public Status getStatus() { return status; }
+        public static InboundDeliveryResult queued(int queuePosition, boolean interruptRequested) {
+            InboundDeliveryResult result = queued(queuePosition);
+            result.interruptRequested = interruptRequested;
+            return result;
+        }
+
+        public boolean isInterruptRequested() { return interruptRequested; }
+
         public int getQueuePosition() { return queuePosition; }
         public String getReason() { return reason; }
     }

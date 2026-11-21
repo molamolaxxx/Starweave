@@ -76,6 +76,11 @@ public final class StarweaveSessionApiBridge {
                 path, maxBytes, charset);
     }
 
+    public static com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewResult downloadFile(
+            String requestId, String groupId, String sessionId, long generation, String path) {
+        return requireManager().downloadFile(requestId, groupId, sessionId, generation, path);
+    }
+
     public static StarweaveResourcePayload downloadResource(
             String groupId, String sessionId, long generation, String resourceId) {
         return requireManager().downloadResource(groupId, sessionId, generation, resourceId);

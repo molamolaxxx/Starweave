@@ -1,6 +1,6 @@
 {
   "name": "starweave-android",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "private": true,
   "description": "Starweave Android client, using MolaChat's Apache Cordova stack",
   "scripts": {
@@ -12,14 +12,19 @@
   "devDependencies": {
     "cordova": "12.0.0",
     "cordova-android": "13.0.0",
-    "cordova-plugin-inappbrowser": "6.0.0"
+    "cordova-plugin-inappbrowser": "6.0.0",
+    "cordova-ios": "8.1.1"
   },
   "cordova": {
     "platforms": [
       "android"
     ],
     "plugins": {
-      "cordova-plugin-inappbrowser": {}
+      "cordova-plugin-inappbrowser": {},
+      "cordova-plugin-starweave-file-save": {}
     }
+  },
+  "dependencies": {
+    "cordova-plugin-starweave-file-save": "file:local-plugins/starweave-file-save"
   }
 }

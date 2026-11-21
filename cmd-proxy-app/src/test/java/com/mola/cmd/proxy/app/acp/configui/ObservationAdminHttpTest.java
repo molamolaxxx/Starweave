@@ -81,10 +81,17 @@ public class ObservationAdminHttpTest {
                 assertTrue(list.body.contains("Jira"));
                 assertFalse(list.body.contains("module.exports"));
                 assertFalse(list.body.contains("eventAction"));
+                String originalVersion = manager.get(id, null).get("editVersion").getAsString();
                 assertEquals(400, request(port, "PUT", "/api/observations/v1/channels?channelId=" + id,
-                        "{\"eventAction\":\"\"}").status);
+                        "{\"expectedVersion\":\"" + manager.get(id, null).get("editVersion").getAsString()
+                                + "\",\"eventAction\":\"\"}").status);
                 assertEquals(200, request(port, "PUT", "/api/observations/v1/channels?channelId=" + id,
-                        "{\"eventAction\":\"新的处理指令\"}").status);
+                        "{\"expectedVersion\":\"" + manager.get(id, null).get("editVersion").getAsString()
+                                + "\",\"eventAction\":\"新的处理指令\"}").status);
+                assertEquals(409, request(port, "PUT", "/api/observations/v1/channels?channelId=" + id,
+                        "{\"expectedVersion\":\"" + originalVersion + "\",\"enabled\":false}").status);
+                assertEquals(409, request(port, "DELETE", "/api/observations/v1/channels?channelId=" + id
+                        + "&expectedVersion=" + originalVersion, null).status);
                 assertTrue(request(port, "GET", "/api/observations/v1/channels?channelId=" + id, null)
                         .body.contains("新的处理指令"));
                 Response tested =
@@ -107,7 +114,8 @@ public class ObservationAdminHttpTest {
                                         port,
                                         "PUT",
                                         "/api/observations/v1/channels?channelId=" + id,
-                                        "{\"frequency\":\"0s\"}")
+                                        "{\"expectedVersion\":\"" + manager.get(id, null).get("editVersion").getAsString()
+                                + "\",\"frequency\":\"0s\"}")
                                 .status);
                 assertEquals(
                         200,
@@ -115,7 +123,8 @@ public class ObservationAdminHttpTest {
                                         port,
                                         "PUT",
                                         "/api/observations/v1/channels?channelId=" + id,
-                                        "{\"enabled\":false}")
+                                        "{\"expectedVersion\":\"" + manager.get(id, null).get("editVersion").getAsString()
+                                + "\",\"enabled\":false}")
                                 .status);
                 assertEquals("PAUSED", manager.get(id, null).get("status").getAsString());
                 assertEquals(
@@ -123,7 +132,8 @@ public class ObservationAdminHttpTest {
                         request(
                                         port,
                                         "DELETE",
-                                        "/api/observations/v1/channels?channelId=" + id,
+                                        "/api/observations/v1/channels?channelId=" + id + "&expectedVersion="
+                                                + manager.get(id, null).get("editVersion").getAsString(),
                                         null)
                                 .status);
                 assertEquals(0, manager.stats().get("total").getAsInt());

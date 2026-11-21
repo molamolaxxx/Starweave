@@ -284,6 +284,22 @@ public class TeamTalkToDispatcherTest {
     }
 
     @Test
+    public void interruptModeCancelsOnceForLocalAndRemoteAgentMessages() {
+        Fixture fixture = fixture();
+        fixture.dispatcher.setInterruptWhenBusy(true);
+        fixture.target.setClientState(AbstractAcpClient.State.BUSY);
+        setMemberState(fixture.runtime, "member-2", TeamMemberState.BUSY);
+        String local = fixture.dispatcher.deliver(new TalkToRequest("member-2", "local", 0),
+                "member-1", "", null);
+        assertTrue(local.contains("已请求停止当前轮次"));
+        assertTrue(fixture.dispatcher.deliverInbound("member-2", fixture.target,
+                new TalkToMessage("remote", "remote", 0)).isInterruptRequested());
+        assertEquals(1, fixture.target.cancelCount);
+        assertEquals("local", fixture.dispatcher.pollInbox("member-2").getContent());
+        assertEquals("remote", fixture.dispatcher.pollInbox("member-2").getContent());
+    }
+
+    @Test
     public void busyTargetUsesBoundedFifoInboxAndDeliversAfterReady() {
         Fixture fixture = fixture();
         fixture.target.setClientState(AbstractAcpClient.State.BUSY);
@@ -650,6 +666,7 @@ public class TeamTalkToDispatcherTest {
     private static final class TestClient extends AcpClient {
         private String lastPrompt;
         private int sendCount;
+        private int cancelCount;
 
         private TestClient(AcpClientIdentity identity, AcpRobotParam robot) {
             super(".", identity, robot);
@@ -669,6 +686,8 @@ public class TeamTalkToDispatcherTest {
             lastPrompt = input;
             sendCount++;
         }
+
+        @Override public synchronized void cancel() { cancelCount++; }
 
         private void setClientState(AbstractAcpClient.State next) {
             state.set(next);

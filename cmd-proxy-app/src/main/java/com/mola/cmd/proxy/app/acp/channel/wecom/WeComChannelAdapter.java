@@ -243,9 +243,6 @@ public final class WeComChannelAdapter extends WebSocketListener implements Chan
                 WeComProtocol.string(from, "name"),
                 WeComProtocol.string(from, "alias"));
         String displayName = firstNonBlank(senderName, userId);
-        McpAuthManager.getInstance().recordPrincipal(
-                new com.mola.cmd.proxy.app.acp.mcpauth.AuthPrincipalContext(
-                        userId, displayName, "WECOM", config.getId()));
         String chatId = WeComProtocol.string(body, "chatid");
         if (blank(msgId) || blank(userId) || blank(frame.getRequestId())) {
             messageArchive.mark(recordId, "INVALID", "FAILED",
@@ -255,6 +252,16 @@ public final class WeComChannelAdapter extends WebSocketListener implements Chan
             return;
         }
         rememberKnownChatTarget(body, chatType, chatId, userId, senderName);
+        ChannelReplyRoute route = new ChannelReplyRoute(
+                frame.getRequestId(), msgId, userId, chatId, chatType,
+                System.currentTimeMillis() + ROUTE_TTL_MS);
+        if (bridge.rejectUnlistedConversation(config.getId(), route)) {
+            markAllowlistRejection(recordId);
+            return;
+        }
+        McpAuthManager.getInstance().recordPrincipal(
+                new com.mola.cmd.proxy.app.acp.mcpauth.AuthPrincipalContext(
+                        userId, displayName, "WECOM", config.getId()));
         WeComInboundMessageParser.ParsedMessage parsed;
         try {
             parsed = messageParser.parse(body, mediaDownloader);
@@ -291,9 +298,6 @@ public final class WeComChannelAdapter extends WebSocketListener implements Chan
                     config.getId(), msgId, e);
             return;
         }
-        ChannelReplyRoute route = new ChannelReplyRoute(
-                frame.getRequestId(), msgId, userId, chatId, chatType,
-                System.currentTimeMillis() + ROUTE_TTL_MS);
         try {
             TalkToDispatcher.InboundDeliveryResult result = bridge.onEvent(new ChannelEvent(
                     config.getId(), msgId, userId, displayName, parsed.getMessageType(),
@@ -314,6 +318,11 @@ public final class WeComChannelAdapter extends WebSocketListener implements Chan
         }
     }
 
+    private void markAllowlistRejection(String recordId) {
+        messageArchive.mark(recordId, null, "IGNORED_POLICY", "CHANNEL_CONVERSATION_NOT_ALLOWLISTED",
+                ChannelTalkToBridge.CONVERSATION_NOT_ALLOWLISTED);
+    }
+
     private void markDelivery(String recordId,
                               TalkToDispatcher.InboundDeliveryResult result) {
         if (result == null) {
@@ -332,6 +341,10 @@ public final class WeComChannelAdapter extends WebSocketListener implements Chan
             case REJECTED:
             default:
                 String reason = result.getReason();
+                if (ChannelTalkToBridge.CONVERSATION_NOT_ALLOWLISTED.equals(reason)) {
+                    markAllowlistRejection(recordId);
+                    return;
+                }
                 String status = reason != null && reason.contains("inbox full")
                         ? "QUEUE_REJECTED" : reason != null && reason.contains("binding")
                         ? "BINDING_REJECTED" : "FAILED";

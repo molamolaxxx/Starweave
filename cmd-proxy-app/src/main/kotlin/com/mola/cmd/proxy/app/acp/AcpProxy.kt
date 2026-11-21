@@ -211,7 +211,8 @@ object AcpProxy {
         configuredRobots: Collection<AcpRobotParam> = emptyList(),
         channels: List<ChannelConfig> = emptyList(),
         agentGatewayServerConfig: AgentGatewayServerConfig = AgentGatewayServerConfig(),
-        agentGateways: List<AgentGatewayConfig> = emptyList()
+        agentGateways: List<AgentGatewayConfig> = emptyList(),
+        talkToBusyMode: String = "QUEUE"
     ) {
         ensureShutdownHook()
         AgentGatewayAdminBridge.install(
@@ -333,6 +334,7 @@ object AcpProxy {
         talkToDispatcher = TalkToDispatcher(
             globalRobotRegistry, registry, robotToGroupIdMap
         )
+        talkToDispatcher.setInterruptWhenBusy(talkToBusyMode == "INTERRUPT")
         featureInitializer = createFeatureInitializer()
         starweaveSessionManager = StarweaveSessionManager(
             CmdProxyHome.instanceId(), registry,
@@ -633,6 +635,7 @@ object AcpProxy {
             eventSink,
             startupCoordinator
         )
+        manager.setTalkToInterruptWhenBusy(talkToDispatcher.isInterruptWhenBusy)
         manager.setScheduleCleanup(scheduleTaskManager::cleanupTeam)
         manager.setScheduleTaskManager(scheduleTaskManager)
         manager.setScheduleOrphanCleanup(
@@ -986,7 +989,8 @@ object AcpProxy {
                 val delivery = talkToDispatcher.deliverInbound(targetGroupId, targetClient, message)
                 resultMap["result"] = when (delivery.status) {
                     com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher.InboundDeliveryResult.Status.DIRECT -> "已直接投递"
-                    com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher.InboundDeliveryResult.Status.QUEUED -> "目标忙碌，已放入 inbox"
+                    com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher.InboundDeliveryResult.Status.QUEUED -> if (delivery.isInterruptRequested)
+                        "消息已放入 inbox，已请求停止当前轮次，等待处理" else "目标忙碌，已放入 inbox"
                     else -> delivery.reason ?: "投递被拒绝"
                 }
                 resultMap["success"] = (delivery.status !=

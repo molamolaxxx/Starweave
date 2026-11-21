@@ -316,37 +316,38 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
                             + target.getDisplayName() + "（" + target.getTeamMemberId()
                             + "）。对方会处理你的请求，你可以继续当前工作。";
                 }
+
+                if (target.getState() == TeamMemberState.BUSY
+                        || targetClient.getState() == AbstractAcpClient.State.BUSY) {
+                    LinkedBlockingQueue<QueuedMessage> inbox = inboxes.computeIfAbsent(
+                            target.getTeamMemberId(),
+                            ignored -> new LinkedBlockingQueue<>(INBOX_CAPACITY));
+                    purgeExpired(inbox, now);
+                    long expiresAt = now + inboxTtlMillis;
+                    if (inbox.offer(new QueuedMessage(
+                            messageId, message, sender, null, target, expiresAt))) {
+                        boolean interrupted = interruptForAgentMessage(targetClient, message);
+                        int position = inbox.size();
+                        publish(sender, TeamEventType.TALK_TO_QUEUED,
+                                eventData(messageId, sender, target, content, nextDepth,
+                                        "QUEUED", position, expiresAt, null));
+                        publishCard(sender, target, TeamEventType.TALK_TO_QUEUED,
+                                messageId, content, "QUEUED", null);
+                        return "[talkTo 结果]\n" + target.getDisplayName()
+                                + " 当前正忙，消息已放入其 Team inbox（第 "
+                                + position + "/" + INBOX_CAPACITY
+                                + " 条，30 分钟内有效）。对方空闲后会自动收到。"
+                                + queuedInterruptResult(interrupted);
+                    }
+                    recentMessages.remove(dedupKey, now);
+                    circuitBreaker.rollback(circuit, sender.getTeamMemberId(), targetMemberId);
+                    return reject(sender, senderName, target, content, request.getDepth(),
+                            "INBOX_FULL", "目标 Team inbox 已满（"
+                                    + INBOX_CAPACITY + "/" + INBOX_CAPACITY + "）");
+                }
+
             }
         }
-
-        if (targetClient != null
-                && (target.getState() == TeamMemberState.BUSY
-                || targetClient.getState() == AbstractAcpClient.State.BUSY)) {
-            LinkedBlockingQueue<QueuedMessage> inbox = inboxes.computeIfAbsent(
-                    target.getTeamMemberId(),
-                    ignored -> new LinkedBlockingQueue<>(INBOX_CAPACITY));
-            purgeExpired(inbox, now);
-            long expiresAt = now + inboxTtlMillis;
-            if (inbox.offer(new QueuedMessage(
-                    messageId, message, sender, null, target, expiresAt))) {
-                int position = inbox.size();
-                publish(sender, TeamEventType.TALK_TO_QUEUED,
-                        eventData(messageId, sender, target, content, nextDepth,
-                                "QUEUED", position, expiresAt, null));
-                publishCard(sender, target, TeamEventType.TALK_TO_QUEUED,
-                        messageId, content, "QUEUED", null);
-                return "[talkTo 结果]\n" + target.getDisplayName()
-                        + " 当前正忙，消息已放入其 Team inbox（第 "
-                        + position + "/" + INBOX_CAPACITY
-                        + " 条，30 分钟内有效）。对方空闲后会自动收到。";
-            }
-            recentMessages.remove(dedupKey, now);
-            circuitBreaker.rollback(circuit, sender.getTeamMemberId(), targetMemberId);
-            return reject(sender, senderName, target, content, request.getDepth(),
-                    "INBOX_FULL", "目标 Team inbox 已满（"
-                            + INBOX_CAPACITY + "/" + INBOX_CAPACITY + "）");
-        }
-
         recentMessages.remove(dedupKey, now);
         circuitBreaker.rollback(circuit, sender.getTeamMemberId(), targetMemberId);
         return reject(sender, senderName, target, content, request.getDepth(),
@@ -427,19 +428,21 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
                 sendInboundMessage(targetClient, message);
                 return InboundDeliveryResult.direct();
             }
+            if (target.getState() != TeamMemberState.BUSY
+                    && targetClient.getState() != AbstractAcpClient.State.BUSY) {
+                return InboundDeliveryResult.rejected("Team member not busy or ready");
+            }
+            long now = clock.getAsLong();
+            LinkedBlockingQueue<QueuedMessage> inbox = inboxes.computeIfAbsent(
+                    teamMemberId, ignored -> new LinkedBlockingQueue<>(INBOX_CAPACITY));
+            purgeExpired(inbox, now);
+            if (!inbox.offer(new QueuedMessage(messageId, message,
+                    null, remoteSender, target, now + inboxTtlMillis))) {
+                return InboundDeliveryResult.rejected("inbox full");
+            }
+            boolean interrupted = interruptForAgentMessage(targetClient, message);
+            return InboundDeliveryResult.queued(inbox.size(), interrupted);
         }
-        if (target.getState() != TeamMemberState.BUSY
-                && targetClient.getState() != AbstractAcpClient.State.BUSY) {
-            return InboundDeliveryResult.rejected("Team member not busy or ready");
-        }
-        long now = clock.getAsLong();
-        LinkedBlockingQueue<QueuedMessage> inbox = inboxes.computeIfAbsent(
-                teamMemberId, ignored -> new LinkedBlockingQueue<>(INBOX_CAPACITY));
-        purgeExpired(inbox, now);
-        return inbox.offer(new QueuedMessage(messageId, message,
-                        null, remoteSender, target, now + inboxTtlMillis))
-                ? InboundDeliveryResult.queued(inbox.size())
-                : InboundDeliveryResult.rejected("inbox full");
     }
 
     public InboundDeliveryResult deliverRemoteInbound(String messageId,

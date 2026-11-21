@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertThrows;
 
 public class ScheduleAdminApiBridgeTest {
     @Rule public TemporaryFolder temporaryFolder = new TemporaryFolder();
@@ -35,6 +36,7 @@ public class ScheduleAdminApiBridgeTest {
             assertEquals(1, team.getLongValue("total"));
 
             JSONObject body = new JSONObject(true);
+            body.put("expectedVersion", ScheduleTaskManager.editVersion(main));
             body.put("title", "每日 AI 早报");
             body.put("prompt", "生成 AI 早报");
             body.put("groupName", "daily-{yyyyMMdd}");
@@ -48,8 +50,13 @@ public class ScheduleAdminApiBridgeTest {
             assertEquals("daily-{yyyyMMdd}", updated.getString("groupName"));
             assertEquals("30 8 * * *", updated.getJSONObject("schedule").getString("expr"));
 
+            assertThrows(com.mola.cmd.proxy.app.utils.ConfigVersion.Conflict.class,
+                    () -> ScheduleAdminApiBridge.update(main.getOwner().getPersistencePath(), main.getId(), body));
+            assertThrows(com.mola.cmd.proxy.app.utils.ConfigVersion.Conflict.class,
+                    () -> ScheduleAdminApiBridge.delete(main.getOwner().getPersistencePath(),
+                            main.getId(), body.getString("expectedVersion")));
             JSONObject removed = ScheduleAdminApiBridge.delete(
-                    main.getOwner().getPersistencePath(), main.getId());
+                    main.getOwner().getPersistencePath(), main.getId(), updated.getString("editVersion"));
             assertTrue(removed.getBooleanValue("deleted"));
             assertNull(manager.findTaskSnapshot(main.getOwner().getPersistencePath(), main.getId()));
         } finally {

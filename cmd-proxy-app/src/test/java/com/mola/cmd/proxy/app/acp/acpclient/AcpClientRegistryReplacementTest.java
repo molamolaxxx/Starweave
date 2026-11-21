@@ -1,11 +1,13 @@
 package com.mola.cmd.proxy.app.acp.acpclient;
 
 import com.mola.cmd.proxy.app.acp.AcpRobotParam;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnContext;
 import org.junit.Test;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -15,6 +17,31 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
 
 public class AcpClientRegistryReplacementTest {
+
+    @Test
+    public void scheduledPromptRetainsRestoredChannelContextAfterSessionReplacement() throws Exception {
+        AcpClientRegistry registry = new AcpClientRegistry(new FakeFactory());
+        try {
+            AcpClient current = registry.createSession(identity(), ".", robot("Robot"), true, null);
+            FakeClient replacement = (FakeClient) registry.replaceSessionIfCurrent(
+                    "group", current, null, null);
+            assertNotNull(replacement);
+            ChannelTurnContext channel = new ChannelTurnContext(
+                    "wecom-main", "channel:wecom-main:r_test", "single", "user-42");
+            PromptOptions options = PromptOptions.forScheduleExecution(null, channel)
+                    .setScheduleExecutionId("execution-1");
+
+            PromptCommandResult result = registry.sendMessageWithResult(
+                    "group", "scheduled reminder", null, "REJECT", options);
+
+            assertTrue(result.isAccepted());
+            assertSame(options, replacement.lastPromptOptions);
+            assertSame(channel, replacement.lastPromptOptions.getChannelTurnContext());
+            assertEquals("execution-1", replacement.lastPromptOptions.getScheduleExecutionId());
+        } finally {
+            registry.closeAllForShutdown();
+        }
+    }
 
     @Test
     public void newSessionReplacesSleepingClientButRejectsBusyClient() throws Exception {
@@ -146,6 +173,7 @@ public class AcpClientRegistryReplacementTest {
         private final boolean failStart;
         private boolean closed;
         private String restoreSessionId;
+        private PromptOptions lastPromptOptions;
 
         private FakeClient(AcpClientIdentity identity, AcpRobotParam robot,
                            boolean failStart) {
@@ -165,6 +193,11 @@ public class AcpClientRegistryReplacementTest {
         public void setTargetRestoreSessionId(String targetRestoreSessionId) {
             super.setTargetRestoreSessionId(targetRestoreSessionId);
             this.restoreSessionId = targetRestoreSessionId;
+        }
+
+        @Override
+        public void send(String userInput, List<Map<String, String>> files, PromptOptions options) {
+            lastPromptOptions = options;
         }
 
         @Override

@@ -174,6 +174,9 @@ public class StarweaveTeamApiBridgeTest {
 
             assertFalse(result.getBooleanValue("accepted"));
             assertEquals("REMOTE_FILE_PREVIEW_UNSUPPORTED", result.getString("code"));
+            com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewResult download = StarweaveTeamApiBridge.downloadFile(request);
+            assertFalse(download.isAccepted());
+            assertEquals("REMOTE_FILE_PREVIEW_UNSUPPORTED", download.getCode());
         } finally {
             StarweaveTeamApiBridge.clear(manager);
             manager.close();

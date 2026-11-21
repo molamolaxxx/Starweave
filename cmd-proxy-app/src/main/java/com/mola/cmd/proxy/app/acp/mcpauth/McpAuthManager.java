@@ -1,6 +1,7 @@
 package com.mola.cmd.proxy.app.acp.mcpauth;
 
 import com.alibaba.fastjson.JSON;
+import com.mola.cmd.proxy.app.utils.ConfigVersion;
 import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
 import com.alibaba.fastjson.serializer.SerializerFeature;
@@ -173,7 +174,11 @@ public final class McpAuthManager {
 
     public JSONArray serverSnapshot() {
         Map<String, JSONObject> result = new java.util.TreeMap<>();
-        for (Policy policy : policies.values()) result.put(policy.serverId, policy.toJson());
+        for (Policy policy : policies.values()) {
+            JSONObject server = policy.toJson();
+            server.put("editVersion", policy.version());
+            result.put(policy.serverId, server);
+        }
         for (Registration registration : registrations.values()) {
             JSONObject server = result.computeIfAbsent(registration.serverId,
                     ignored -> new JSONObject(true));
@@ -182,6 +187,9 @@ public final class McpAuthManager {
             server.put("tools", registration.tools);
             server.put("lastSeenAt", registration.lastSeenAt);
             server.put("online", true);
+            if (!server.containsKey("editVersion")) {
+                server.put("editVersion", ConfigVersion.of(registration.serverId));
+            }
         }
         JSONArray array = new JSONArray();
         array.addAll(result.values());
@@ -196,10 +204,18 @@ public final class McpAuthManager {
         return array;
     }
 
-    public JSONObject updatePolicy(JSONObject request) {
-        String serverId = text(request, "serverId");
-        if (serverId.isEmpty()) return failure("INVALID_REQUEST", "serverId is required");
-        Policy previous = policies.get(serverId);
+    public JSONObject updatePolicyVersioned(JSONObject request) {
+        synchronized (configLock) {
+            String serverId = text(request, "serverId");
+            if (serverId.isEmpty()) return failure("INVALID_REQUEST", "serverId is required");
+            Policy current = policies.get(serverId);
+            ConfigVersion.require(text(request, "expectedVersion"),
+                    current == null ? ConfigVersion.of(serverId) : current.version());
+            return replacePolicy(request, serverId, current);
+        }
+    }
+
+    private JSONObject replacePolicy(JSONObject request, String serverId, Policy previous) {
         String name = previous == null ? serverId : previous.name;
         JSONArray allowed = request.getJSONArray("allowedPrincipalIds");
         LinkedHashSet<String> ids = new LinkedHashSet<>();
@@ -210,7 +226,9 @@ public final class McpAuthManager {
         policies.put(serverId, new Policy(serverId, name,
                 request.getBooleanValue("authEnabled"), new ArrayList<>(ids)));
         persistQuietly();
-        return success();
+        JSONObject result = success();
+        result.put("editVersion", policies.get(serverId).version());
+        return result;
     }
 
     private JSONObject decision(boolean allowed, String code, String serverId,
@@ -253,7 +271,9 @@ public final class McpAuthManager {
         synchronized (configLock) {
             try {
                 JSONObject root = new JSONObject(true);
-                root.put("servers", serverSnapshot());
+                JSONArray servers = serverSnapshot();
+                for (int i = 0; i < servers.size(); i++) servers.getJSONObject(i).remove("editVersion");
+                root.put("servers", servers);
                 root.put("principals", principalSnapshot());
                 Path parent = configPath.toAbsolutePath().getParent();
                 if (parent != null) Files.createDirectories(parent);
@@ -299,7 +319,18 @@ public final class McpAuthManager {
             this.serverId=serverId; this.name=name; this.authEnabled=enabled;
             this.allowedPrincipalIds=Collections.unmodifiableList(new ArrayList<>(ids));
         }
-        JSONObject toJson() { JSONObject o=new JSONObject(true); o.put("serverId",serverId); o.put("name",name); o.put("authEnabled",authEnabled); o.put("allowedPrincipalIds",allowedPrincipalIds); return o; }
+        String version() {
+            return ConfigVersion.of(java.util.Arrays.asList(serverId, authEnabled, allowedPrincipalIds));
+        }
+
+        JSONObject toJson() {
+            JSONObject result = new JSONObject(true);
+            result.put("serverId", serverId);
+            result.put("name", name);
+            result.put("authEnabled", authEnabled);
+            result.put("allowedPrincipalIds", allowedPrincipalIds);
+            return result;
+        }
         static Policy from(JSONObject o) {
             if (o==null || clean(o.getString("serverId")).isEmpty()) return null;
             JSONArray a=o.getJSONArray("allowedPrincipalIds"); List<String> ids=new ArrayList<>();

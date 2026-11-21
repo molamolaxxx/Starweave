@@ -1,6 +1,7 @@
 package com.mola.cmd.proxy.app.acp.observation;
 
 import com.google.gson.*;
+import com.mola.cmd.proxy.app.utils.ConfigVersion;
 import com.mola.cmd.proxy.app.acp.schedule.model.ScheduleOwnerKey;
 
 import org.slf4j.Logger;
@@ -458,6 +459,16 @@ public final class ObservationManager implements AutoCloseable {
         return view(channel, true);
     }
 
+    public synchronized JsonObject updateVersioned(String id, JsonObject input) {
+        ConfigVersion.require(text(input, "expectedVersion"), editVersion(require(id, null)));
+        return update(id, null, input);
+    }
+
+    public synchronized JsonObject deleteVersioned(String id, String expectedVersion) {
+        ConfigVersion.require(expectedVersion, editVersion(require(id, null)));
+        return delete(id, null);
+    }
+
     public synchronized JsonObject update(String id, String owner, JsonObject input) {
         JsonObject channel = require(id, owner).deepCopy();
         if (input.has("ownerPath") && !text(channel, "ownerPath").equals(text(input, "ownerPath")))
@@ -620,8 +631,14 @@ public final class ObservationManager implements AutoCloseable {
         return c;
     }
 
+    private static String editVersion(JsonObject channel) {
+        return ConfigVersion.of(java.util.Arrays.asList(text(channel, "id"),
+                number(channel, "revision")));
+    }
+
     private JsonObject view(JsonObject channel, boolean detail) {
         JsonObject copy = channel.deepCopy();
+        copy.addProperty("editVersion", editVersion(channel));
         Target target = target(text(copy, "ownerPath"));
         String status;
         if (target == null) status = "UNAVAILABLE";

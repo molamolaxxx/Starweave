@@ -1,6 +1,8 @@
+var remoteWorkDirMessage='远程星核的工作目录由 SDK 配置，请在远程应用中修改后重新注册。';
 var robotModelRequestSequence=0,robotModelCatalog=[],robotModelCatalogLoading=false;
 var robotMemoryModelAutoSelect=false,robotMemoryModelAutoValue='';
 function openRobotDialog(idx,mode){
+resetWorkDirCheck();
 robotDialogMode=mode==='copy'?'copy':(idx>=0?'edit':'add');robotDialogSourceIndex=idx;editIdx=robotDialogMode==='edit'?idx:-1;
 robotMemoryModelAutoSelect=robotDialogMode==='add';robotMemoryModelAutoValue='';
 var r=idx>=0?JSON.parse(JSON.stringify(config.robots[idx])):{name:'',signature:'',workDir:'',agentProvider:'JAVA_PI_ACP',avatar:'',enabled:true,abilityAutoRefresh:true,onlySubAgent:false,onlyTeamMember:false,teamSharedWithChatterIds:[],scheduleEnabled:true,observationEnabled:true,autoSleep:{enabled:true,idleMinutes:30},autoNewSession:{enabled:false,checkIntervalMinutes:360,idleMinutes:180},memory:{readEnabled:true,writeEnabled:true,scope:'workspace',executionMode:'model',extractIntervalTurns:5,indexMaxLines:200,maxEntriesPerProject:30,projectExpireDays:30,subClientTimeout:120,dreamEnabled:true,dreamMinHours:24,dreamMinSessions:5},subAgents:[],contacts:[]};
@@ -19,7 +21,7 @@ var pi=r.embeddedPi||{baseUrl:'https://api.deepseek.com',apiKey:'',contextWindow
 var basicTab='<section class="robot-tab-panel active" data-robot-panel="basic" role="tabpanel"><div class="robot-tab-intro">设置智能体的名称、工作目录和展示信息。</div><div class="section-title">基本信息</div>'+
 '<div class="field-group"><label>名称 *</label><input type="text" id="dName" value="'+esc(r.name)+'"></div>'+
 '<div class="field-group"><label>签名描述</label><input type="text" id="dSig" value="'+esc(r.signature||'')+'"></div>'+
-'<div class="field-row"><div class="field-group"><label>工作目录 *</label><input type="text" id="dWorkDir" value="'+esc(r.workDir)+'" onchange="loadRobotModels(false)"></div><button class="btn btn-secondary btn-sm" onclick="openDirPicker(\'dWorkDir\',\'选择工作目录\')" style="margin-bottom:16px"><span class="material-icons">folder_open</span></button></div>'+
+'<div class="field-group work-dir-field"><div class="field-row"><div class="field-group"><label for="dWorkDir">工作目录 *</label><input type="text" id="dWorkDir" value="'+esc(r.workDir)+'" aria-describedby="workDirFeedback" oninput="resetWorkDirCheck()" onblur="checkWorkDir()" onchange="loadRobotModels(false)"></div><button type="button" class="btn btn-secondary btn-sm work-dir-picker" onclick="openDirPicker(\'dWorkDir\',\'选择工作目录\')" title="选择工作目录" aria-label="选择工作目录"><span class="material-icons">folder_open</span></button></div><div id="workDirFeedback" class="dir-feedback" role="status" aria-live="polite" hidden></div></div>'+
 '<div class="field-group"><label>头像 URL</label><input type="text" id="dAvatar" value="'+esc(r.avatar||'')+'"></div></section>';
 var agentTab='<section class="robot-tab-panel" data-robot-panel="agent" role="tabpanel"><div class="robot-tab-intro">选择智能体的运行引擎，并配置模型、认证、运行目录和网络代理。</div><div class="section-title">运行设置</div>'+
 '<div class="field-group"><label>运行引擎</label><select id="dProvider" onchange="onProviderChange()">'+(r.agentProvider==='REMOTE_STARCORE_ACP'?'<option value="REMOTE_STARCORE_ACP" selected>远程引擎 · 星核</option>':'')+'<option value="JAVA_PI_ACP"'+(r.agentProvider==='JAVA_PI_ACP'?' selected':'')+'>内嵌引擎 · 星核</option><option value="EMBEDDED_PI_ACP"'+(r.agentProvider==='EMBEDDED_PI_ACP'?' selected':'')+'>内嵌引擎 · Pi</option><option value="KIRO_CLI"'+(r.agentProvider==='KIRO_CLI'||!r.agentProvider?' selected':'')+'>Kiro CLI</option><option value="OPENCODE"'+(r.agentProvider==='OPENCODE'?' selected':'')+'>OpenCode</option><option value="CLAUDE_AGENT_ACP"'+(r.agentProvider==='CLAUDE_AGENT_ACP'?' selected':'')+'>Claude Agent · ACP</option><option value="CODEX_ACP"'+(r.agentProvider==='CODEX_ACP'?' selected':'')+'>Codex · ACP</option><option value="DEEPSEEK_HARNESS_ACP"'+(r.agentProvider==='DEEPSEEK_HARNESS_ACP'?' selected':'')+'>DeepSeek Harness · ACP · 实验性</option></select></div>'+
@@ -66,7 +68,7 @@ var relationsTab='<section class="robot-tab-panel" data-robot-panel="relations" 
 document.getElementById('dlgBody').innerHTML=basicTab+agentTab+featuresTab+memoryTab+relationsTab;
 if(r.agentProvider==='REMOTE_STARCORE_ACP'){
 document.getElementById('dName').readOnly=true;document.getElementById('dWorkDir').readOnly=r.remotePlatform!=='BROWSER';document.getElementById('dProvider').disabled=true;
-var picker=document.getElementById('dWorkDir').closest('.field-row').querySelector('button');if(picker)picker.disabled=r.remotePlatform!=='BROWSER';
+var picker=document.getElementById('dWorkDir').closest('.field-row').querySelector('button');if(picker&&r.remotePlatform!=='BROWSER'){picker.setAttribute('aria-disabled','true');picker.title=remoteWorkDirMessage;}
 if(r.remotePlatform==='BROWSER'){
 document.getElementById('dProvider').options[0].textContent='浏览器引擎 · 星核';
 document.getElementById('dProxyEnabled').title='用于 Starweave 宿主工具和 MCP；模型和网页使用浏览器自身网络';
@@ -329,75 +331,163 @@ button.disabled=false;closeDialog('robotDialog');render();
 showSnackbar(robotDialogMode==='edit'?'智能体已更新并保存':(robotDialogMode==='copy'?'智能体已复制并保存':'智能体已添加并保存'));applyRobotConfig(insertIndex).then(function(){showSnackbar('智能体已自动刷新并开启会话')}).catch(function(e){showSnackbar('智能体已保存，但自动刷新或开启会话失败：'+e.message)});
 }
 
+var workDirCheckSequence=0,dirBrowseSequence=0,dirPickerGeneration=0,dirPathValid=false,dirCreating=false;
+function resetWorkDirCheck(){
+workDirCheckSequence++;
+var feedback=document.getElementById('workDirFeedback');if(feedback){feedback.hidden=true;feedback.replaceChildren()}
+var input=document.getElementById('dWorkDir');if(input)input.removeAttribute('aria-invalid');
+}
+function workDirFeedback(message,error,create){
+var feedback=document.getElementById('workDirFeedback');if(!feedback)return;
+feedback.replaceChildren();feedback.hidden=!message;feedback.classList.toggle('is-error',!!error);
+var text=document.createElement('span');text.textContent=message;feedback.appendChild(text);
+if(create){var button=document.createElement('button');button.type='button';button.className='dir-create-link';button.textContent='创建目录';button.onclick=function(){createWorkDirectory(button)};feedback.appendChild(button)}
+}
+async function checkWorkDir(){
+var input=document.getElementById('dWorkDir');if(!input||input.dataset.creatingDirectory==='true')return;
+var path=input.value.trim(),sequence=++workDirCheckSequence;
+if(!path){workDirFeedback('工作目录不能为空',true);return}
+if(input.readOnly){workDirFeedback(remoteWorkDirMessage,false);return}
+workDirFeedback('正在检查目录…',false);
+try{
+var r=await api('/api/check-dir?path='+encodeURIComponent(path)),data=await r.json();
+if(sequence!==workDirCheckSequence||document.getElementById('dWorkDir')!==input||input.value.trim()!==path||!document.getElementById('robotDialog').classList.contains('show'))return;
+if(!r.ok)throw new Error(data.message||data.error||'目录检查失败');
+input.setAttribute('aria-invalid',String(!data.ok));workDirFeedback(data.message,!data.ok,data.code==='NOT_FOUND');
+}catch(e){if(sequence===workDirCheckSequence&&document.getElementById('dWorkDir')===input)workDirFeedback('目录检查失败，请稍后重试',true)}
+}
+async function createWorkDirectory(button){
+var input=document.getElementById('dWorkDir'),path=input.value.trim(),sequence=workDirCheckSequence;
+return runButtonAction(button,'创建中…',async function(){
+// Keep the target immutable while the explicit filesystem operation is running.
+input.readOnly=true;input.dataset.creatingDirectory='true';
+try{
+var r=await api('/api/create-dir',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path:path})}),data=await r.json();
+if(sequence!==workDirCheckSequence||document.getElementById('dWorkDir')!==input||input.value.trim()!==path)return;
+if(!r.ok||!data.ok){workDirFeedback(data.message||data.error||'创建失败，请重试',true,true);return}
+input.value=data.path;input.removeAttribute('aria-invalid');workDirFeedback(data.message,false);loadRobotModels(false);
+}catch(e){if(sequence===workDirCheckSequence&&document.getElementById('dWorkDir')===input)workDirFeedback('创建结果未确认，请重新检查目录',true)}
+finally{input.readOnly=false;delete input.dataset.creatingDirectory}
+});
+}
 function openDirPicker(inputId,title){
-dirTargetInputId=inputId;
+var target=document.getElementById(inputId);if(!target||target.dataset.creatingDirectory==='true')return;
+if(inputId==='dWorkDir'&&target.readOnly){workDirFeedback(remoteWorkDirMessage,false);return}
+if(dirCreating)return;
+dirTargetInputId=inputId;dirPickerGeneration++;
+hideDirCreate();
 var cur=document.getElementById(inputId).value.trim();
 document.getElementById('dirDialogTitle').textContent=title||'选择文件夹';
-showDialog('dirDialog');
-browseDir(cur);
+showDialog('dirDialog');browseDir(cur);
 }
-
+function syncDirButtons(){
+document.getElementById('dirNewButton').disabled=!dirPathValid||dirCreating;
+document.getElementById('dirConfirmButton').disabled=!dirPathValid||dirCreating;
+document.querySelector('#dirCreateForm button[type=button]').disabled=dirCreating;
+document.getElementById('dirList').inert=dirCreating;
+}
 async function browseDir(path){
-currentDirPath=path||'';
-document.getElementById('dirPath').textContent=currentDirPath||'加载中...';
-document.getElementById('dirList').innerHTML='<div style="padding:16px;color:#9e9e9e">加载中...</div>';
+if(dirCreating)return;
+var sequence=++dirBrowseSequence,generation=dirPickerGeneration;
+dirPathValid=false;syncDirButtons();hideDirCreate();
+document.getElementById('dirPath').textContent=path||'加载中…';
+var list=document.getElementById('dirList');list.replaceChildren();appendDirMessage(list,'正在加载目录…');
 try{
-var r=await api('/api/browse-dir?path='+encodeURIComponent(path||''));
-if(!r.ok)throw new Error('HTTP '+r.status);
-var data=await r.json();
-currentDirPath=data.path||path;
-document.getElementById('dirPath').textContent=currentDirPath;
-var list=document.getElementById('dirList');
-list.innerHTML='';
-if(data.roots&&data.roots.length>1){data.roots.forEach(function(root){appendDirItem(list,'storage',root.name,root.path)})}
-if(data.parent){appendDirItem(list,'arrow_upward','..',data.parent)}
-if(data.error){appendDirMessage(list,'路径不存在或不是目录','#d32f2f')}
-else if(data.dirs&&data.dirs.length){data.dirs.forEach(function(d){appendDirItem(list,'folder',d.name,d.path)})}
-else{appendDirMessage(list,'无子目录','#9e9e9e')}
-}catch(e){document.getElementById('dirList').innerHTML='<div style="padding:16px;color:#d32f2f">加载失败</div>'}
+var r=await api('/api/browse-dir?path='+encodeURIComponent(path||'')),data=await r.json();
+if(sequence!==dirBrowseSequence||generation!==dirPickerGeneration||!document.getElementById('dirDialog').classList.contains('show'))return;
+if(!r.ok)throw new Error(data.message||data.error||'目录加载失败');
+currentDirPath=data.path||path||'';document.getElementById('dirPath').textContent=currentDirPath;
+list.replaceChildren();
+if(data.roots&&data.roots.length>1)data.roots.forEach(function(root){appendDirItem(list,'storage',root.name,root.path)});
+if(data.parent)appendDirItem(list,'arrow_upward','上一级',data.parent);
+if(data.error){appendDirMessage(list,data.message||data.error,true)}
+else{
+dirPathValid=true;
+if(data.dirs&&data.dirs.length)data.dirs.forEach(function(d){appendDirItem(list,'folder',d.name,d.path)});
+else appendDirMessage(list,'无子目录');
 }
-
+syncDirButtons();
+}catch(e){if(sequence===dirBrowseSequence&&generation===dirPickerGeneration){list.replaceChildren();appendDirMessage(list,e.message||'目录加载失败，请重试',true);syncDirButtons()}}
+}
 function appendDirItem(container,icon,label,path){
-var item=document.createElement('div');
-item.className='dir-item';
-var iconEl=document.createElement('span');
-iconEl.className='material-icons';
-iconEl.textContent=icon;
-item.appendChild(iconEl);
-item.appendChild(document.createTextNode(label));
-item.onclick=function(){browseDir(path)};
-container.appendChild(item);
+var item=document.createElement('button');item.type='button';item.className='dir-item';
+var iconEl=document.createElement('span');iconEl.className='material-icons';iconEl.textContent=icon;iconEl.setAttribute('aria-hidden','true');item.appendChild(iconEl);
+var text=document.createElement('span');text.textContent=label;item.appendChild(text);item.onclick=function(){browseDir(path)};container.appendChild(item);
 }
-function appendDirMessage(container,text,color){
-var item=document.createElement('div');
-item.style.cssText='padding:16px;color:'+color;
-item.textContent=text;
-container.appendChild(item);
+function appendDirMessage(container,text,error){
+var item=document.createElement('div');item.className='dir-empty'+(error?' is-error':'');
+var icon=document.createElement('span');icon.className='material-icons';icon.textContent=error?'error_outline':'folder_open';icon.setAttribute('aria-hidden','true');item.appendChild(icon);
+var label=document.createElement('span');label.textContent=text;item.appendChild(label);container.appendChild(item);
 }
-function confirmDir(){var input=document.getElementById(dirTargetInputId);if(input)input.value=currentDirPath;closeDialog('dirDialog');if(dirTargetInputId==='dWorkDir'||dirTargetInputId==='dCodexHome'||dirTargetInputId==='dDshHome')loadRobotModels(false)}
+function showDirCreate(){
+if(!dirPathValid||dirCreating)return;
+document.getElementById('dirCreateForm').hidden=false;document.getElementById('dirNewName').focus();
+}
+function hideDirCreate(){
+if(dirCreating)return;
+document.getElementById('dirCreateForm').hidden=true;document.getElementById('dirNewName').value='';document.getElementById('dirCreateError').textContent='';
+}
+async function createPickerDirectory(){
+if(dirCreating||!dirPathValid)return;
+var input=document.getElementById('dirNewName'),name=input.value.trim(),error=document.getElementById('dirCreateError');
+if(!name||name==='.'||name==='..'||/[\\/]/.test(name)){error.textContent='请输入一级文件夹名称，不能包含路径分隔符';input.focus();return}
+var generation=dirPickerGeneration,parent=currentDirPath;
+dirCreating=true;input.disabled=true;syncDirButtons();
+try{
+await runButtonAction(document.getElementById('dirCreateSubmit'),'创建中…',async function(){
+try{
+var r=await api('/api/create-dir',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({parent:parent,name:name})}),data=await r.json();
+if(generation!==dirPickerGeneration||!document.getElementById('dirDialog').classList.contains('show'))return;
+if(!r.ok||!data.ok){error.textContent=data.message||data.error||'创建失败，请重试';return}
+dirCreating=false;hideDirCreate();await browseDir(data.path);
+}catch(e){if(generation===dirPickerGeneration)error.textContent='创建结果未确认，请重新浏览目录'}
+});
+}finally{dirCreating=false;input.disabled=false;syncDirButtons()}
+}
+function confirmDir(){
+if(!dirPathValid||dirCreating)return;
+var input=document.getElementById(dirTargetInputId);if(!input)return;
+input.value=currentDirPath;
+if(dirTargetInputId==='dWorkDir'){resetWorkDirCheck();workDirFeedback('目录可用',false)}
+closeDialog('dirDialog');
+if(dirTargetInputId==='dWorkDir'||dirTargetInputId==='dCodexHome'||dirTargetInputId==='dDshHome')loadRobotModels(false);
+}
 function syncDialogScrollLock(){document.body.classList.toggle('dialog-open',!!document.querySelector('.dialog-overlay.show'))}
 function showDialog(id){var dialog=document.getElementById(id);if(dialog){dialog.classList.add('show');syncDialogScrollLock()}}
-function closeDialog(id){if(id==='channelDialog')stopChannelKnownTargetsRefresh();var dialog=document.getElementById(id);if(dialog)dialog.classList.remove('show');syncDialogScrollLock()}
+function closeDialog(id){if(id==='dirDialog'){dirPickerGeneration++;dirBrowseSequence++;dirPathValid=false;syncDirButtons()}if(id==='robotDialog')resetWorkDirCheck();if(id==='channelDialog')stopChannelKnownTargetsRefresh();var dialog=document.getElementById(id);if(dialog)dialog.classList.remove('show');syncDialogScrollLock()}
 
 async function applyGlobalProxy(){
-var enabled=document.getElementById('globalProxy').checked;
-config.robots.forEach(function(robot){robot.proxyEnabled=enabled&&hasProxyAddress(robot)});
-render();
-var ok=await saveConfig(true);
-if(!ok){await loadConfig();return}
+var toggle=document.getElementById('globalProxy'),enabled=toggle.checked;
+var previous=config.robots.map(function(robot){
+    var oldValue=robot.proxyEnabled;
+    robot.proxyEnabled=enabled&&hasProxyAddress(robot);
+    return {robot:robot,value:oldValue};
+});
+if(!await saveConfig(true)){
+    previous.forEach(function(item){item.robot.proxyEnabled=item.value});
+    toggle.checked=isAllConfiguredProxiesEnabled();
+    return;
+}
+renderRobots();
 var affected=enabled?config.robots.filter(hasProxyAddress).length:config.robots.length;
 await reloadService((enabled?'已开启 ':'已关闭 ')+affected+' 个智能体的网络代理，配置已应用');
 }
 
+var configSavePending=false;
 async function saveConfig(silent){
+if(configSavePending){showSnackbar('配置正在保存，请稍后再试');return false}
 var httpThreadPoolSize=Number(document.getElementById('cfgHttpThreadPoolSize').value);
 if(!Number.isInteger(httpThreadPoolSize)||httpThreadPoolSize<1||httpThreadPoolSize>1024){showSnackbar('HTTP 工作线程数必须是 1～1024 的整数');return false}
 config.configUi=Object.assign({},config.configUi,{enabled:document.getElementById('cfgEnabled').checked,port:parseInt(document.getElementById('cfgPort').value)||currentPort(),httpThreadPoolSize:httpThreadPoolSize});
+config.talkTo=Object.assign({},config.talkTo,{busyMode:document.getElementById('cfgTalkToBusyMode').value});
 delete config.autoNewSession;
 delete config.globalProxyEnabled;
+configSavePending=true;
 try{var r=await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(config)});
-var d=await r.json();if(d.ok){if(d.embeddedPiStates)(config.robots||[]).forEach(function(robot){var state=d.embeddedPiStates[robot.name];if(state&&robot.embeddedPi){robot.embeddedPi.stateId=state.stateId;robot.embeddedPi.apiKey=state.apiKey;delete robot._piCopyFromStateId}});clearDirty();if(!silent)showSnackbar('配置已保存')}else{showSnackbar('保存失败'+(d.error?':'+d.error:''));return false}}
+if(r.configConflictHandled)return false;
+var d=await r.json();if(d.ok){if(d._configVersion)config._configVersion=d._configVersion;if(d.embeddedPiStates)(config.robots||[]).forEach(function(robot){var state=d.embeddedPiStates[robot.name];if(state&&robot.embeddedPi){robot.embeddedPi.stateId=state.stateId;robot.embeddedPi.apiKey=state.apiKey;delete robot._piCopyFromStateId}});clearDirty();if(!silent)showSnackbar('配置已保存')}else{showSnackbar('保存失败'+(d.error?':'+d.error:''));return false}}
 catch(e){showSnackbar('保存失败:'+e.message);return false}
+finally{configSavePending=false}
 return true;
 }
 

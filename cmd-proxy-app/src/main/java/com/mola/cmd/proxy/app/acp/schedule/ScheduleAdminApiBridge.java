@@ -78,7 +78,7 @@ public final class ScheduleAdminApiBridge {
         ScheduledTask task;
         try {
             task = current().updateTaskByOwnerPath(ownerPath, taskId, title, prompt,
-                    schedule, updateGroup, body.getString("groupName"));
+                    schedule, updateGroup, body.getString("groupName"), body.getString("expectedVersion"));
         } catch (IllegalArgumentException error) {
             throw badRequest(error.getMessage());
         }
@@ -87,13 +87,13 @@ public final class ScheduleAdminApiBridge {
         return taskJson(task, true);
     }
 
-    public static JSONObject delete(String ownerPath, String taskId) {
+    public static JSONObject delete(String ownerPath, String taskId, String expectedVersion) {
         ScheduledTask currentTask = current().findTaskSnapshot(ownerPath, taskId);
         if (currentTask == null) throw new ApiException(404, "TASK_NOT_FOUND", "定时任务不存在");
         if (ScheduledTask.STATUS_RUNNING.equals(currentTask.getStatus())) {
             throw new ApiException(409, "TASK_RUNNING", "任务正在调度，请稍后刷新后重试");
         }
-        ScheduledTask removed = current().cancelTaskByOwnerPath(ownerPath, taskId);
+        ScheduledTask removed = current().cancelTaskByOwnerPath(ownerPath, taskId, expectedVersion);
         if (removed == null) throw new ApiException(404, "TASK_NOT_FOUND", "定时任务不存在");
         JSONObject result = new JSONObject(true);
         result.put("deleted", true);
@@ -137,6 +137,7 @@ public final class ScheduleAdminApiBridge {
     private static JSONObject taskJson(ScheduledTask task, boolean includePrompt) {
         JSONObject result = new JSONObject(true);
         result.put("taskId", task.getId());
+        result.put("editVersion", ScheduleTaskManager.editVersion(task));
         result.put("title", task.getTitle());
         if (includePrompt) result.put("prompt", task.getPrompt());
         result.put("groupName", task.getGroupName());

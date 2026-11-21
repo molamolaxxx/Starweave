@@ -115,14 +115,16 @@ async function run() {
             }
             // Real robot save waits for both config persistence and model history.
             await page.evaluate(() => {
-                config = {robots: [{name: 'Agent', workDir: '/tmp', agentProvider: 'KIRO_CLI', enabled: true}], channels: [], chatterIds: []};
+                config = {_configVersion: 'loaded-version', robots: [{name: 'Agent', workDir: '/tmp', agentProvider: 'KIRO_CLI', enabled: true}], channels: [], chatterIds: []};
+                document.getElementById('cfgHttpThreadPoolSize').value = '32';
                 loadRobotModels = async () => {};
                 render = () => {};
                 applyRobotConfig = async () => {};
-                api = async path => {
+                api = async (path, options) => {
                     if (path === '/api/config') {
+                        window.submittedConfigVersion = JSON.parse(options.body)._configVersion;
                         await new Promise(resolve => { window.finishConfig = resolve; });
-                        return {json: async () => ({ok: true})};
+                        return {json: async () => ({ok: true, _configVersion: 'saved-version'})};
                     }
                     assertModelPath = path;
                     await new Promise(resolve => { window.finishModels = resolve; });
@@ -132,14 +134,37 @@ async function run() {
                 document.getElementById('robotDialogSubmit').click();
             });
             await page.waitForSelector('#robotDialogSubmit.button-loading');
+            assert.equal(await page.evaluate(() => submittedConfigVersion), 'loaded-version');
             await page.evaluate(() => finishConfig());
             await page.waitForFunction(() => typeof window.finishModels === 'function');
+            assert.equal(await page.evaluate(() => config._configVersion), 'saved-version');
             assert.equal(await page.locator('#robotDialog').isVisible(), true);
             assert.equal(await page.locator('#robotDialogSubmit').isDisabled(), true);
             assert.equal(await page.evaluate(() => assertModelPath), '/api/provider-models');
             await page.evaluate(() => finishModels());
             await page.waitForFunction(() => !document.getElementById('robotDialogSubmit')._pendingAction);
             assert.equal(await page.locator('#robotDialog').isVisible(), false);
+            checks++;
+            // A stale configuration keeps the editor open and skips the runtime refresh.
+            await page.evaluate(() => {
+                window.conflictRefreshes = 0;
+                applyRobotConfig = async () => { window.conflictRefreshes++; };
+                api = async path => {
+                    if (path === '/api/config') return {status: 409, json: async () => ({
+                        code: 'VERSION_CONFLICT', error: '配置版本已变化，请重新加载最新配置后再提交'
+                    })};
+                    return {json: async () => ({})};
+                };
+                openRobotDialog(0);
+                document.getElementById('dSig').value = 'unsaved draft';
+                document.getElementById('robotDialogSubmit').click();
+            });
+            await page.waitForFunction(() => !document.getElementById('robotDialogSubmit')._pendingAction);
+            assert.equal(await page.locator('#robotDialog').isVisible(), true);
+            assert.equal(await page.locator('#dSig').inputValue(), 'unsaved draft');
+            assert.equal(await page.evaluate(() => config._configVersion), 'saved-version');
+            assert.equal(await page.evaluate(() => conflictRefreshes), 0);
+            await page.evaluate(() => closeDialog('robotDialog'));
             checks++;
             // A proxy toggle keeps its existing description and blocks repeated changes.
             await page.evaluate(() => {

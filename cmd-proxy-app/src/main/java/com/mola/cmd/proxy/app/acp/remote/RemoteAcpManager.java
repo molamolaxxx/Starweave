@@ -181,7 +181,15 @@ public final class RemoteAcpManager implements AutoCloseable {
                 }
                 JSONArray robots = root.getJSONArray("robots"); if (robots == null) { robots = new JSONArray(); root.put("robots", robots); }
                 JSONObject robot = find(robots, name);
-                if (robot != null && (!isRemote(robot) || !constant(robot.getString("remoteIdentityHash"), hash(identity)))) throw new IllegalArgumentException("Remote identity conflict");
+                if (robot != null) {
+                    if (!isRemote(robot)) throw new IllegalArgumentException("Remote identity conflict");
+                    // Browser registration uses the name; address/port changes may generate a new plugin identity.
+                    // Keep the stored hash stable for existing bindings, and retain identity checks for JVM peers.
+                    boolean browserRecord = "browser".equals(robot.getString("remoteHostKind"));
+                    if (registered.browser != browserRecord
+                            || (!registered.browser && !constant(robot.getString("remoteIdentityHash"), hash(identity))))
+                        throw new IllegalArgumentException("Remote identity conflict");
+                }
                 if (robot == null) {
                     robot = new JSONObject(true); robot.put("name", name); robot.put("agentProvider", PROVIDER); robot.put("remoteIdentityHash", hash(identity));
                     JSONObject pi = new JSONObject(true); pi.put("stateId", UUID.randomUUID().toString()); pi.put("baseUrl", "https://api.deepseek.com"); pi.put("contextWindow", 1000000); pi.put("maxTokens", 64000); robot.put("embeddedPi", pi);

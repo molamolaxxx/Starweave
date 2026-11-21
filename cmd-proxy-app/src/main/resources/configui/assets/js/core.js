@@ -48,9 +48,11 @@ document.querySelectorAll('.app-layout,.dialog-overlay:not(#confirmDialog):not(#
 function installEnvironmentGuards(){
 // 在所有业务脚本加载后安装，保持既有全局入口和脚本加载顺序。
 var operations='saveRobot deleteRobot toggleRobot refreshRobot applyRobotConfig saveConfig refreshService reloadService applyGlobalProxy addChatterId toggleChannelEnabled saveChannelDialog deleteChannel refreshChannel applyChannelConfig deleteExternalTaskApi deleteAgentGateway openStarweaveAgentSession startStarweaveSession newStarweaveSession restoreStarweaveSession deleteStarweaveSession cancelStarweaveSession uploadStarweaveFiles sendStarweaveMessage retryChatMessage deliverChatMessage runTeamBatchAction createStarweaveTeam saveStarweaveTeamEdit deleteStarweaveTeam newTeamSession restoreTeamSession cancelTeamSession uploadTeamSessionFiles sendTeamSessionMessage submitAgentImport triggerAgentMemoryDream installSelectedProviderVersion saveTask deleteTask updateTaskStatus submitTaskComment retryTaskDelivery uploadTaskFiles saveScheduleTask deleteScheduleTask saveMcpPolicy configureRegistry'.split(' ');
+operations.push('createWorkDirectory','createPickerDirectory');
 operations.push('saveObservation','deleteObservation','toggleObservation','testObservationDraft','retryObservationEvent');
 operations.forEach(function(name){var original=window[name];if(typeof original!=='function')return;window[name]=async function(){if(environmentGate.switching||environmentGate.recoveryRequired){showSnackbar(environmentGate.switching?'环境正在切换，请稍候':'环境状态待确认，请重新选择环境');return false}environmentGate.operations+=1;syncEnvironmentGate();try{return await original.apply(this,arguments)}finally{environmentGate.operations-=1;syncEnvironmentGate()}}});
 var reads='loadConfig loadInstances loadChannelStatus loadItemRefreshStatus loadTeamSharingStatus loadChannelBindingTargets loadMcpAuth loadRegistrySettings loadStarweaveSessions loadStarweaveTeams loadStarweaveSnapshot loadOlderStarweaveHistory loadTeamSessionSnapshot loadOlderTeamSessionHistory refreshTeamSessionHistory refreshTeamSessionContextUsage loadTaskCount loadTasks loadScheduleCount loadSchedules loadScheduleExecutions refreshChannelStatuses pollStarweaveTeamStates refreshChannelBindingTargets loadAgentGatewayRuntime loadRobotModels loadProviderVersions browseDir loadStarweaveResources previewStarweaveResource loadTeamSessionResources previewTeamSessionResource openAgentResource reloadAgentResource loadAgentResourceContent showRemoteResourceConflicts viewRemoteResourceConflict exportAgentResources refreshChannelKnownTargets checkAgentMemoryDream openTaskEdit loadTaskTargets loadMoreTaskComments loadMoreTaskHistory openTaskHistory viewTaskHistory openFileLinkPreview'.split(' ');
+reads.push('checkWorkDir');
 reads.push('loadObservations','loadObservationCount','loadObservationEvents','openObservationEditor','openObservationDetail','openObservationEventDetail');
 reads.forEach(function(name){var original=window[name];if(typeof original!=='function')return;window[name]=function(){if(environmentGate.switching&&!environmentGate.loading)return Promise.resolve(false);var args=arguments,owner=this;var pending=Promise.resolve().then(function(){return original.apply(owner,args)});environmentGate.reads.add(pending);return pending.finally(function(){environmentGate.reads.delete(pending)})}});
 }
@@ -234,7 +236,8 @@ if(environmentGate.switching&&!environmentGate.loading)throw new Error('环境�
 if(environmentGate.switching&&mutation)throw new Error('环境正在切换');
 if(environmentGate.recoveryRequired&&mutation)throw new Error('环境状态待确认，请重新选择环境');
 var version=environmentGate.version,controller=new AbortController(),external=opts&&opts.signal;
-var readTimeout=!mutation&&path.indexOf('/api/agent-resources/export')!==0?setTimeout(function(){controller.abort()},15000):null;
+var downloading=/\/(?:file-download|file-preview|resources\/(?:download|preview))(?:[?]|$)/.test(path);
+var readTimeout=!mutation&&path.indexOf('/api/agent-resources/export')!==0?setTimeout(function(){controller.abort()},downloading?60000:15000):null;
 function abort(){controller.abort()}
 if(external){if(external.aborted)abort();else external.addEventListener('abort',abort,{once:true})}
 environmentGate.requests.add(controller);
@@ -253,16 +256,37 @@ var required=environmentGate.switching&&environmentGate.loading&&(
 try{var response=await fetch(url,Object.assign({},opts,{signal:controller.signal}));
 // 读取正文也属于请求生命周期，避免响应头到达后仍留下旧环境的数据回调。
 var body=await response.arrayBuffer();if(version!==environmentGate.version)throw new Error('环境已切换');
+var configConflict=mutation&&response.status===409&&isConfigVersionConflict(path,body);
+if(configConflict){
+    setTimeout(function(){showConfigConflictDialog(version)},0);
+}
 if(mutation&&response.status>=500){environmentGate.recoveryRequired=true;syncEnvironmentGate()}
 if(required){var result;try{result=JSON.parse(new TextDecoder().decode(body))}catch(e){throw new Error('目标环境数据无效')}if(!response.ok||result.accepted===false)throw new Error(result.message||'目标环境数据加载失败（HTTP '+response.status+'）')}
-return new Response(response.status===204||response.status===205||response.status===304?null:body,{status:response.status,statusText:response.statusText,headers:response.headers});
+var resultResponse=new Response(response.status===204||response.status===205||response.status===304?null:body,{status:response.status,statusText:response.statusText,headers:response.headers});
+if(configConflict)resultResponse.configConflictHandled=true;
+return resultResponse;
 }catch(e){if(required)environmentGate.loadErrors.push(e);if(mutation){environmentGate.recoveryRequired=true;syncEnvironmentGate()}throw e}
 finally{clearTimeout(readTimeout);environmentGate.requests.delete(controller);if(external)external.removeEventListener('abort',abort)}
 }
 
+function configRequestError(response,message){
+var error=new Error(message);
+if(response.configConflictHandled)error.configConflictHandled=true;
+return error;
+}
+
+function isConfigVersionConflict(path,body){
+var endpoint=path.split('?')[0];
+if(['/api/config','/api/registry/settings','/api/schedules/v1/tasks','/api/observations/v1/channels','/api/mcp-auth/v1/policies'].indexOf(endpoint)<0)return false;
+try{
+    var result=JSON.parse(new TextDecoder().decode(body));
+    return result.code==='VERSION_CONFLICT'||(result.message||result.error)==='配置版本已变化，请重新加载最新配置后再提交';
+}catch(ignore){return false}
+}
+
 function apiRequestMutates(path,opts){
 var method=String(opts&&opts.method||'GET').toUpperCase();
-if(method==='GET'||method==='HEAD'||path.indexOf('/file-preview')>=0)return false;
+if(method==='GET'||method==='HEAD'||path.indexOf('/file-preview')>=0||path.indexOf('/file-download')>=0)return false;
 if(method==='POST'&&path.split('?')[0]==='/api/starweave/v1/teams/member'){
 try{var action=JSON.parse(opts.body||'{}').action;if(['history','context','listSessions'].indexOf(action)>=0)return false}catch(ignore){}
 }
@@ -348,7 +372,7 @@ var controller=new AbortController(),timeout=setTimeout(function(){controller.ab
 try{var response=await fetch('/api/config?instance='+encodeURIComponent(id),{signal:controller.signal});if(!response.ok)throw new Error('目标环境不可用（HTTP '+response.status+'）');nextConfig=await response.json();if(!nextConfig||typeof nextConfig!=='object'||Array.isArray(nextConfig))throw new Error('目标环境配置无效')}
 finally{clearTimeout(timeout)}
 environmentGate.version+=1;
-registryLoadToken+=1;
+registryLoadToken+=1;registryDraftVersion=null;
 previousState={channelRuntime:channelRuntime,itemRefreshRuntime:itemRefreshRuntime,itemToggleRuntime:itemToggleRuntime,teamSharingRuntime:teamSharingRuntime,channelBindingTargets:channelBindingTargets,mcpAuthRuntime:mcpAuthRuntime,starSessions:starSessions,starTeams:starTeams,teamSession:teamSession,taskState:taskState,taskEditor:taskEditor};
 clearTimeout(taskState.filterTimer);clearTimeout(scheduleState.timer);clearTimeout(channelMessages.timer);clearTimeout(resourceDream.timer);resourceDream.robot='';fileLinkPreview.request+=1;
 previousState.observationState=observationState;resetObservationState();
@@ -481,6 +505,7 @@ function render(){
 document.getElementById('cfgPort').value=config.configUi.port||currentPort();
 document.getElementById('cfgHttpThreadPoolSize').value=config.configUi.httpThreadPoolSize==null?32:config.configUi.httpThreadPoolSize;
 document.getElementById('cfgEnabled').checked=config.configUi.enabled!==false;
+document.getElementById('cfgTalkToBusyMode').value=config.talkTo&&config.talkTo.busyMode==='INTERRUPT'?'INTERRUPT':'QUEUE';
 document.getElementById('globalProxy').checked=isAllConfiguredProxiesEnabled();
 document.getElementById('robotCount').textContent=config.robots.length;
 document.getElementById('channelCount').textContent=config.channels.length+config.externalTaskApis.length+config.agentGateways.length;

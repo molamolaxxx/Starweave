@@ -909,6 +909,13 @@ public final class TeamManager implements AutoCloseable {
         return clientRegistry;
     }
 
+    private volatile boolean talkToInterruptWhenBusy;
+
+    public void setTalkToInterruptWhenBusy(boolean enabled) {
+        talkToInterruptWhenBusy = enabled;
+        talkToDispatchers.values().forEach(dispatcher -> dispatcher.setInterruptWhenBusy(enabled));
+    }
+
     /**
      * 获取当前 Team 唯一的 talkTo dispatcher。dispatcher 共享 member inbox，
      * 但路由键始终是 teamId + teamMemberId，不进入普通 robot registry。
@@ -923,6 +930,7 @@ public final class TeamManager implements AutoCloseable {
                 ignored -> new TeamTalkToDispatcher(
                         runtime, clientRegistry, eventSink, this::onMemberState,
                         () -> grantsActive(runtime.getDefinition())));
+        dispatcher.setInterruptWhenBusy(talkToInterruptWhenBusy);
         ExternalTalkToGateway gateway = externalGateway;
         if (gateway != null) dispatcher.registerExternalGateway(gateway);
         return dispatcher;
@@ -1844,6 +1852,34 @@ public final class TeamManager implements AutoCloseable {
         }
     }
 
+    public com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewResult previewFile(
+            String requestId, TeamMemberCommand command) {
+        try {
+            MemberRoute route = requireMemberRoute(command, false);
+            ensureGrantActive(route.team);
+            AcpClient client = requireCurrentResourceClient(route, command);
+            return com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewReader.readVisual(
+                    requestId, client.getWorkspacePath(), command.getPath(), command.getMaxBytes(), command.getCharset());
+        } catch (MemberRouteException e) {
+            return com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewResult.error(
+                    requestId, e.code.name(), e.getMessage(), false);
+        }
+    }
+
+    public com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewResult downloadFile(
+            String requestId, TeamMemberCommand command) {
+        try {
+            MemberRoute route = requireMemberRoute(command, false);
+            ensureGrantActive(route.team);
+            AcpClient client = requireCurrentResourceClient(route, command);
+            return com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewReader.download(
+                    requestId, client.getWorkspacePath(), command.getPath());
+        } catch (MemberRouteException e) {
+            return com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewResult.error(
+                    requestId, e.code.name(), e.getMessage(), false);
+        }
+    }
+
     /** Lists only files already owned by the selected member's current session. */
     public TeamCommandResult listSessionResources(String requestId,
                                                   TeamMemberCommand command) {
@@ -1879,13 +1915,16 @@ public final class TeamManager implements AutoCloseable {
             AcpClient client = requireCurrentResourceClient(route, command);
             java.nio.file.Path path = resolveResource(
                     route, client, requestedResourceId);
-            byte[] bytes = readResource(path, 2 * 1024 * 1024);
-            String contentType = resourceContentType(path);
+            String imageType;
+            try { imageType = com.mola.cmd.proxy.app.acp.filepreview.RasterImagePreview.contentType(path); }
+            catch (java.io.IOException e) { throw new IllegalStateException("failed to inspect Team session image", e); }
+            byte[] bytes = readResource(path, imageType != null ? 20 * 1024 * 1024 : 2 * 1024 * 1024);
+            String contentType = imageType != null ? imageType : resourceContentType(path);
             Map<String, Object> resource = new LinkedHashMap<>();
             resource.put("resourceId", requestedResourceId);
             resource.put("fileName", path.getFileName().toString());
             resource.put("contentType", contentType);
-            if (isSafeRasterImage(contentType)) {
+            if (imageType != null) {
                 resource.put("kind", "image");
                 resource.put("contentBase64", java.util.Base64.getEncoder()
                         .encodeToString(bytes));

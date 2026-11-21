@@ -20,7 +20,45 @@ return '<div class="card"><div class="card-header"><h2>'+esc(s.name||s.serverId)
 
 function mcpToolName(tool){return typeof tool==='string'?tool:(tool&&tool.name)||''}
 
-async function saveMcpPolicy(i){var s=mcpAuthRuntime.servers[i];if(!s)return;try{var r=await api('/api/mcp-auth/v1/policies',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({serverId:s.serverId,authEnabled:!!s.authEnabled,allowedPrincipalIds:s.allowedPrincipalIds||[]})});var d=await r.json();if(!r.ok||!d.success)throw new Error(d.message||'保存失败');showSnackbar('工具权限已保存并生效')}catch(e){showSnackbar('工具权限保存失败:'+e.message);await loadMcpAuth()}}
-function setMcpAuthEnabled(i,enabled){mcpAuthRuntime.servers[i].authEnabled=enabled;saveMcpPolicy(i)}
-function addMcpUsers(i){var input=document.getElementById('mcpUserInput_'+i),values=(input.value||'').split(/[,，\n]+/).map(function(v){return v.trim()}).filter(Boolean),s=mcpAuthRuntime.servers[i];s.allowedPrincipalIds=Array.from(new Set((s.allowedPrincipalIds||[]).concat(values)));input.value='';renderMcpAuth();saveMcpPolicy(i)}
-function removeMcpUser(i,j){var s=mcpAuthRuntime.servers[i];(s.allowedPrincipalIds||[]).splice(j,1);renderMcpAuth();saveMcpPolicy(i)}
+async function saveMcpPolicy(server,changes){
+if(!server)return false;
+if(server.policySaving){showSnackbar('工具权限正在保存，请稍后再试');return false}
+server.policySaving=true;
+try{
+    var draft=Object.assign({},server,changes);
+    var response=await api('/api/mcp-auth/v1/policies',{method:'PUT',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({serverId:server.serverId,expectedVersion:server.editVersion,
+            authEnabled:!!draft.authEnabled,allowedPrincipalIds:draft.allowedPrincipalIds||[]})});
+    if(response.configConflictHandled)return false;
+    var data=await response.json();
+    if(!response.ok||!data.success)throw new Error(data.message||'保存失败');
+    Object.assign(server,changes,{editVersion:data.editVersion});
+    showSnackbar('工具权限已保存并生效');
+    return true;
+}catch(error){
+    showSnackbar('工具权限保存失败：'+error.message);
+    return false;
+}finally{server.policySaving=false}
+}
+
+async function setMcpAuthEnabled(index,enabled){
+var server=mcpAuthRuntime.servers[index];
+await saveMcpPolicy(server,{authEnabled:enabled});
+renderMcpAuth();
+}
+
+async function addMcpUsers(index){
+var input=document.getElementById('mcpUserInput_'+index),server=mcpAuthRuntime.servers[index];
+var values=(input.value||'').split(/[,，\n]+/).map(function(value){return value.trim()}).filter(Boolean);
+if(!server||!values.length)return;
+var allowed=Array.from(new Set((server.allowedPrincipalIds||[]).concat(values)));
+if(await saveMcpPolicy(server,{allowedPrincipalIds:allowed}))renderMcpAuth();
+}
+
+async function removeMcpUser(index,userIndex){
+var server=mcpAuthRuntime.servers[index];
+if(!server)return;
+var allowed=(server.allowedPrincipalIds||[]).slice();
+allowed.splice(userIndex,1);
+if(await saveMcpPolicy(server,{allowedPrincipalIds:allowed}))renderMcpAuth();
+}

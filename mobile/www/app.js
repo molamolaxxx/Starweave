@@ -52,6 +52,26 @@ function connect() {
     current.addEventListener('message', function (event) {
       if (browser !== current || !event.data) return;
       if (event.data.type === 'starweave-switch-server') current.close();
+      else if (event.data.type === 'starweave-save-file') {
+        var message = event.data;
+        current.executeScript({code: 'window.location.origin;'}, function (origins) {
+          if (browser !== current || !origins || origins[0] !== browserOrigin) return;
+          function complete(error, result) {
+            if (browser !== current) return;
+            var code = '(function(){if(window.location.origin===' + JSON.stringify(browserOrigin)
+              + '&&window.starweaveCompleteSave)window.starweaveCompleteSave('
+              + JSON.stringify(String(message.id)) + ',' + JSON.stringify(error || null) + ',' + JSON.stringify(result || {}) + ');})();';
+            current.executeScript({code: code}, function () {});
+          }
+          if (typeof message.contentBase64 !== 'string' || message.contentBase64.length > 27962028
+              || message.contentBase64.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(message.contentBase64)) {
+            complete('文件数据无效或超过 20 MiB'); return;
+          }
+          cordova.exec(function (result) { complete(null, result); }, function (error) {
+            complete(typeof error === 'string' ? error : '保存失败，请确认客户端已更新');
+          }, 'StarweaveFileSave', 'save', [String(message.fileName || 'download'), String(message.mediaType || 'application/octet-stream'), message.contentBase64]);
+        });
+      }
       else if (event.data.type === 'starweave-open-external') {
         // A different-origin page must not gain native link-opening privileges.
         current.executeScript({code: 'window.location.origin;'}, function (origins) {

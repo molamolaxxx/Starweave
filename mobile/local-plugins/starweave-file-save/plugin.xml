@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plugin xmlns="http://apache.org/cordova/ns/plugins/1.0" id="cordova-plugin-starweave-file-save" version="1.0.0">
+ <name>StarweaveFileSave</name>
+ <platform name="android">
+  <config-file target="res/xml/config.xml" parent="/*"><feature name="StarweaveFileSave"><param name="android-package" value="com.mola.starweave.StarweaveFileSave"/></feature></config-file>
+  <source-file src="src/android/StarweaveFileSave.java" target-dir="src/com/mola/starweave"/>
+ </platform>
+ <platform name="ios">
+  <config-file target="config.xml" parent="/*"><feature name="StarweaveFileSave"><param name="ios-package" value="StarweaveFileSave"/></feature></config-file>
+  <source-file src="src/ios/StarweaveFileSave.m"/>
+  <header-file src="src/ios/StarweaveFileSave.h"/>
+  <framework src="UIKit.framework"/>
+ </platform>
+</plugin>

@@ -2,7 +2,7 @@ async function pollStarweaveTeamStates(){if(activePage!=='teams'||starTeams.poll
 function starResourceUrl(action,resourceId){var s=selectedStarSession(),url='/api/starweave/v1/sessions/resources'+(action?'/'+action:'')+'?groupId='+encodeURIComponent(s.groupId)+'&sessionId='+encodeURIComponent(s.sessionId)+'&generation='+encodeURIComponent(s.generation);if(resourceId)url+='&resourceId='+encodeURIComponent(resourceId);if(curInstance&&curInstance.instanceId)url+='&instance='+encodeURIComponent(curInstance.instanceId);return url}
 function openStarweaveResources(){var s=selectedStarSession();if(!s){showSnackbar('请先选择会话');return}if(starSessionOperationPending())return;if(!s.sessionId){showSnackbar('当前会话尚未创建 session，暂无会话文件');return}document.getElementById('starFileSubtitle').textContent=s.robotName+' · '+s.sessionId;showDialog('starFileDialog');loadStarweaveResources()}
 async function loadStarweaveResources(){var list=document.getElementById('starFileList');list.innerHTML='<div class="resource-spinner"></div>';try{var response=await api(starResourceUrl('')),result=await response.json();if(!response.ok||result.accepted===false)throw new Error(result.message||'读取失败');var files=(result.data&&result.data.resources)||[];list.innerHTML=files.length?files.map(function(file){return '<button class="resource-node file" onclick="previewStarweaveResource(\''+esc(file.resourceId)+'\')"><span class="material-icons">description</span><span>'+esc(file.fileName)+'</span><small>'+formatBytes(file.size||0)+'</small></button>'}).join(''):'<div class="resource-empty"><span class="material-icons">folder_off</span><strong>暂无会话文件</strong></div>'}catch(e){list.innerHTML='<div class="resource-empty"><span class="material-icons">error_outline</span><strong>'+esc(e.message)+'</strong></div>'}}
-async function previewStarweaveResource(resourceId){var viewer=document.getElementById('starFilePreview');viewer.innerHTML='<div class="resource-spinner"></div>';try{var response=await api(starResourceUrl('preview',resourceId)),result=await response.json();if(!response.ok||result.accepted===false)throw new Error(result.message||'预览失败');var file=result.data.resource;document.getElementById('starFileName').textContent=file.fileName;var download=document.getElementById('starFileDownload');download.href=starResourceUrl('download',resourceId);download.style.display='inline-flex';if(file.kind==='image')viewer.innerHTML='<img class="resource-image" alt="'+esc(file.fileName)+'" src="data:'+esc(file.contentType)+';base64,'+file.contentBase64+'">';else if(file.kind==='text')viewer.innerHTML=renderResourceTextPreview(file.content||'',file.fileName)+(file.truncated?'<div class="resource-truncated">预览已截断，可下载完整文件</div>':'');else viewer.innerHTML='<div class="resource-empty"><span class="material-icons">draft</span><strong>此文件不支持在线预览</strong><small>可使用右上角下载</small></div>'}catch(e){viewer.innerHTML='<div class="resource-empty"><span class="material-icons">error_outline</span><strong>'+esc(e.message)+'</strong></div>'}}
+async function previewStarweaveResource(resourceId){var viewer=document.getElementById('starFilePreview');viewer.innerHTML='<div class="resource-spinner"></div>';try{var response=await api(starResourceUrl('preview',resourceId)),result=await response.json();if(!response.ok||result.accepted===false)throw new Error(result.message||'预览失败');var file=result.data.resource;document.getElementById('starFileName').textContent=file.fileName;var download=document.getElementById('starFileDownload');download.href=starResourceUrl('download',resourceId);download.style.display='inline-flex';if(file.kind==='image')renderSessionResourceImage(viewer,file);else if(file.kind==='text')viewer.innerHTML=renderResourceTextPreview(file.content||'',file.fileName)+(file.truncated?'<div class="resource-truncated">预览已截断，可下载完整文件</div>':'');else viewer.innerHTML='<div class="resource-empty"><span class="material-icons">draft</span><strong>此文件不支持在线预览</strong><small>可使用右上角下载</small></div>'}catch(e){viewer.innerHTML='<div class="resource-empty"><span class="material-icons">error_outline</span><strong>'+esc(e.message)+'</strong></div>'}}
 var agentImportState=null;
 async function exportAgentResources(index){
 var robot=config.robots[index];if(!robot)return;
@@ -304,4 +304,45 @@ var selection=remoteResourceConflictSelection;if(!selection)return;
 if(!await showConfirm('将采用'+(choice==='container'?'容器':'Starweave')+'版本，并在后续同步中应用到容器。原冲突副本仍保留。',{title:'处理同步冲突？',confirmText:'确认采用'}))return;
 try{var response=await api('/api/remote-acp/resource-conflicts?robot='+encodeURIComponent(selection.robot),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:selection.detail.id,head:selection.detail.head,choice:choice})}),data=await response.json();if(!response.ok||!data.ok)throw new Error(data.message||'处理失败');showSnackbar('已保存冲突处理结果，在线容器将在后续同步中应用');await showRemoteResourceConflicts();
 }catch(e){showSnackbar('处理同步冲突失败：'+e.message)}
+}
+
+// Read protected downloads in the same authenticated WebView, including environment routing.
+var sessionFileDownloadBusy=false;
+async function downloadSessionFile(url,options,fallbackName,button,isCurrent){
+if(sessionFileDownloadBusy)return;
+sessionFileDownloadBusy=true;
+var original=button&&button.innerHTML,timer=setTimeout(function(){if(button){button.classList.add('file-download-loading');button.innerHTML='<span class="material-icons">hourglass_top</span><span>下载中…</span>'}},180);
+if(button){button.setAttribute('aria-disabled','true');button.disabled=true}
+try{
+var response=await api(url,options);
+if(!response.ok){var error;try{error=await response.json()}catch(ignore){}throw new Error(error&&(error.message||error.error)||'下载失败（HTTP '+response.status+'）')}
+if(isCurrent&&!isCurrent())throw new Error('会话已切换，请重新下载');
+var blob=await response.blob();if(blob.size>20*1024*1024)throw new Error('文件超过 20 MiB 下载限制');
+var disposition=response.headers.get('Content-Disposition')||'',match=disposition.match(/filename\*=UTF-8''([^;]+)/i),name=fallbackName||'download';
+if(match)try{name=decodeURIComponent(match[1])}catch(ignore){}
+if(typeof window.starweaveSaveFile==='function'){
+var saved=await window.starweaveSaveFile(blob,name);showSnackbar(saved&&saved.cancelled?'已取消保存':'文件已保存');
+}else{
+// Old mobile clients cannot save blob URLs. Explain the required update instead of silently failing.
+if(window.starweaveMobileControlsInstalled)throw new Error('请更新客户端后保存文件');
+var objectUrl=URL.createObjectURL(blob),link=document.createElement('a');link.href=objectUrl;link.download=name;document.body.appendChild(link);link.click();link.remove();setTimeout(function(){URL.revokeObjectURL(objectUrl)},60000);
+showSnackbar('已开始下载');
+}
+}catch(error){showSnackbar(error.message||'下载失败')}
+finally{clearTimeout(timer);sessionFileDownloadBusy=false;if(button){button.classList.remove('file-download-loading');button.innerHTML=original;button.disabled=false;button.removeAttribute('aria-disabled')}}
+}
+if(typeof document!=='undefined'&&typeof document.addEventListener==='function')document.addEventListener('click',function(event){
+var link=event.target&&event.target.closest?event.target.closest('#starFileDownload,#teamSessionFileDownload'):null;if(!link)return;
+event.preventDefault();
+var url=link.getAttribute('href');if(!url)return;
+downloadSessionFile(url,undefined,link.id==='starFileDownload'?document.getElementById('starFileName').textContent:document.getElementById('teamSessionFileName').textContent,link);
+},true); // Claim protected downloads before the registry navigation listener runs.
+
+function renderSessionResourceImage(viewer,file){
+var type=file.mediaType||file.contentType;
+function failed(){viewer.innerHTML='<div class="resource-empty"><span class="material-icons">broken_image</span><strong>图片无法解码</strong><small>可尝试下载原文件查看</small></div>'}
+if(['image/png','image/jpeg','image/gif','image/webp'].indexOf(type)<0||typeof file.contentBase64!=='string'||file.contentBase64.length>27962028){failed();return}
+var image=document.createElement('img');image.className='resource-image';image.alt=file.fileName||'图片';
+image.onerror=function(){if(image.parentNode===viewer)failed()};
+viewer.innerHTML='';viewer.appendChild(image);image.src='data:'+type+';base64,'+file.contentBase64;
 }

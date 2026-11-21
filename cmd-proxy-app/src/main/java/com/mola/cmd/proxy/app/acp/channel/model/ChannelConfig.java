@@ -18,6 +18,8 @@ public class ChannelConfig {
     private volatile boolean inboundEnabled = true;
     /** Whether direct messages may enter the bound ACP. Group messages remain available. */
     private volatile boolean privateChatEnabled = true;
+    private boolean inboundAllowlistEnabled;
+    private List<ChannelInboundConversation> inboundAllowlist = Collections.emptyList();
     /** How a new inbound user message behaves while the bound ACP is busy. */
     private volatile String userBehavior = USER_BEHAVIOR_QUEUE;
     private String botId;
@@ -47,6 +49,30 @@ public class ChannelConfig {
     public void setPrivateChatEnabled(boolean privateChatEnabled) {
         this.privateChatEnabled = privateChatEnabled;
     }
+    public boolean isInboundAllowlistEnabled() { return inboundAllowlistEnabled; }
+    public void setInboundAllowlistEnabled(boolean enabled) { this.inboundAllowlistEnabled = enabled; }
+    public List<ChannelInboundConversation> getInboundAllowlist() { return inboundAllowlist; }
+    public void setInboundAllowlist(List<ChannelInboundConversation> conversations) {
+        this.inboundAllowlist = conversations == null ? Collections.emptyList() : conversations;
+    }
+
+    public boolean isConversationAllowed(ChannelReplyRoute route) {
+        if (!inboundAllowlistEnabled) return true;
+        String type = route.getChatType();
+        if (!"group".equals(type) && !"single".equals(type)) return false;
+        String address = "group".equals(type) ? route.getChatId() : route.getUserId();
+        if (address == null) return false;
+        String id = address.trim();
+        if (id.isEmpty()) return false;
+        for (ChannelInboundConversation conversation : inboundAllowlist) {
+            if (conversation != null && type.equals(conversation.getChatType())
+                    && id.equals(conversation.getConversationId())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public String getUserBehavior() { return userBehavior; }
     public void setUserBehavior(String userBehavior) {
         this.userBehavior = USER_BEHAVIOR_INTERRUPT.equals(userBehavior)

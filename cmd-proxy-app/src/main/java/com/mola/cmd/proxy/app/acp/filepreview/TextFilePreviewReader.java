@@ -21,6 +21,7 @@ import java.util.concurrent.Semaphore;
 
 public final class TextFilePreviewReader {
     public static final int HARD_MAX_BYTES = 1024 * 1024;
+    public static final int MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024;
     public static final int MAX_LINES = 10_000;
     private static final Semaphore CONCURRENCY = new Semaphore(6);
 
@@ -37,17 +38,39 @@ public final class TextFilePreviewReader {
         }
         try {
             return readInner(requestId, workspacePath, requestedPath,
-                    requestedMaxBytes, requestedCharset);
+                    requestedMaxBytes, requestedCharset, Mode.TEXT);
         } finally {
             CONCURRENCY.release();
         }
     }
 
+    /** Raw bytes share the preview path checks, but never pass through a text decoder. */
+    public static TextFilePreviewResult download(String requestId, String workspacePath, String requestedPath) {
+        if (isBlank(workspacePath) || isBlank(requestedPath) || requestedPath.length() > 8192)
+            return error(requestId, "INVALID_ARGUMENT", "workspace/path is required", false);
+        if (!CONCURRENCY.tryAcquire()) return error(requestId, "BUSY", "too many concurrent file reads", true);
+        try { return readInner(requestId, workspacePath, requestedPath, MAX_DOWNLOAD_BYTES, null, Mode.DOWNLOAD); }
+        finally { CONCURRENCY.release(); }
+    }
+
+    private enum Mode { TEXT, VISUAL, DOWNLOAD }
+
+    /** ConfigUI preview accepts images without changing the text-only MCP contract. */
+    public static TextFilePreviewResult readVisual(String requestId, String workspacePath, String requestedPath,
+                                                   Integer requestedMaxBytes, String charset) {
+        if (isBlank(workspacePath) || isBlank(requestedPath) || requestedPath.length() > 8192)
+            return error(requestId, "INVALID_ARGUMENT", "workspace/path is required", false);
+        if (!CONCURRENCY.tryAcquire()) return error(requestId, "BUSY", "too many concurrent file reads", true);
+        try { return readInner(requestId, workspacePath, requestedPath, requestedMaxBytes, charset, Mode.VISUAL); }
+        finally { CONCURRENCY.release(); }
+    }
+
     private static TextFilePreviewResult readInner(String requestId, String workspacePath,
                                                     String requestedPath, Integer requestedMaxBytes,
-                                                    String requestedCharset) {
+                                                    String requestedCharset, Mode mode) {
+        boolean download = mode == Mode.DOWNLOAD;
         int maxBytes = requestedMaxBytes == null
-                ? HARD_MAX_BYTES : Math.min(HARD_MAX_BYTES, requestedMaxBytes);
+                ? HARD_MAX_BYTES : Math.min(download ? MAX_DOWNLOAD_BYTES : HARD_MAX_BYTES, requestedMaxBytes);
         if (maxBytes < 1) return error(requestId, "INVALID_ARGUMENT", "maxBytes must be positive", false);
         try {
             Path workspace = Paths.get(workspacePath).toRealPath();
@@ -73,8 +96,28 @@ public final class TextFilePreviewReader {
                     realPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             if (!attrs.isRegularFile()) return error(requestId, "NOT_REGULAR_FILE", "path is not a regular file", false);
             if (!Files.isReadable(realPath)) return error(requestId, "PERMISSION_DENIED", "file is not readable", false);
-            if (attrs.size() > maxBytes) return error(requestId, "FILE_TOO_LARGE", "file exceeds preview limit", false);
+            String imageType = mode == Mode.VISUAL ? RasterImagePreview.contentType(realPath) : null;
+            if (imageType != null) maxBytes = MAX_DOWNLOAD_BYTES;
+            if (attrs.size() > maxBytes) return error(requestId, "FILE_TOO_LARGE", download ? "文件超过 20 MiB 下载限制" : imageType != null ? "图片超过 20 MiB 预览限制" : "file exceeds preview limit", false);
             byte[] bytes = readLimited(realPath, maxBytes);
+            if (download) {
+                Map<String, Object> data = new LinkedHashMap<>();
+                data.put("fileName", realPath.getFileName().toString());
+                data.put("bytes", bytes);
+                data.put("mediaType", "application/octet-stream");
+                return TextFilePreviewResult.success(requestId, data);
+            }
+            if (imageType != null) {
+                Map<String, Object> data = new LinkedHashMap<>();
+                data.put("fileName", realPath.getFileName().toString());
+                data.put("kind", "image");
+                data.put("mediaType", imageType);
+                data.put("contentBase64", java.util.Base64.getEncoder().encodeToString(bytes));
+                data.put("bytesRead", bytes.length);
+                data.put("fileSize", attrs.size());
+                data.put("truncated", false);
+                return TextFilePreviewResult.success(requestId, data);
+            }
             Decoded decoded = decode(bytes, requestedCharset);
             int lines = countLines(decoded.content);
             if (lines > MAX_LINES) return error(requestId, "FILE_TOO_LARGE", "file has too many lines", false);

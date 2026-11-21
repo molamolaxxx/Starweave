@@ -108,3 +108,22 @@ iOS 适配重点：
 主 Cordova WebView 管理连接，独立 InAppBrowser 加载远程服务；继续保留同源注入检查、
 当前 WebView 回调归属检查和注入幂等性。共享网页修改应同时跑连接测试与浏览器检查，
 原生窗口行为分别在 Android 和 iOS 设备上验收。此 Linux 环境不提供 iOS 构建验证。
+
+
+## 受保护文件下载（1.0.10 起）
+
+会话附件和消息内文件链接的下载先在管理页面内通过已登录的 `api()` 获取原始字节，
+直连与中心转发复用当前环境的 Cookie 与 `instance` 路由，不把凭据放进 URL 或交给系统浏览器。
+Android 使用系统“另存为”选择器；iOS 使用“存储到文件”选择器。浏览器继续使用标准下载。
+文件上限为 20 MiB，保存中阻止重复提交，成功、取消和失败均提供反馈。
+不能预览的二进制文件或超过文本预览上限的文件仍可下载，下载保留原始编码和字节。
+
+原生保存能力来自仓库内 `local-plugins/starweave-file-save`，通过 Cordova 的本地依赖恢复，
+不要只修改生成的 `platforms/` 或 `plugins/`。新服务端需部署到实际读取文件的环境，
+通过中心访问时中心也应使用新页面；Android/iOS 客户端需包含该插件。
+旧客户端会提示更新，不会将受保护下载交给未登录的系统浏览器。
+
+此仓库已锁定 `cordova-ios@8.1.1` 并提供 iOS 保存插件；在 Mac 上运行
+`npx cordova platform add ios@8.1.1`、`npx cordova prepare ios` 后通过 Xcode 构建和签名。
+iOS 原生编译、iPhone/iPad 的选择位置、取消、保存及中心转发仍需在 Mac/真机验收；
+Linux 上的桥接测试不等同于 iOS 原生验收。

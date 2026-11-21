@@ -18,7 +18,21 @@ finally{clearTimeout(timer);if(indicator)indicator.remove();host.classList.remov
 
 var confirmDialogResolve=null,confirmDialogReturnFocus=null;
 function finishConfirmDialog(result){var dialog=document.getElementById('confirmDialog');if(!dialog.classList.contains('show'))return;dialog.classList.remove('show');syncDialogScrollLock();var resolve=confirmDialogResolve,returnFocus=confirmDialogReturnFocus;confirmDialogResolve=null;confirmDialogReturnFocus=null;if(returnFocus&&document.contains(returnFocus))returnFocus.focus();if(resolve)resolve(result)}
-function showConfirm(message,options){options=options||{};if(confirmDialogResolve)finishConfirmDialog(false);var overlay=document.getElementById('confirmDialog'),dialog=overlay.querySelector('.confirm-dialog'),submit=document.getElementById('confirmDialogSubmit'),inputWrap=document.getElementById('confirmDialogInputWrap'),input=document.getElementById('confirmDialogInput'),hasInput=Object.prototype.hasOwnProperty.call(options,'inputValue');document.getElementById('confirmDialogTitle').textContent=options.title||'请确认操作';document.getElementById('confirmDialogMessage').textContent=message||'';document.getElementById('confirmDialogIcon').textContent=options.danger?'warning_amber':(options.icon||'help_outline');inputWrap.hidden=!hasInput;input.value=hasInput?String(options.inputValue||''):'';input.placeholder=options.inputPlaceholder||'';submit.textContent=options.confirmText||'确认';submit.className='btn confirm-submit '+(options.danger?'is-danger':'btn-primary');dialog.classList.toggle('is-danger',!!options.danger);confirmDialogReturnFocus=document.activeElement;overlay.classList.add('show');syncDialogScrollLock();setTimeout(function(){(hasInput?input:submit).focus();if(hasInput)input.select()},0);return new Promise(function(resolve){confirmDialogResolve=resolve})}
+function showConfirm(message,options){options=options||{};if(confirmDialogResolve)finishConfirmDialog(false);var overlay=document.getElementById('confirmDialog'),dialog=overlay.querySelector('.confirm-dialog'),submit=document.getElementById('confirmDialogSubmit'),inputWrap=document.getElementById('confirmDialogInputWrap'),input=document.getElementById('confirmDialogInput'),hasInput=Object.prototype.hasOwnProperty.call(options,'inputValue');document.getElementById('confirmDialogTitle').textContent=options.title||'请确认操作';document.getElementById('confirmDialogMessage').textContent=message||'';document.getElementById('confirmDialogIcon').textContent=options.danger?'warning_amber':(options.icon||'help_outline');inputWrap.hidden=!hasInput;input.value=hasInput?String(options.inputValue||''):'';input.placeholder=options.inputPlaceholder||'';document.getElementById('confirmDialogCancel').textContent=options.cancelText||'取消';submit.textContent=options.confirmText||'确认';submit.className='btn confirm-submit '+(options.danger?'is-danger':'btn-primary');dialog.classList.toggle('is-danger',!!options.danger);confirmDialogReturnFocus=document.activeElement;overlay.classList.add('show');syncDialogScrollLock();setTimeout(function(){(hasInput?input:submit).focus();if(hasInput)input.select()},0);return new Promise(function(resolve){confirmDialogResolve=resolve})}
+var configConflictDialogOpen=false;
+async function showConfigConflictDialog(environmentVersion){
+if(configConflictDialogOpen||environmentVersion!==environmentGate.version)return;
+configConflictDialogOpen=true;
+try{
+    var refresh=await showConfirm('当前页面的配置版本已过期。刷新页面可加载最新配置，未保存的输入会丢失。',{
+        title:'配置版本冲突',icon:'sync_problem',confirmText:'刷新页面',cancelText:'保留当前编辑'
+    });
+    if(refresh&&environmentVersion===environmentGate.version){
+        clearDirty();
+        window.location.reload();
+    }
+}finally{configConflictDialogOpen=false}
+}
 function showPrompt(message,options){options=options||{};if(!Object.prototype.hasOwnProperty.call(options,'inputValue'))options.inputValue='';return showConfirm(message,options).then(function(confirmed){return confirmed?document.getElementById('confirmDialogInput').value:null})}
 document.getElementById('confirmDialogCancel').addEventListener('click',function(){finishConfirmDialog(false)});
 document.getElementById('confirmDialogSubmit').addEventListener('click',function(){finishConfirmDialog(true)});

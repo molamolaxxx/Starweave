@@ -310,13 +310,17 @@ public final class StarweaveSessionManager {
                                       String requestedResourceId) {
         java.nio.file.Path path = resolveResource(
                 groupId, sessionId, generation, requestedResourceId);
-        StarweaveResourcePayload payload = readResource(path, 2 * 1024 * 1024);
+        String imageType;
+        try { imageType = com.mola.cmd.proxy.app.acp.filepreview.RasterImagePreview.contentType(path); }
+        catch (java.io.IOException e) { throw new IllegalStateException("failed to inspect session image", e); }
+        StarweaveResourcePayload payload = readResource(path, imageType != null
+                ? StarweaveUploadStore.MAX_FILE_BYTES : 2 * 1024 * 1024);
         JSONObject result = new JSONObject(true);
         result.put("resourceId", requestedResourceId);
         result.put("fileName", payload.getFileName());
-        result.put("contentType", payload.getContentType());
+        result.put("contentType", imageType != null ? imageType : payload.getContentType());
         byte[] bytes = payload.getBytes();
-        if (isSafeRasterImage(payload.getContentType())) {
+        if (imageType != null) {
             result.put("kind", "image");
             result.put("contentBase64", java.util.Base64.getEncoder().encodeToString(bytes));
         } else if (isText(bytes, payload.getContentType())) {
@@ -334,8 +338,15 @@ public final class StarweaveSessionManager {
             String requestId, String groupId, String sessionId, long generation,
             String path, Integer maxBytes, String charset) {
         AcpClient client = requireResourceClient(groupId, sessionId, generation);
-        return com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewReader.read(
+        return com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewReader.readVisual(
                 requestId, client.getWorkspacePath(), path, maxBytes, charset);
+    }
+
+    public com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewResult downloadFile(
+            String requestId, String groupId, String sessionId, long generation, String path) {
+        AcpClient client = requireResourceClient(groupId, sessionId, generation);
+        return com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewReader.download(
+                requestId, client.getWorkspacePath(), path);
     }
 
     public StarweaveResourcePayload downloadResource(

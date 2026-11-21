@@ -1,6 +1,7 @@
 package com.mola.cmd.proxy.app.acp.schedule;
 
 import com.cronutils.model.Cron;
+import com.mola.cmd.proxy.app.utils.ConfigVersion;
 import com.cronutils.model.CronType;
 import com.cronutils.model.definition.CronDefinitionBuilder;
 import com.cronutils.model.time.ExecutionTime;
@@ -258,35 +259,25 @@ public class ScheduleTaskManager {
         return null;
     }
 
-    public ScheduledTask cancelTaskByOwnerPath(String ownerPath, String taskId) {
-        return cancelTask(ownerFor(ownerPath), taskId);
+    public ScheduledTask cancelTaskByOwnerPath(String ownerPath, String taskId, String expectedVersion) {
+        return cancelTask(ownerFor(ownerPath), taskId, expectedVersion);
     }
 
     public ScheduledTask updateTaskByOwnerPath(String ownerPath, String taskId,
                                                String title, String prompt,
                                                ScheduleConfig schedule,
-                                               boolean updateGroupName,
-                                               String groupName) {
-        ScheduleOwnerKey owner = ownerFor(ownerPath);
-        String normalizedGroup = updateGroupName ? normalizeGroupName(groupName) : null;
-        if (updateGroupName) validateGroupNameTemplate(normalizedGroup);
-        ScheduledTask updated = updateTask(owner, taskId, title, prompt, schedule);
-        if (updated == null || !updateGroupName) return updated;
-        String storageId = owner.getPersistencePath();
-        List<ScheduledTask> tasks = tasksByRobot.get(storageId);
-        if (tasks == null) return null;
-        synchronized (tasks) {
-            for (ScheduledTask task : tasks) {
-                if (task.getId().equals(taskId)
-                        && ScheduledTask.STATUS_WAITING.equals(task.getStatus())) {
-                    task.setGroupName(normalizedGroup);
-                    updated = copyTask(task);
-                    break;
-                }
-            }
-        }
-        persistTasks(storageId);
-        return updated;
+                                               boolean updateGroupName, String groupName,
+                                               String expectedVersion) {
+        return updateTask(ownerFor(ownerPath), taskId, title, prompt, schedule,
+                updateGroupName, groupName, expectedVersion);
+    }
+
+    public static String editVersion(ScheduledTask task) {
+        ScheduleConfig schedule = task.getSchedule();
+        return ConfigVersion.of(java.util.Arrays.asList(task.getId(), task.getCreatedAt(),
+                task.getTitle(), task.getPrompt(), task.getGroupName(),
+                schedule == null ? null : schedule.getType(),
+                schedule == null ? null : schedule.getExpr()));
     }
 
     public List<ScheduleExecutionRecord> listExecutionRecords(
@@ -325,6 +316,10 @@ public class ScheduleTaskManager {
     }
 
     public ScheduledTask cancelTask(ScheduleOwnerKey owner, String taskId) {
+        return cancelTask(owner, taskId, null);
+    }
+
+    private ScheduledTask cancelTask(ScheduleOwnerKey owner, String taskId, String expectedVersion) {
         String robotName = registerOwner(owner);
         List<ScheduledTask> tasks = tasksByRobot.get(robotName);
         if (tasks == null) return null;
@@ -332,7 +327,15 @@ public class ScheduleTaskManager {
         ScheduledTask removed = null;
         synchronized (tasks) {
             for (int i = 0; i < tasks.size(); i++) {
-                if (tasks.get(i).getId().equals(taskId)) {
+                ScheduledTask task = tasks.get(i);
+                if (task.getId().equals(taskId)) {
+                    if (expectedVersion != null) {
+                        ConfigVersion.require(expectedVersion, editVersion(task));
+                        if (ScheduledTask.STATUS_RUNNING.equals(task.getStatus())) {
+                            throw new ScheduleAdminApiBridge.ApiException(409, "TASK_RUNNING",
+                                    "任务正在调度，请稍后刷新后重试");
+                        }
+                    }
                     removed = tasks.remove(i);
                     break;
                 }
@@ -361,7 +364,16 @@ public class ScheduleTaskManager {
     public ScheduledTask updateTask(ScheduleOwnerKey owner, String taskId,
                                     String newTitle, String newPrompt,
                                     ScheduleConfig newSchedule) {
+        return updateTask(owner, taskId, newTitle, newPrompt, newSchedule,
+                false, null, null);
+    }
+
+    private ScheduledTask updateTask(ScheduleOwnerKey owner, String taskId,
+                                     String newTitle, String newPrompt, ScheduleConfig newSchedule,
+                                     boolean updateGroup, String groupName, String expectedVersion) {
         ensureOwnerWritable(owner);
+        String normalizedGroup = updateGroup ? normalizeGroupName(groupName) : null;
+        if (updateGroup) validateGroupNameTemplate(normalizedGroup);
         if (newSchedule != null) validateScheduleConfig(newSchedule);
         String robotName = registerOwner(owner);
         List<ScheduledTask> tasks = tasksByRobot.get(robotName);
@@ -376,6 +388,8 @@ public class ScheduleTaskManager {
                 }
             }
             if (target == null) return null;
+            if (expectedVersion != null) ConfigVersion.require(expectedVersion, editVersion(target));
+            if (updateGroup) target.setGroupName(normalizedGroup);
 
             if (newTitle != null && !newTitle.isEmpty()) {
                 target.setTitle(newTitle);
@@ -387,6 +401,7 @@ public class ScheduleTaskManager {
                 target.setSchedule(newSchedule);
                 target.setNextRunAt(calculateNextRunAt(newSchedule));
             }
+            target = copyTask(target);
         }
         deferredSchedules.remove(deferredKey(robotName, taskId));
         persistTasks(robotName);
@@ -771,20 +786,16 @@ public class ScheduleTaskManager {
         }
         Path file = dir.resolve(TASKS_FILE);
 
+        if (tasks == null) return;
         try {
-            if (tasks == null || tasks.isEmpty()) {
-                // 无任务时删除文件
-                Files.deleteIfExists(file);
-                tasksByRobot.remove(robotName);
-                return;
-            }
-
-            Files.createDirectories(dir);
-            String json;
             synchronized (tasks) {
-                json = GSON.toJson(tasks);
+                if (tasks.isEmpty()) {
+                    Files.deleteIfExists(file);
+                } else {
+                    Files.createDirectories(dir);
+                    Files.write(file, GSON.toJson(tasks).getBytes(StandardCharsets.UTF_8));
+                }
             }
-            Files.write(file, json.getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             logger.error("持久化 tasks.json 失败, robot={}", robotName, e);
         }

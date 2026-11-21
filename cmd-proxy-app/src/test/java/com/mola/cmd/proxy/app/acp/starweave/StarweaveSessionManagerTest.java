@@ -39,6 +39,69 @@ public class StarweaveSessionManagerTest {
     @Rule
     public final TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void rawDownloadPreservesBytesAndAuthenticationThroughCenterProxy() throws Exception {
+        AcpClientRegistry registry = registry(new FakeFactory());
+        StarweaveSessionManager manager = manager(registry);
+        com.mola.cmd.proxy.app.acp.configui.ConfigUiServer server = new com.mola.cmd.proxy.app.acp.configui.ConfigUiServer(0, () -> {}, ignored -> {});
+        com.sun.net.httpserver.HttpServer center = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        com.mola.cmd.proxy.app.acp.configui.EnvironmentHttpProxy proxy = new com.mola.cmd.proxy.app.acp.configui.EnvironmentHttpProxy();
+        okhttp3.OkHttpClient browser = new okhttp3.OkHttpClient();
+        StarweaveSessionApiBridge.install(manager);
+        try {
+            JSONObject opened = manager.open("Robot");
+            Path file = temporary.getRoot().toPath().resolve("测试.jar");
+            byte[] bytes = new byte[] {80, 75, 0, (byte)255, 13, 10}; Files.write(file, bytes);
+            server.start();
+            java.lang.reflect.Method bound = server.getClass().getDeclaredMethod("getBoundPort");bound.setAccessible(true);
+            final int targetPort = (Integer) bound.invoke(server);
+            java.lang.reflect.Field field = server.getClass().getDeclaredField("registryManager");field.setAccessible(true);
+            Object runtimeRegistry = field.get(server);
+            java.lang.reflect.Field configField = runtimeRegistry.getClass().getDeclaredField("config");configField.setAccessible(true);
+            com.mola.cmd.proxy.app.acp.registry.model.RegistryConfig config = new com.mola.cmd.proxy.app.acp.registry.model.RegistryConfig();
+            com.mola.cmd.proxy.app.acp.registry.RegistryEnvironmentAccess.setPassword(config, "test-only");configField.set(runtimeRegistry, config);
+            String cookie = com.mola.cmd.proxy.app.acp.registry.RegistryEnvironmentAccess.cookieName(config) + "="
+                    + com.mola.cmd.proxy.app.acp.registry.RegistryEnvironmentAccess.ticket(config, System.currentTimeMillis());
+            center.createContext("/", exchange -> proxy.forward(exchange, targetPort));center.start();
+            JSONObject input = JSONObject.parseObject(opened.toJSONString());input.put("target", file.toString()); input.put("requestId", "raw-http");
+            for (int port : new int[] {targetPort, center.getAddress().getPort()}) {
+                String url = "http://127.0.0.1:" + port + "/api/starweave/v1/sessions/file-download?instance=remote-target";
+                // The direct request must use this test instance, while the center forwards the remote selector.
+                if (port == targetPort) url = "http://127.0.0.1:" + port + "/api/starweave/v1/sessions/file-download";
+                okhttp3.Request request = new okhttp3.Request.Builder().url(url).post(okhttp3.RequestBody.create(okhttp3.MediaType.parse("application/json"), input.toJSONString())).build();
+                try (okhttp3.Response response = browser.newCall(request).execute()) { assertEquals(401, response.code()); }
+                try (okhttp3.Response response = browser.newCall(request.newBuilder().header("Cookie", cookie).build()).execute()) {
+                    assertEquals(200, response.code());assertArrayEquals(bytes, response.body().bytes());
+                    assertTrue(response.header("Content-Disposition").contains("%E6%B5%8B%E8%AF%95.jar"));
+                }
+                input.put("generation", opened.getLongValue("generation") + 1);
+                okhttp3.Request stale = request.newBuilder().header("Cookie", cookie).post(okhttp3.RequestBody.create(okhttp3.MediaType.parse("application/json"), input.toJSONString())).build();
+                try (okhttp3.Response response = browser.newCall(stale).execute()) { assertNotEquals(200, response.code()); }
+                input.put("generation", opened.getLongValue("generation"));
+                // PNG above both old preview limits must survive the HTTP envelope and proxy unchanged.
+                byte[] png = new byte[2 * 1024 * 1024 + 128];
+                byte[] signature = new byte[] {(byte)137,80,78,71,13,10,26,10};System.arraycopy(signature,0,png,0,signature.length);
+                Path image = temporary.getRoot().toPath().resolve("image.png");Files.write(image,png);
+                JSONObject imageInput = JSONObject.parseObject(input.toJSONString());imageInput.put("target",image.toString());
+                okhttp3.Request imageRequest = request.newBuilder().url(url.replace("file-download","file-preview")).header("Cookie",cookie)
+                        .post(okhttp3.RequestBody.create(okhttp3.MediaType.parse("application/json"),imageInput.toJSONString())).build();
+                try (okhttp3.Response response = browser.newCall(imageRequest).execute()) {
+                    assertEquals(200,response.code());JSONObject data=JSONObject.parseObject(response.body().string()).getJSONObject("data");
+                    assertEquals("image/png",data.getString("mediaType"));assertFalse(data.getBooleanValue("truncated"));
+                    assertArrayEquals(png,Base64.getDecoder().decode(data.getString("contentBase64")));
+                }
+                registry.getClient(opened.getString("groupId")).getHistoryManager().saveFiles(opened.getString("sessionId"),
+                        java.util.Collections.singletonList(java.util.Collections.singletonMap("attachment.png",Base64.getEncoder().encodeToString(png))));
+                JSONArray resources=manager.resources(opened.getString("groupId"),opened.getString("sessionId"),opened.getLongValue("generation"));
+                JSONObject preview=manager.previewResource(opened.getString("groupId"),opened.getString("sessionId"),opened.getLongValue("generation"),resources.getJSONObject(0).getString("resourceId"));
+                assertFalse(preview.getBooleanValue("truncated"));assertEquals("image",preview.getString("kind"));
+                assertArrayEquals(png,Base64.getDecoder().decode(preview.getString("contentBase64")));
+            }
+        } finally {
+            StarweaveSessionApiBridge.clear(manager);proxy.close();center.stop(0);server.stop();registry.closeAllForShutdown();
+            browser.connectionPool().evictAll();browser.dispatcher().executorService().shutdownNow();
+        }
+    }
+
     @Test
     public void errorClientCanCreateNewSessionAndFailedCreationPreservesOld() throws Exception {
         FakeFactory factory = new FakeFactory();

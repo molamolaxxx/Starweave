@@ -6,6 +6,7 @@ import com.mola.cmd.proxy.app.acp.acpclient.AcpClientIdentity;
 import com.mola.cmd.proxy.app.acp.acpclient.AcpClientRegistry;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelConfig;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelEvent;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelReplyRoute;
 import com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToRequest;
 
@@ -19,6 +20,7 @@ import org.slf4j.LoggerFactory;
 
 /** Resolves the current bound MAIN client for every event and enters the shared TalkTo inbox. */
 public final class ChannelTalkToBridge {
+    public static final String CONVERSATION_NOT_ALLOWLISTED = "当前企微会话无权限，请联系管理员添加到白名单。";
     private static final Logger logger = LoggerFactory.getLogger(ChannelTalkToBridge.class);
     public interface ClientResolver {
         AcpClient getClient(String groupId);
@@ -77,6 +79,9 @@ public final class ChannelTalkToBridge {
             if (isPrivateChat(chatType) && !config.isPrivateChatEnabled()) {
                 return TalkToDispatcher.InboundDeliveryResult.rejected(
                         "channel private chat disabled");
+            }
+            if (rejectUnlistedConversation(config, event.getReplyRoute())) {
+                return TalkToDispatcher.InboundDeliveryResult.rejected(CONVERSATION_NOT_ALLOWLISTED);
             }
             boolean mapped = config.getBinding().usesConversationMapping();
             if (mapped && config.getBinding().findConversationMapping(chatType,
@@ -241,6 +246,19 @@ public final class ChannelTalkToBridge {
         } finally {
             inboundGate.readLock().unlock();
         }
+    }
+
+    /** Rejects before media download. Delivery checks the current policy again in onEvent. */
+    public boolean rejectUnlistedConversation(String channelId, ChannelReplyRoute route) {
+        ChannelConfig config = configs.get(channelId);
+        return config != null && rejectUnlistedConversation(config, route);
+    }
+
+    private boolean rejectUnlistedConversation(ChannelConfig config, ChannelReplyRoute route) {
+        if (config.isConversationAllowed(route)) return false;
+        String replyTarget = gateway.createRoute(config.getId(), route, null);
+        replyFailureAsync(replyTarget, CONVERSATION_NOT_ALLOWLISTED);
+        return true;
     }
 
     private void replyFailureAsync(String replyTarget, String content) {

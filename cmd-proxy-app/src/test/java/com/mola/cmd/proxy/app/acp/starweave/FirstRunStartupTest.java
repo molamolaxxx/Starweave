@@ -31,10 +31,9 @@ public class FirstRunStartupTest {
             }
             int tunnelPort;
             try (ServerSocket socket = new ServerSocket(0)) { tunnelPort = socket.getLocalPort(); }
-            assertEquals(202, request(center.port, "POST", "/api/registry/settings",
-                    "{\"serverEnabled\":true,\"tunnelPort\":" + tunnelPort + "}").status);
+            assertEquals(202, postRegistrySettings(center, "{\"serverEnabled\":true,\"tunnelPort\":" + tunnelPort + "}").status);
             awaitStatus(center, "serverStatus", "RUNNING");
-            assertEquals(202, request(remote.port, "POST", "/api/registry/settings",
+            assertEquals(202, postRegistrySettings(remote,
                     "{\"clientEnabled\":true,\"centerUrl\":\"http://127.0.0.1:" + center.port + "\"}").status);
             awaitStatus(remote, "clientStatus", "REGISTERED");
             // Team discovery through the actual center must also accept an empty participant.
@@ -144,6 +143,14 @@ public class FirstRunStartupTest {
             Thread.sleep(100);
         } while (System.nanoTime() < deadline);
         fail("Registry did not reach " + expected + ": " + last);
+    }
+
+    private static Response postRegistrySettings(Node node, String body) throws Exception {
+        String path = "/api/registry/settings";
+        JSONObject payload = JSON.parseObject(body);
+        payload.put("expectedVersion", JSON.parseObject(
+                request(node.port, "GET", path, null).body).getString("configVersion"));
+        return request(node.port, "POST", path, payload.toJSONString());
     }
 
     private static Response request(int port, String method, String path, String body) throws Exception {

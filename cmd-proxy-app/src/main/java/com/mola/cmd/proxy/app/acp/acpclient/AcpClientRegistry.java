@@ -538,7 +538,7 @@ public class AcpClientRegistry {
             }
             @Override public void send(String message, List<Map<String, String>> files,
                                        PromptOptions options) {
-                if (options == null || !options.isTaskTurn()) {
+                if (options == null || (!options.isTaskTurn() && !options.isScheduleExecution())) {
                     client.send(message, files);
                     return;
                 }

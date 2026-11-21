@@ -18,7 +18,7 @@ function harness(saved) {
   }, localStorage: {getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value)},
   navigator: {app: {exitApp: () => calls.push('exitApp')}},
   setTimeout: fn => {timers.set(++timerId, fn); return timerId;}, clearTimeout: id => timers.delete(id),
-  cordova: {InAppBrowser: {open: (url, target, options) => {
+  cordova: {exec: (...args) => calls.push({nativeArgs: args}), InAppBrowser: {open: (url, target, options) => {
     const listeners = {};
     const view = {url, target, options, listeners, shown: false, closed: false,
       scripts: [], executeScript: (details, callback) => {view.scripts.push(details.code); callback([view.pageOrigin || new URL(view.url).origin]);},
@@ -149,4 +149,16 @@ test('external link bridge and downloads use the system browser, rejecting stale
   view.listeners.download({url: 'https://example.com/file.apk'});
   view.listeners.message({data: {type: 'starweave-open-external', url: 'https://example.com'}});
   assert.equal(h.calls.length, 4);
+});
+
+test('native save dispatch checks current origin and returns completion only to the active view', () => {
+  const h = harness('https://center.example');h.ready();const view=h.calls[0];
+  const message={type:'starweave-save-file',id:'save-1',fileName:'原始.jar',mediaType:'application/octet-stream',contentBase64:'UEsA/w=='};
+  view.listeners.message({data:message});
+  const native=h.calls.find(call=>call.nativeArgs).nativeArgs;
+  assert.equal(native[2],'StarweaveFileSave');assert.equal(native[3],'save');
+  assert.deepEqual(Array.from(native[4]),['原始.jar','application/octet-stream','UEsA/w==']);
+  native[0]({cancelled:true});assert.match(view.scripts.at(-1),/starweaveCompleteSave/);assert.match(view.scripts.at(-1),/save-1/);
+  const before=h.calls.length;view.pageOrigin='https://untrusted.example';view.listeners.message({data:message});assert.equal(h.calls.length,before);
+  view.pageOrigin='https://center.example';view.close();const scripts=view.scripts.length;native[1]('late failure');assert.equal(view.scripts.length,scripts);
 });

@@ -5,6 +5,7 @@ import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
 import com.alibaba.fastjson.serializer.SerializerFeature;
 import com.mola.cmd.proxy.app.utils.CmdProxyHome;
+import com.mola.cmd.proxy.app.utils.ConfigVersion;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -164,18 +165,43 @@ public final class ChannelConfigFileStore {
         }
     }
 
-    /** Atomically saves UI configuration while retaining runtime-owned discoveries and secrets. */
-    public static void saveUiConfig(JSONObject submitted, String secretMask) throws IOException {
-        saveUiConfig(CmdProxyHome.resolve("acpConfig.json"), submitted, secretMask);
+    public static final String UI_VERSION = "_configVersion";
+
+    public static String uiVersion(JSONObject config) {
+        JSONObject snapshot = JSON.parseObject(config.toJSONString());
+        snapshot.remove(UI_VERSION);
+        JSONArray channels = snapshot.getJSONArray("channels");
+        if (channels != null) {
+            for (int i = 0; i < channels.size(); i++) {
+                JSONObject channel = channels.getJSONObject(i);
+                if (channel != null) channel.remove("knownChatTargets");
+            }
+        }
+        return ConfigVersion.of(snapshot);
+    }
+
+    /** Atomically checks and saves UI configuration while retaining runtime discoveries and secrets. */
+    public static String saveVersionedUiConfig(JSONObject submitted, String secretMask)
+            throws IOException {
+        String expected = submitted.getString(UI_VERSION);
+        submitted.remove(UI_VERSION);
+        return saveUiConfig(CmdProxyHome.resolve("acpConfig.json"), submitted,
+                secretMask, true, expected);
     }
 
     static void saveUiConfig(Path configPath, JSONObject submitted, String secretMask)
             throws IOException {
+        saveUiConfig(configPath, submitted, secretMask, false, null);
+    }
+
+    private static String saveUiConfig(Path configPath, JSONObject submitted, String secretMask,
+                                       boolean checkVersion, String expected) throws IOException {
         synchronized (LOCK) {
             JSONObject previous = Files.exists(configPath)
                     ? JSON.parseObject(new String(Files.readAllBytes(configPath),
                             StandardCharsets.UTF_8))
                     : new JSONObject();
+            if (checkVersion) ConfigVersion.require(expected, uiVersion(previous));
             com.mola.cmd.proxy.app.acp.remote.RemoteAcpManager.validateSave(submitted, previous);
             JSONArray channels = submitted.getJSONArray("channels");
             com.mola.cmd.proxy.app.acp.acpclient.agent.EmbeddedPiConfigStore.merge(submitted, previous, secretMask);
@@ -206,8 +232,10 @@ public final class ChannelConfigFileStore {
                     previous.getJSONArray("externalTaskApis"), secretMask);
             preserveAgentGatewayAuthCodes(submitted.getJSONArray("agentGateways"),
                     previous.getJSONArray("agentGateways"), secretMask);
-            writeAtomically(configPath, JSON.toJSONString(submitted,
-                    SerializerFeature.PrettyFormat, SerializerFeature.SortField));
+            String content = JSON.toJSONString(submitted,
+                    SerializerFeature.PrettyFormat, SerializerFeature.SortField);
+            writeAtomically(configPath, content);
+            return uiVersion(JSON.parseObject(content));
         }
     }
 

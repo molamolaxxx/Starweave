@@ -30,7 +30,11 @@ public class McpAuthManagerTest {
         JSONArray allowed = new JSONArray();
         allowed.add("user-a");
         policy.put("allowedPrincipalIds", allowed);
-        assertTrue(manager.updatePolicy(policy).getBooleanValue("success"));
+        policy.put("expectedVersion", manager.serverSnapshot().getJSONObject(0).getString("editVersion"));
+        assertTrue(manager.updatePolicyVersioned(policy).getBooleanValue("success"));
+        policy.put("allowedPrincipalIds", new JSONArray());
+        assertThrows(com.mola.cmd.proxy.app.utils.ConfigVersion.Conflict.class,
+                () -> manager.updatePolicyVersioned(policy));
 
         JSONObject check = new JSONObject();
         check.put("authSessionId", session);

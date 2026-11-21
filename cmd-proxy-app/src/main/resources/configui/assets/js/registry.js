@@ -1,5 +1,5 @@
 /* 注册配置独立保存，业务请求仍通过 api() 跟随当前环境。 */
-var registryState={serverEnabled:false,clientEnabled:false,tunnelPort:10530},registryBusy=false,registryLoadToken=0;
+var registryState={serverEnabled:false,clientEnabled:false,tunnelPort:10530},registryBusy=false,registryLoadToken=0,registryDraftVersion=null;
 function registryStatusLabel(status){return {STOPPED:'未启用',STARTING:'启动中',RUNNING:'运行中',UNREGISTERED:'未注册',CONNECTING:'连接中',REGISTERED:'已注册',ERROR:'连接异常'}[status]||'状态更新中'}
 function registryFriendlyError(error,status){
 var message=typeof error==='string'?error:error&&error.message;
@@ -15,7 +15,7 @@ var controller=new AbortController(),timer=setTimeout(function(){controller.abor
 try{
 var response=await api('/api/registry/settings',Object.assign({},options,{signal:controller.signal})),result;
 try{result=await response.json()}catch(e){throw new Error(registryFriendlyError(null,response.status))}
-if(!response.ok)throw new Error(registryFriendlyError(result.error,response.status));
+if(!response.ok)throw configRequestError(response,registryFriendlyError(result.error,response.status));
 return result;
 }finally{clearTimeout(timer)}
 }
@@ -37,23 +37,24 @@ var token=++registryLoadToken,environment=(curInstance&&curInstance.instanceId)|
 try{var next=await registryRequest();
 if(token!==registryLoadToken||environment!==((curInstance&&curInstance.instanceId)||''))return;
 registryState=next;
-if(fill){document.getElementById('registryCenterUrl').value=next.centerUrl||'';document.getElementById('registryDisplayName').value=next.displayName||'';document.getElementById('registryAccessPassword').value='';document.getElementById('registryAccessPassword').placeholder=next.accessPasswordSet?'已设置，输入新密码可修改':'未设置（可选）';document.getElementById('registryTunnelPort').value=next.tunnelPort||10530;document.getElementById('registryServerEnabled').checked=!!next.serverEnabled}
+if(fill){registryDraftVersion=next.configVersion;document.getElementById('registryCenterUrl').value=next.centerUrl||'';document.getElementById('registryDisplayName').value=next.displayName||'';document.getElementById('registryAccessPassword').value='';document.getElementById('registryAccessPassword').placeholder=next.accessPasswordSet?'已设置，输入新密码可修改':'未设置（可选）';document.getElementById('registryTunnelPort').value=next.tunnelPort||10530;document.getElementById('registryServerEnabled').checked=!!next.serverEnabled}
 renderRegistryStatus();
 }catch(e){if(fill&&token===registryLoadToken&&environment===((curInstance&&curInstance.instanceId)||'')){registryState.clientError='设置加载失败，请检查网络后重新打开此页面';renderRegistryStatus();showSnackbar(registryState.clientError)}}
 }
 async function configureRegistry(values){
 if(!registryActionAvailable())return;
 registryBusy=true;renderRegistryStatus();var environment=(curInstance&&curInstance.instanceId)||'';
-try{var result=await registryRequest({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(values)});
+try{var result=await registryRequest({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({},values,{expectedVersion:registryDraftVersion}))});
 if(environment!==((curInstance&&curInstance.instanceId)||''))return;
 registryState=result;
+registryDraftVersion=result.configVersion;
 if(Object.prototype.hasOwnProperty.call(values,'accessPassword')){
 var accessId=environment||'@local';delete registryAccessVerifiedUntil[accessId];delete registryAccessVerifiedUntil['@local'];
 if(values.accessPassword){var login=await registryAccessRequest(accessId,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:values.accessPassword})});if(!login.ok)throw new Error('密码已保存，请重新验证后进入');registryAccessVerifiedUntil[accessId]=Date.now()+30000}
 }
 showSnackbar(Object.prototype.hasOwnProperty.call(values,'accessPassword')?(values.accessPassword?'环境密码已保存，已有登录需重新验证':'已移除环境密码'):values.clientEnabled===true?'注册设置已保存，正在连接中心':values.clientEnabled===false?'已取消注册':values.serverEnabled?'中心设置已保存，正在准备接入服务':'已关闭注册中心');
 await loadRegistrySettings(true);
-}catch(e){if(environment===((curInstance&&curInstance.instanceId)||'')){showSnackbar(registryFriendlyError(e));document.getElementById('registryServerEnabled').checked=!!registryState.serverEnabled}}
+}catch(e){if(environment===((curInstance&&curInstance.instanceId)||'')){if(!e.configConflictHandled)showSnackbar(registryFriendlyError(e));document.getElementById('registryServerEnabled').checked=!!registryState.serverEnabled}}
 finally{registryBusy=false;renderRegistryStatus()}
 }
 function registerEnvironment(){

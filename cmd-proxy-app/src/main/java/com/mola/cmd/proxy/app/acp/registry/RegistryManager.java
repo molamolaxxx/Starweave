@@ -1,6 +1,7 @@
 package com.mola.cmd.proxy.app.acp.registry;
 
 import com.alibaba.fastjson.JSON;
+import com.mola.cmd.proxy.app.utils.ConfigVersion;
 import com.alibaba.fastjson.JSONObject;
 import com.mola.cmd.proxy.app.acp.common.InstanceRegistry;
 import com.mola.cmd.proxy.app.acp.registry.model.RegistryConfig;
@@ -84,6 +85,7 @@ public final class RegistryManager implements AutoCloseable {
     }
     public synchronized JSONObject settings() {
         JSONObject result = (JSONObject) JSON.toJSON(config);
+        result.put("configVersion", ConfigVersion.of(config));
         result.put("displayName", config.displayName.isEmpty() ? localInstanceId : config.displayName);
         result.remove("accessPasswordHash"); result.remove("accessSessionKey");
         result.put("accessPasswordSet", !config.accessPasswordHash.isEmpty());
@@ -93,6 +95,11 @@ public final class RegistryManager implements AutoCloseable {
         result.put("teamRealtimeConnected", tunnel.realtimeClientAlive());
         return result;
     }
+    private synchronized JSONObject configureVersioned(JSONObject input) throws IOException {
+        ConfigVersion.require(input.getString("expectedVersion"), ConfigVersion.of(config));
+        return configure(input);
+    }
+
     public synchronized JSONObject configure(JSONObject input) throws IOException {
         if (closed.get()) throw new IOException("注册服务已停止");
         RegistryConfig next = JSON.parseObject(JSON.toJSONString(config), RegistryConfig.class);
@@ -193,9 +200,10 @@ public final class RegistryManager implements AutoCloseable {
                 JSONObject input = JSON.parseObject(RegistryClient.read(exchange.getRequestBody()));
                 if (input == null) throw new IllegalArgumentException("配置不能为空");
                 if (input.containsKey("accessPassword") && !RegistryEnvironmentAccess.sameOrigin(exchange)) { respond(exchange, 403, error("请从当前管理页面设置环境密码")); return; }
-                respond(exchange, 202, configure(input));
+                respond(exchange, 202, configureVersioned(input));
             } else respond(exchange, 405, error("Method Not Allowed"));
         } catch (IllegalArgumentException e) { respond(exchange, 400, error(e.getMessage())); }
+        catch (ConfigVersion.Conflict e) { respond(exchange, 409, error(e.getMessage())); }
         catch (IOException e) { respond(exchange, 503, error("注册配置保存失败")); }
     }
     private void tickSafely() {
