@@ -170,7 +170,7 @@ public class TaskMcpServerTest {
         }
 
         @Override
-        public JSONObject addTaskComment(String taskId, JSONObject request) {
+        public JSONObject addTaskComment(String taskId, JSONObject request, TaskCaller caller) {
             return value(request.getString("authorType"), false);
         }
 

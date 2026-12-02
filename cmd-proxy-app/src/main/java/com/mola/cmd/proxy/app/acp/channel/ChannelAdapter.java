@@ -11,4 +11,9 @@ public interface ChannelAdapter {
     void stop();
     ChannelSendResult send(ChannelReplyRoute route, String markdown);
     ChannelSendResult sendProactive(String chatId, String markdown);
+
+    interface TurnProgress {
+        ChannelSendResult sendProgress(ChannelReplyRoute route, String streamId,
+                                       String content, boolean finish);
+    }
 }

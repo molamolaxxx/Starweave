@@ -8,7 +8,7 @@ public interface TaskMcpOperations {
 
     JSONObject updateTaskStatus(String taskId, JSONObject request);
 
-    JSONObject addTaskComment(String taskId, JSONObject request);
+    JSONObject addTaskComment(String taskId, JSONObject request, TaskCaller caller);
 
     default JSONObject listTasks(JSONObject request, TaskCaller caller) { throw new UnsupportedOperationException(); }
     default JSONObject publishTask(JSONObject request, TaskCaller caller) { throw new UnsupportedOperationException(); }

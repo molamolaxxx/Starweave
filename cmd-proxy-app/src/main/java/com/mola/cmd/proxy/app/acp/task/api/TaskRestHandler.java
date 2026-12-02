@@ -15,11 +15,19 @@ import java.nio.charset.StandardCharsets;
 public final class TaskRestHandler implements HttpHandler {
     public static final String PREFIX="/api/starweave/v1/tasks";
     private final TaskService service;
-    public TaskRestHandler(TaskService service){this.service=service;}
+    private final boolean attachmentsOnly;
+    public TaskRestHandler(TaskService service){this(service,false);}
+    public TaskRestHandler(TaskService service,boolean attachmentsOnly){
+        this.service=service;
+        this.attachmentsOnly=attachmentsOnly;
+    }
     public void handle(HttpExchange exchange)throws IOException {
         try {
             String path=exchange.getRequestURI().getPath();if(!path.equals(PREFIX)&&!path.startsWith(PREFIX+"/"))throw new TaskException("NOT_FOUND","Route not found",404);
             String suffix=path.substring(PREFIX.length()),method=exchange.getRequestMethod();JSONObject query=query(exchange.getRequestURI().getRawQuery());
+            if(attachmentsOnly && !(suffix.equals("/attachments") && method.equals("POST"))
+                    && !(suffix.startsWith("/attachments/") && suffix.endsWith("/download") && method.equals("GET")))
+                throw new TaskException("NOT_FOUND","Route not found",404);
             if(suffix.startsWith("/attachments/")&&suffix.endsWith("/download")&&method.equals("GET")){
                 String id=suffix.substring(13,suffix.length()-9);JSONObject meta=service.getAttachments().metadata(id);
                 try(InputStream input=service.getAttachments().open(id)){exchange.getResponseHeaders().set("Content-Type","application/octet-stream");exchange.getResponseHeaders().set("X-Content-Type-Options","nosniff");exchange.getResponseHeaders().set("Content-Disposition","attachment; filename*=UTF-8''"+URLEncoder.encode(meta.getString("fileName"),"UTF-8").replace("+","%20"));exchange.sendResponseHeaders(200,meta.getLongValue("size"));try(OutputStream output=exchange.getResponseBody()){byte[] b=new byte[8192];int n;while((n=input.read(b))!=-1)output.write(b,0,n);}}return;
@@ -32,8 +40,14 @@ public final class TaskRestHandler implements HttpHandler {
             else {String[] parts=suffix.substring(1).split("/");String id=parts[0];
                 if(parts.length==1){if(method.equals("GET"))data=service.get(id,query);else if(method.equals("PATCH"))data=service.edit(id,body(exchange));else if(method.equals("DELETE"))data=service.delete(id,body(exchange));else throw method();}
                 else if(parts.length==2&&parts[1].equals("assign")&&method.equals("POST")){
-                    JSONObject request=body(exchange);com.mola.cmd.proxy.app.acp.task.dispatch.TaskTargetResolver resolver=TaskApiBridge.getResolver();
-                    data=service.assign(id,request,resolver.candidates(request.getJSONObject("target")),resolver.assignmentMode(request.getJSONObject("target")));
+                    JSONObject request=body(exchange);
+                    JSONObject target=request.getJSONObject("target");
+                    if (TaskService.isAdminTarget(target)) {
+                        data=service.assign(id,request,java.util.Collections.emptyList(),null);
+                    } else {
+                        com.mola.cmd.proxy.app.acp.task.dispatch.TaskTargetResolver resolver=TaskApiBridge.getResolver();
+                        data=service.assign(id,request,resolver.candidates(target),resolver.assignmentMode(target));
+                    }
                 }
                 else if(parts.length==2&&parts[1].equals("derived")&&method.equals("GET"))data=service.derivedTasks(id,query);
                 else if(parts.length==2&&parts[1].equals("status")&&method.equals("POST"))data=service.updateStatus(id,body(exchange));

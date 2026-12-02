@@ -43,6 +43,7 @@ public final class TaskCardEventFactory {
         }
         if (eventPayload != null) {
             copyIfPresent(eventPayload, payload, "recipientRole");
+            copyIfPresent(eventPayload, payload, "commentId");
             // Publisher notifications describe the committed completion, even after a reopen.
             if ("PUBLISHER".equals(eventPayload.getString("recipientRole"))) {
                 copyIfPresent(eventPayload, payload, "status");

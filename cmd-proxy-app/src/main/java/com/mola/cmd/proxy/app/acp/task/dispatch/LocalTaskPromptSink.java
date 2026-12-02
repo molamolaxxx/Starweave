@@ -7,6 +7,7 @@ import com.mola.cmd.proxy.app.acp.acpclient.AcpClient;
 import com.mola.cmd.proxy.app.acp.acpclient.AcpClientRegistry;
 import com.mola.cmd.proxy.app.acp.acpclient.PromptCommandResult;
 import com.mola.cmd.proxy.app.acp.acpclient.PromptOptions;
+import com.mola.cmd.proxy.app.acp.task.service.TaskService;
 import com.mola.cmd.proxy.app.acp.team.TeamManager;
 import com.mola.cmd.proxy.app.acp.team.model.TeamDefinition;
 import com.mola.cmd.proxy.app.acp.team.protocol.TeamCommandResult;
@@ -22,6 +23,7 @@ public final class LocalTaskPromptSink implements TaskPromptSink {
     private final TeamManager teams;
     private final TaskCardProjector projector;
     private final AgentSessionOpener sessionOpener;
+    private final TaskService tasks;
 
     public LocalTaskPromptSink(AcpClientRegistry mainClients, TeamManager teams,
                                TaskCardProjector projector) {
@@ -30,10 +32,16 @@ public final class LocalTaskPromptSink implements TaskPromptSink {
 
     public LocalTaskPromptSink(AcpClientRegistry mainClients, TeamManager teams,
                                TaskCardProjector projector, AgentSessionOpener sessionOpener) {
+        this(mainClients, teams, projector, null, sessionOpener);
+    }
+
+    public LocalTaskPromptSink(AcpClientRegistry mainClients, TeamManager teams,
+                               TaskCardProjector projector, TaskService tasks, AgentSessionOpener sessionOpener) {
         this.mainClients = Objects.requireNonNull(mainClients, "mainClients");
         this.teams = teams;
         this.projector = Objects.requireNonNull(projector, "projector");
         this.sessionOpener = sessionOpener;
+        this.tasks = tasks;
     }
 
     @Override
@@ -53,7 +61,7 @@ public final class LocalTaskPromptSink implements TaskPromptSink {
             client = mainClients.getClient(groupId);
         }
         if (client == null) return false;
-        PromptOptions options = taskOptions(card);
+        PromptOptions options = deliveryOptions(card);
         if (client.getState() == AbstractAcpClient.State.BUSY
                 && !isInterruptingControl(card)) return false;
         PromptCommandResult result = mainClients.sendTaskMessageWithResult(
@@ -92,13 +100,25 @@ public final class LocalTaskPromptSink implements TaskPromptSink {
         }
         if (client.getState() != AbstractAcpClient.State.READY
                 && client.getState() != AbstractAcpClient.State.SLEEP) return false;
-        TeamCommandResult result = teams.sendTask(requestId, memberCommand, taskOptions(card));
+        TeamCommandResult result = teams.sendTask(requestId, memberCommand, deliveryOptions(card));
         if (result.isAccepted()) projector.project(assignee, card);
         return result.isAccepted();
     }
 
     private static String trim(String value) {
         return value == null ? "" : value.trim();
+    }
+
+    PromptOptions deliveryOptions(JSONObject card) {
+        PromptOptions options = taskOptions(card);
+        String eventType = card.getString("eventType");
+        if (tasks != null && options.isTaskTurn()
+                && ("TASK_ASSIGNED".equals(eventType) || "TASK_CONTENT_CHANGED".equals(eventType))) {
+            String taskId = options.getTaskId();
+            options.setTaskSessionRecorder((sessionId, sessionRef) ->
+                    tasks.recordTargetSession(taskId, TaskService.sessionLink(sessionId, sessionRef)));
+        }
+        return options;
     }
 
     static PromptOptions taskOptions(JSONObject card) {

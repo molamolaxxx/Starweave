@@ -31,6 +31,7 @@ public class AcpRobotParam {
     public boolean isObservationEnabled() { return observationEnabled; }
     public void setObservationEnabled(boolean observationEnabled) { this.observationEnabled = observationEnabled; }
     private AutoNewSessionConfig autoNewSession;
+    private ContextContinuationConfig contextContinuation;
     private AutoSleepConfig autoSleep;
     private List<ContactRef> contacts;
     private String model;
@@ -204,6 +205,14 @@ public class AcpRobotParam {
 
     public void setScheduleEnabled(boolean scheduleEnabled) {
         this.scheduleEnabled = scheduleEnabled;
+    }
+
+    public ContextContinuationConfig getContextContinuation() {
+        return contextContinuation;
+    }
+
+    public void setContextContinuation(ContextContinuationConfig contextContinuation) {
+        this.contextContinuation = contextContinuation;
     }
 
     public AutoNewSessionConfig getAutoNewSession() {

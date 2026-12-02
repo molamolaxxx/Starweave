@@ -3,14 +3,24 @@ package com.mola.cmd.proxy.app.acp.acpclient;
 import com.google.gson.JsonObject;
 import com.mola.cmd.proxy.app.acp.AcpRobotParam;
 import com.mola.cmd.proxy.app.acp.acpclient.agent.AgentProvider;
+import com.mola.cmd.proxy.app.acp.acpclient.listener.AcpResponseListener;
 import com.mola.cmd.proxy.app.acp.channel.ChannelTalkToMessage;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnContext;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnProgress;
 import com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher;
+import com.mola.cmd.proxy.app.acp.talkto.model.ContactRef;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToMessage;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToRequest;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToTrace;
 import org.junit.Test;
 
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
+import java.io.StringReader;
+import java.io.StringWriter;
+import java.lang.reflect.Method;
 import java.nio.file.Path;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -19,6 +29,97 @@ import java.util.Arrays;
 import static org.junit.Assert.*;
 
 public class ChannelInboundDeliveryTest {
+
+    @Test
+    public void scheduledOutputAndItsTalkToContinuationStayInTheSession() throws Exception {
+        assertChannelOutputStaysInTheSession(new FakeClient("scheduled-group"),
+                PromptOptions.forScheduleExecution(null, message("schedule-route").getTurnContext()),
+                PromptOptions.forScheduleExecution(null, message("schedule-delegated-route").getTurnContext()),
+                "channel:wecom:schedule-delegated-route");
+    }
+
+    @Test
+    public void ordinaryChannelOutputAndItsTalkToContinuationStayInTheSession() throws Exception {
+        FakeClient client = new FakeClient("ordinary-group");
+        assertChannelOutputStaysInTheSession(client,
+                client.promptOptionsForInboundTalkTo(message("ordinary-route")),
+                client.promptOptionsForInboundTalkTo(message("ordinary-delegated-route")),
+                "channel:wecom:ordinary-delegated-route");
+    }
+
+    @Test
+    public void providerCancellationClosesOnlyTheOriginAndDiscardsItsPendingCollaboration() throws Exception {
+        FakeClient client = new FakeClient("cancelled-group");
+        CountingDispatcher dispatcher = new CountingDispatcher();
+        client.setTalkToSupport(dispatcher, null, Collections.emptyMap());
+        PromptOptions first = client.promptOptionsForInboundTalkTo(message("a"));
+        PromptOptions second = client.promptOptionsForInboundTalkTo(message("b"));
+        client.recordPendingChannelReply(new TalkToRequest("reviewer", "inspect", 0), first, "已发送");
+
+        completeTurn(client, first, "cancelled");
+        assertEquals(Collections.singletonList("channel:wecom:a:CANCELLED"), dispatcher.progress);
+        assertEquals("channel:wecom:a", dispatcher.lastReleasedTarget);
+        assertFalse(client.promptOptionsForInboundTalkTo(
+                new TalkToMessage("reviewer", "late", 1)).hasChannelTurnContext());
+
+        completeTurn(client, second, "end_turn");
+        assertEquals(Arrays.asList("channel:wecom:a:CANCELLED", "channel:wecom:b:COMPLETED"),
+                dispatcher.progress);
+    }
+
+    private static void assertChannelOutputStaysInTheSession(
+            FakeClient client, PromptOptions direct, PromptOptions delegated, String replyTarget)
+            throws Exception {
+        CountingDispatcher dispatcher = new CountingDispatcher();
+        client.setTalkToSupport(dispatcher, null, Collections.emptyMap());
+        assertEquals("巡检正常", completeTurn(client, direct));
+        assertEquals(0, dispatcher.sendCount);
+
+        client.recordPendingChannelReply(new TalkToRequest("reviewer", "inspect", 0),
+                delegated, "已发送");
+        client.releaseChannelTurn(delegated);
+        TalkToDispatcher.sendInboundMessage(client,
+                new TalkToMessage("reviewer", "inspection complete", 1));
+        PromptOptions continuation = client.lastOptions;
+        assertTrue(continuation.isRestoredChannelContinuation());
+        assertTrue(client.lastPrompt.contains("最终输出不会自动发送到该会话"));
+        TalkToRequest explicitReply = client.resolveChannelReplyTarget(
+                new TalkToRequest("回复", "异常告警", 0), continuation.forNewSession());
+        assertEquals(replyTarget, explicitReply.getTarget());
+
+        assertEquals("巡检正常", completeTurn(client, continuation));
+        assertEquals(0, dispatcher.sendCount);
+        assertEquals(2, dispatcher.releaseCount);
+    }
+
+    private static String completeTurn(FakeClient client, PromptOptions options) throws Exception {
+        return completeTurn(client, options, "end_turn");
+    }
+
+    private static String completeTurn(FakeClient client, PromptOptions options, String stopReason)
+            throws Exception {
+        client.writer = new BufferedWriter(new StringWriter());
+        client.reader = new BufferedReader(new StringReader(
+                "{\"method\":\"session/update\",\"params\":{\"update\":{"
+                + "\"sessionUpdate\":\"agent_message_chunk\","
+                + "\"content\":{\"type\":\"text\",\"text\":\"巡检正常\"}}}}\n"
+                + "{\"id\":\"" + client.idCounter.get()
+                + "\",\"result\":{\"stopReason\":\"" + stopReason + "\"}}\n"));
+        StringBuilder result = new StringBuilder();
+        AcpResponseListener listener = new AcpResponseListener() {
+            public void onMessage(String text) { }
+            public void onToolCall(String id, String title, String status, JsonObject update) { }
+            public void onComplete(String text) { result.append(text); }
+            public void onError(Exception error) { throw new AssertionError(error); }
+        };
+        Method method = AcpClient.class.getDeclaredMethod("sendPrompt", String.class,
+                Collection.class, Collection.class, List.class, AcpResponseListener.class,
+                PromptOptions.class);
+        method.setAccessible(true);
+        method.invoke(client, "inspect", Collections.emptyList(), Collections.emptyList(),
+                Collections.emptyList(), listener, options);
+        return result.toString();
+    }
 
     @Test
     public void readyClientReceivesImmediatelyWithoutChangingItsSession() {
@@ -32,6 +133,7 @@ public class ChannelInboundDeliveryTest {
 
         assertEquals(TalkToDispatcher.InboundDeliveryResult.Status.DIRECT, result.getStatus());
         assertNotNull(client.lastPrompt);
+        assertTrue(client.lastPrompt.contains("最终输出不会自动发送到该会话"));
         assertTrue(client.lastPrompt.contains("调用 talk_to 并将 target 设为“回复”"));
         assertFalse(client.lastPrompt.contains("选择对应 target"));
         assertFalse(client.lastPrompt.contains("\"action\""));
@@ -300,8 +402,10 @@ public class ChannelInboundDeliveryTest {
     }
 
     private static final class CountingDispatcher extends TalkToDispatcher {
+        private int sendCount;
         private int releaseCount;
         private String lastReleasedTarget;
+        private final List<String> progress = new java.util.ArrayList<>();
 
         private CountingDispatcher() {
             super(Collections.emptyMap(), AcpClientRegistry.getInstance(),
@@ -309,9 +413,21 @@ public class ChannelInboundDeliveryTest {
         }
 
         @Override
+        public String deliver(TalkToRequest request, String senderName, String senderChatterId,
+                              String senderGroupId, List<ContactRef> contacts) {
+            sendCount++;
+            return "已发送";
+        }
+
+        @Override
         public void releaseExternalTarget(String target) {
             releaseCount++;
             lastReleasedTarget = target;
+        }
+
+        @Override
+        public void updateChannelProgress(ChannelTurnContext context, ChannelTurnProgress state) {
+            progress.add(context.getReplyTarget() + ":" + state.name());
         }
     }
 }

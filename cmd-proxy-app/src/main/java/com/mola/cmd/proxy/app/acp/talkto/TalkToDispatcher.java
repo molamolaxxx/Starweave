@@ -9,6 +9,7 @@ import com.mola.cmd.proxy.app.acp.acpclient.PromptOptions;
 import com.mola.cmd.proxy.app.acp.mcpauth.AuthPrincipalContext;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelDeliveryContext;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnContext;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnProgress;
 import com.mola.cmd.proxy.app.acp.channel.ChannelTalkToMessage;
 import com.mola.cmd.proxy.app.acp.talkto.model.ContactRef;
 import com.mola.cmd.proxy.app.acp.talkto.model.ExternalTalkToContact;
@@ -116,8 +117,8 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
         }
     }
 
-    protected String queuedInterruptResult(boolean requested) {
-        return !interruptWhenBusy ? "" : requested
+    protected String queuedInterruptResult(AcpClient client, boolean requested) {
+        return !interruptWhenBusy || client.isContextHandoffInProgress() ? "" : requested
                 ? "已请求停止当前轮次，等待处理。" : "未能请求打断，消息仍按队列等待处理。";
     }
 
@@ -195,6 +196,14 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
         if (target == null) return;
         for (ExternalTalkToGateway gateway : externalGateways) {
             if (gateway.supports(target)) gateway.release(target);
+        }
+    }
+
+    public void updateChannelProgress(ChannelTurnContext context, ChannelTurnProgress progress) {
+        if (context == null) return;
+        String target = context.getReplyTarget();
+        for (ExternalTalkToGateway gateway : externalGateways) {
+            if (gateway.supports(target)) gateway.updateChannelProgress(target, progress);
         }
     }
 
@@ -348,7 +357,8 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
                 logger.info("talkTo 直接投递: {} → {}", senderName, target);
                 return "[talkTo 结果]\n已成功将消息发送给 " + target + "。对方会处理你的请求，你可以继续当前工作。";
             } else {
-                if (targetClient.getState() != AbstractAcpClient.State.BUSY) {
+                if (targetClient.getState() != AbstractAcpClient.State.BUSY
+                        && !targetClient.isContextHandoffInProgress()) {
                     recentMessages.remove(dedupKey, now);
                     circuitBreaker.rollback(circuit,
                             senderGroupId == null ? senderName : senderGroupId, targetGroupId);
@@ -365,7 +375,7 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
                     logger.info("talkTo 入队: {} → {}, 队列位置={}/{}", senderName, target, queueSize, INBOX_CAPACITY);
                     return "[talkTo 结果]\n" + target + " 当前正忙，消息已放入对方的待处理队列（第 "
                             + queueSize + "/" + INBOX_CAPACITY + " 条）。对方空闲后会自动收到。"
-                            + queuedInterruptResult(interrupted);
+                            + queuedInterruptResult(targetClient, interrupted);
                 } else {
                     logger.warn("talkTo inbox 已满: {} → {}", senderName, target);
                     recentMessages.remove(dedupKey, now);
@@ -568,7 +578,8 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
                         routingKey, message.getSender());
                 return InboundDeliveryResult.direct();
             }
-            if (targetClient.getState() != AbstractAcpClient.State.BUSY) {
+            if (targetClient.getState() != AbstractAcpClient.State.BUSY
+                    && !targetClient.isContextHandoffInProgress()) {
                 return InboundDeliveryResult.rejected("agent is not ready: " + targetClient.getState());
             }
             LinkedBlockingQueue<TalkToMessage> inbox = inboxes.computeIfAbsent(
@@ -651,8 +662,10 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
         String prompt = message.buildPrompt();
         if (options.isRestoredChannelContinuation()) {
             prompt += "\n[信道续接]\n"
-                    + "这条内部回信关联到你此前收到的原始外部信道消息。"
-                    + "原始会话仍绑定为“回复”；请结合回信内容完成原任务，"
+                    + "这条内部回信关联到先前绑定了外部信道会话的请求。"
+                    + "原始会话仍绑定为“回复”。请结合回信内容完成原任务。"
+                    + "最终输出不会自动发送到该会话。需要回复原会话时，"
+                    + "调用 talk_to 并将 target 设为“回复”，"
                     + "并按 ACP harness 的 <external-channel> 规则处理。\n";
         }
         if (message.getLocalAttachments().isEmpty()) {

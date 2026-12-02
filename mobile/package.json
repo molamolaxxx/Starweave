@@ -1,6 +1,6 @@
 {
   "name": "starweave-android",
-  "version": "1.0.10",
+  "version": "1.0.12",
   "private": true,
   "description": "Starweave Android client, using MolaChat's Apache Cordova stack",
   "scripts": {

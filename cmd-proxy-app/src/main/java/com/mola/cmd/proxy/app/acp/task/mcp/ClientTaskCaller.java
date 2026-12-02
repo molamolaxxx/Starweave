@@ -16,8 +16,11 @@ public final class ClientTaskCaller implements TaskCaller {
     public ClientTaskCaller(AcpClient client,Supplier<JSONObject> resolver,java.util.function.Function<String,JSONObject> targetResolver,Runnable claimPolicy) {
         this.client=client;this.resolver=resolver;this.targetResolver=targetResolver;this.claimPolicy=claimPolicy;
     }
+    @Override public String authSessionId() { return client.getAuthSessionId(); }
     @Override public JSONObject publish(TaskService service,JSONObject request) {
-        return service.publish(request,identity(),request.getString("assignee_ref")==null?null:()->targetResolver.apply(request.getString("assignee_ref")),client.getActiveTaskId());
+        return service.publish(request, identity(),
+                request.getString("assignee_ref") == null ? null : () -> targetResolver.apply(request.getString("assignee_ref")),
+                client.getActiveTaskId(), sessionLink());
     }
     @Override public boolean canClaim() { try { identity();claimPolicy.run();return true; } catch(TaskException unavailable) { return false; } }
     @Override public JSONObject identity() {
@@ -27,6 +30,10 @@ public final class ClientTaskCaller implements TaskCaller {
     }
     @Override public JSONObject claim(TaskService service, JSONObject request) {
         JSONObject assignee=identity();claimPolicy.run();
-        return client.claimTaskInActiveTurn(previous -> service.claim(request,assignee,previous));
+        return client.claimTaskInActiveTurn(previous -> service.claim(request, assignee, previous, sessionLink()));
+    }
+    private JSONObject sessionLink() {
+        String sessionId = client.getSessionId();
+        return TaskService.sessionLink(sessionId, client.historyReferenceForSession(sessionId));
     }
 }

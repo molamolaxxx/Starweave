@@ -30,3 +30,18 @@ button.session-agent-name:focus-visible{outline:2px solid var(--sw-primary);outl
 
 /* Match standalone event cards; ordinary tool calls keep their own width. */
 .team-session-dialog .message-row.tool-row .event-card:not(.tool){width:100%;max-width:100%}
+
+#continuationHistoryMore[hidden]{display:none}
+#continuationHistoryBody{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain}
+#continuationHistoryBody:has(> .resource-empty),#continuationHistoryBody:has(> .resource-spinner){display:grid;place-items:center}
+.message-row.tool-row .event-card.continuation-card{width:100%;max-width:100%}
+.continuation-card>.btn{
+  display:block;
+  min-height:0;
+  margin-top:7px;
+  padding:0;
+  border:0;
+  background:transparent;
+  box-shadow:none;
+  font:inherit;
+}

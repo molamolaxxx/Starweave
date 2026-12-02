@@ -42,7 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /** Java 8 WeCom intelligent-bot WebSocket adapter. */
-public final class WeComChannelAdapter extends WebSocketListener implements ChannelAdapter {
+public final class WeComChannelAdapter extends WebSocketListener implements ChannelAdapter, ChannelAdapter.TurnProgress {
     private static final Logger logger = LoggerFactory.getLogger(WeComChannelAdapter.class);
     private static final long HEARTBEAT_MS = 30_000L;
     private static final long REQUEST_TIMEOUT_MS = 10_000L;
@@ -251,7 +251,11 @@ public final class WeComChannelAdapter extends WebSocketListener implements Chan
                     config.getId(), msgId);
             return;
         }
-        rememberKnownChatTarget(body, chatType, chatId, userId, senderName);
+        String messagePreview = shortMessagePreview(body);
+        rememberKnownChatTarget(body, chatType, chatId, userId, senderName, messagePreview);
+        McpAuthManager.getInstance().recordPrincipal(
+                new com.mola.cmd.proxy.app.acp.mcpauth.AuthPrincipalContext(
+                        userId, displayName, "WECOM", config.getId()), messagePreview);
         ChannelReplyRoute route = new ChannelReplyRoute(
                 frame.getRequestId(), msgId, userId, chatId, chatType,
                 System.currentTimeMillis() + ROUTE_TTL_MS);
@@ -259,9 +263,6 @@ public final class WeComChannelAdapter extends WebSocketListener implements Chan
             markAllowlistRejection(recordId);
             return;
         }
-        McpAuthManager.getInstance().recordPrincipal(
-                new com.mola.cmd.proxy.app.acp.mcpauth.AuthPrincipalContext(
-                        userId, displayName, "WECOM", config.getId()));
         WeComInboundMessageParser.ParsedMessage parsed;
         try {
             parsed = messageParser.parse(body, mediaDownloader);
@@ -354,10 +355,9 @@ public final class WeComChannelAdapter extends WebSocketListener implements Chan
     }
 
     private void rememberKnownChatTarget(JsonObject body, String chatType, String chatId,
-                                         String userId, String senderName) {
+                                         String userId, String senderName, String messagePreview) {
         String targetId = "group".equals(chatType) ? chatId : userId;
         if (blank(targetId)) return;
-        String messagePreview = shortMessagePreview(body);
         String displayName = discoveredDisplayName(
                 body, chatType, senderName, userId, messagePreview);
         try {
@@ -472,6 +472,14 @@ public final class WeComChannelAdapter extends WebSocketListener implements Chan
     }
 
     @Override
+    public ChannelSendResult sendProgress(ChannelReplyRoute route, String streamId,
+                                          String content, boolean finish) {
+        return sendAndAwait(route.getRequestId(),
+                WeComProtocol.respondStream(route.getRequestId(), streamId, content, finish),
+                "progress", 1);
+    }
+
+    @Override
     public ChannelSendResult sendProactive(String chatId, String markdown) {
         if (blank(chatId)) return ChannelSendResult.failure("chatId missing");
         String requestId = WeComProtocol.requestId("send");
@@ -480,11 +488,15 @@ public final class WeComChannelAdapter extends WebSocketListener implements Chan
     }
 
     private ChannelSendResult sendAndAwait(String requestId, String payload, String mode) {
+        return sendAndAwait(requestId, payload, mode, 2);
+    }
+
+    private ChannelSendResult sendAndAwait(String requestId, String payload, String mode, int attempts) {
         if (status.get() != ChannelStatus.CONNECTED || socket == null) {
             return ChannelSendResult.notAttempted("channel is not connected");
         }
         boolean attempted = false;
-        for (int attempt = 0; attempt < 2; attempt++) {
+        for (int attempt = 0; attempt < attempts; attempt++) {
             CompletableFuture<WeComFrame> future = new CompletableFuture<>();
             pending.put(requestId, future);
             if (!socket.send(payload)) {

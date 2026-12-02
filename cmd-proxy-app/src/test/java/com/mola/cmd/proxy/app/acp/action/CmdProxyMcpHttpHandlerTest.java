@@ -23,11 +23,17 @@ import static org.junit.Assert.*;
 public class CmdProxyMcpHttpHandlerTest {
     private HttpServer server;
     private String endpoint;
+    private CmdProxyMcpHttpHandler handler;
+    private String testSession;
+    private final com.mola.cmd.proxy.app.acp.mcpauth.McpAuthManager auth =
+            com.mola.cmd.proxy.app.acp.mcpauth.McpAuthManager.getInstance();
 
     @Before
     public void start() throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext(CmdProxyMcpHttpHandler.PATH, new CmdProxyMcpHttpHandler());
+        testSession = auth.createSession("harness-test");
+        handler = new CmdProxyMcpHttpHandler();
+        server.createContext(CmdProxyMcpHttpHandler.PATH, handler);
         server.start();
         endpoint = "http://127.0.0.1:" + server.getAddress().getPort()
                 + CmdProxyMcpHttpHandler.PATH;
@@ -36,7 +42,9 @@ public class CmdProxyMcpHttpHandlerTest {
     @After
     public void stop() {
         if (server != null) server.stop(0);
-        ActionRuntimeRegistry.getInstance().unregister("test-session");
+        if (handler != null) handler.close();
+        ActionRuntimeRegistry.getInstance().unregister(testSession);
+        auth.removeSession(testSession);
         ActionRuntimeRegistry.getInstance().unregister("list-session");
     }
 
@@ -56,12 +64,12 @@ public class CmdProxyMcpHttpHandlerTest {
         assertEquals("session_refs", read.getAsJsonArray("required").get(0).getAsString());
         assertEquals("array", read.getAsJsonObject("properties").getAsJsonObject("session_refs").get("type").getAsString());
         assertFalse(CmdProxyMcpHttpHandler.tools().toString().contains("read_session_contexts"));
-        ActionRuntimeRegistry.getInstance().register("test-session", (name, arguments) -> {
+        ActionRuntimeRegistry.getInstance().register(testSession, (name, arguments) -> {
             throw com.mola.cmd.proxy.app.acp.sessionquery.ConversationQueryService.failure("SESSION_NOT_FOUND", "会话不存在");
         }, () -> java.util.Collections.singleton("read_session_history"));
         JsonObject response = post("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
                 + "\"params\":{\"name\":\"read_session_history\",\"arguments\":{\"session_refs\":[\"missing\"]}}}",
-                "application/json", "test-session");
+                "application/json", testSession);
         JsonObject result = response.getAsJsonObject("result");
         assertTrue(result.get("isError").getAsBoolean());
         JsonObject body = JsonParser.parseString(result.getAsJsonArray("content").get(0).getAsJsonObject().get("text").getAsString()).getAsJsonObject();
@@ -157,16 +165,48 @@ public class CmdProxyMcpHttpHandlerTest {
 
     @Test
     public void routesToolCallByAuthSessionHeader() throws Exception {
-        ActionRuntimeRegistry.getInstance().register("test-session",
+        ActionRuntimeRegistry.getInstance().register(testSession,
                 (name, arguments) -> name + ":" + arguments.get("target").getAsString(),
                 () -> java.util.Collections.singleton("talk_to"));
         JsonObject response = post("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\","
                         + "\"params\":{\"name\":\"talk_to\",\"arguments\":{\"target\":\"Agent B\",\"content\":\"hi\"}}}",
-                "application/json", "test-session");
+                "application/json", testSession);
         JsonObject result = response.getAsJsonObject("result");
         assertFalse(result.get("isError").getAsBoolean());
         assertEquals("talk_to:Agent B", result.getAsJsonArray("content").get(0)
                 .getAsJsonObject().get("text").getAsString());
+    }
+
+    @Test
+    public void checksSelectedToolsBeforeRunningTheirHandlers() throws Exception {
+        ActionRuntimeRegistry.getInstance().register(testSession, (name, arguments) -> name,
+                () -> new LinkedHashSet<>(Arrays.asList("talk_to", "list_agents")));
+        auth.bind(testSession, new com.mola.cmd.proxy.app.acp.mcpauth.AuthPrincipalContext(
+                "outside", "Outside", "WECOM", "test"), "turn");
+        com.alibaba.fastjson.JSONObject policy = null;
+        for (Object row : auth.serverSnapshot()) {
+            com.alibaba.fastjson.JSONObject server = (com.alibaba.fastjson.JSONObject) row;
+            if (CmdProxyMcpHttpHandler.SERVER_NAME.equals(server.getString("serverId"))) policy = server;
+        }
+        assertNotNull(policy);
+        policy.put("expectedVersion", policy.getString("editVersion"));
+        policy.put("authEnabled", true);
+        policy.put("requiredToolNames", new com.alibaba.fastjson.JSONArray(Arrays.asList("talk_to")));
+        com.alibaba.fastjson.JSONObject saved = auth.updatePolicyVersioned(policy);
+        assertTrue(saved.toJSONString(), saved.getBooleanValue("success"));
+        try {
+            String call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"%s\"}}";
+            JsonObject denied = post(String.format(call, "talk_to"), "application/json", testSession).getAsJsonObject("result");
+            assertTrue(denied.get("isError").getAsBoolean());
+            assertTrue(denied.toString().contains("PRINCIPAL_NOT_ALLOWED"));
+            assertFalse(post(String.format(call, "list_agents"), "application/json", testSession)
+                    .getAsJsonObject("result").get("isError").getAsBoolean());
+        } finally {
+            policy.put("expectedVersion", saved.getString("editVersion"));
+            policy.put("authEnabled", false);
+            policy.put("requiredToolNames", new com.alibaba.fastjson.JSONArray());
+            auth.updatePolicyVersioned(policy);
+        }
     }
 
     @Test
@@ -179,12 +219,12 @@ public class CmdProxyMcpHttpHandlerTest {
 
     @Test
     public void routesNewSessionPromptToOwningRuntime() throws Exception {
-        ActionRuntimeRegistry.getInstance().register("test-session",
+        ActionRuntimeRegistry.getInstance().register(testSession,
                 (name, arguments) -> name + ":" + arguments.get("prompt").getAsString(),
                 () -> java.util.Collections.singleton("new_session"));
         JsonObject response = post("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\","
                         + "\"params\":{\"name\":\"new_session\",\"arguments\":{\"prompt\":\"continue\"}}}",
-                "application/json", "test-session");
+                "application/json", testSession);
         JsonObject result = response.getAsJsonObject("result");
         assertFalse(result.get("isError").getAsBoolean());
         assertEquals("new_session:continue", result.getAsJsonArray("content").get(0)

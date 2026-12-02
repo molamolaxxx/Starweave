@@ -65,6 +65,21 @@ public class WeComProtocolTest {
     }
 
     @Test
+    public void cancellingProgressFinishesTheOriginalStreamWithEmptyContent() {
+        WeComFrame running = WeComProtocol.parse(
+                WeComProtocol.respondStream("req-a", "stream-a", "正在处理", false));
+        WeComFrame cancelled = WeComProtocol.parse(
+                WeComProtocol.respondStream("req-a", "stream-a", "", true));
+        assertEquals(running.getRequestId(), cancelled.getRequestId());
+        JsonObject activeStream = running.getBody().getAsJsonObject("stream");
+        JsonObject cancelledStream = cancelled.getBody().getAsJsonObject("stream");
+        assertEquals(activeStream.get("id"), cancelledStream.get("id"));
+        assertFalse(activeStream.get("finish").getAsBoolean());
+        assertTrue(cancelledStream.get("finish").getAsBoolean());
+        assertEquals("", cancelledStream.get("content").getAsString());
+    }
+
+    @Test
     public void callbackParserKeepsRequestIdAndTextBody() {
         WeComFrame frame = WeComProtocol.parse("{\"cmd\":\"aibot_msg_callback\","
                 + "\"headers\":{\"req_id\":\"callback-1\"},"

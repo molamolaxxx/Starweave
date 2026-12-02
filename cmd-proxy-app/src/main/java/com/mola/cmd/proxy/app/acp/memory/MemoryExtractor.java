@@ -423,6 +423,8 @@ public class MemoryExtractor {
         for (ContextMessage msg : history) {
             switch (msg.getRole()) {
                 case USER:
+                    if (msg.getUserOrigin() == ContextMessage.UserOrigin.CONTEXT_HANDOFF
+                            || msg.getUserOrigin() == ContextMessage.UserOrigin.CONTEXT_RESUME) break;
                     sb.append("USER: ").append(msg.getContent()).append("\n\n");
                     break;
                 case ASSISTANT:

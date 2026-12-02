@@ -1461,7 +1461,8 @@ public final class TeamManager implements AutoCloseable {
                 com.google.gson.JsonObject legacy = gson.toJsonTree(command).getAsJsonObject();
                 legacy.remove("limit"); legacy.remove("before"); legacy.addProperty("sessionId", sessionId);
                 TeamMemberCommand fullCommand = gson.fromJson(legacy, TeamMemberCommand.class);
-                com.alibaba.fastjson.JSONObject page = client.getHistoryManager().uiHistoryPage(sessionId, command.getBefore(), command.getLimit(), () -> {
+                com.alibaba.fastjson.JSONObject page = client.getHistoryManager().uiHistoryPage(sessionId, command.getBefore(), command.getLimit(),
+                        sessionId.equals(client.getSessionId()), () -> {
                     TeamCommandResult full = readSessionHistory(requestId, fullCommand);
                     if (!full.isAccepted()) throw new IllegalStateException(full.getMessage());
                     com.alibaba.fastjson.JSONObject snapshot = com.alibaba.fastjson.JSON.parseObject(full.toResultMap().get("data"));
@@ -1476,7 +1477,7 @@ public final class TeamManager implements AutoCloseable {
                         if (payload != null && payload.getString("messageId") != null) row.put("messageId", payload.getString("messageId"));
                         if (payload != null && payload.containsKey("revision")) row.put("revision", payload.getLongValue("revision"));
                         boolean taskCard = payload != null && ("STARWEAVE_TASK".equals(payload.getString("cardType")) || String.valueOf(payload.getString("eventType")).startsWith("TASK_"));
-                        if ("TEAM_EVENT".equals(kind) && ("TALK_TO_ROUTE_REQUEST".equals(type) || !taskCard && (type == null || !(type.startsWith("TASK_") || type.startsWith("TALK_TO_") || java.util.Arrays.asList("TOOL_CALL", "SUB_AGENT_EVENT", "SCHEDULE_EVENT", "COMPACTION_EVENT", "LIFECYCLE_EVENT", "MESSAGE_ERROR").contains(type))))) continue;
+                        if ("TEAM_EVENT".equals(kind) && ("TALK_TO_ROUTE_REQUEST".equals(type) || !taskCard && (type == null || !(type.startsWith("TASK_") || type.startsWith("TALK_TO_") || java.util.Arrays.asList("TOOL_CALL", "SUB_AGENT_EVENT", "SCHEDULE_EVENT", "COMPACTION_EVENT", "LIFECYCLE_EVENT", "MESSAGE_ERROR", "CONTEXT_CONTINUATION").contains(type))))) continue;
                         if ("ASSISTANT".equals(role) && (row.getString("content") == null || row.getString("content").trim().isEmpty())) continue;
                         String eventId = payload == null ? null : payload.getString("eventId");
                         if (eventId != null && !visibleEventIds.add(eventId)) continue;
@@ -1493,7 +1494,7 @@ public final class TeamManager implements AutoCloseable {
                 return TeamCommandResult.success(requestId, "OK", "Team session history page loaded", route.team.getVersion(), page);
             }
             List<com.mola.cmd.proxy.app.acp.acpclient.context.ContextMessage> history =
-                    client.getHistoryManager().getUiHistory(sessionId);
+                    client.getHistoryManager().getUiHistory(sessionId, sessionId.equals(client.getSessionId()));
             Set<String> eventTypes = new HashSet<>();
             Set<String> receivedTalkTo = new HashSet<>();
             Set<String> channelMessages = new HashSet<>();
@@ -2339,6 +2340,12 @@ public final class TeamManager implements AutoCloseable {
     public void onMemberNewSession(String teamId, String memberId, AcpClient expected,
                                    String oldSessionId, String newSessionId,
                                    String prompt, String messageId) throws IOException {
+        onMemberNewSession(teamId, memberId, expected, oldSessionId, newSessionId, prompt, messageId, false);
+    }
+
+    public void onMemberNewSession(String teamId, String memberId, AcpClient expected,
+                                   String oldSessionId, String newSessionId, String prompt,
+                                   String messageId, boolean continuation) throws IOException {
         TeamRuntime runtime = teams.get(teamId);
         if (runtime == null || closed.get()) throw new IOException("Team is unavailable");
         runtime.getOperationLock().lock();
@@ -2349,8 +2356,21 @@ public final class TeamManager implements AutoCloseable {
             }
             ensureGrantActive(runtime.getDefinition());
             publishMemberState(runtime, memberId, TeamMemberState.BUSY, null);
-            publishMemberSessionChanged(runtime, memberId, oldSessionId, newSessionId, "AGENT_TOOL");
+            publishMemberSessionChanged(runtime, memberId, oldSessionId, newSessionId,
+                    continuation ? "CONTEXT_CONTINUATION" : "AGENT_TOOL");
             TeamMemberDefinition member = findMember(runtime.getDefinition(), memberId);
+            if (continuation) {
+                com.google.gson.JsonObject card = new com.google.gson.JsonObject();
+                card.addProperty("oldSessionId", oldSessionId);
+                card.addProperty("newSessionId", newSessionId);
+                card.addProperty("sessionId", newSessionId);
+                card.addProperty("messageId", messageId);
+                card.addProperty("revision", 1L);
+                expected.getHistoryManager().addEventMessage(TeamEventType.CONTEXT_CONTINUATION.name(), card);
+                eventSink.publish(TeamEventEnvelope.next(runtime, memberId, member.getAcpClientId(),
+                        TeamEventType.CONTEXT_CONTINUATION, gson.fromJson(card, Map.class)));
+                return;
+            }
             Map<String, Object> accepted = new LinkedHashMap<>();
             accepted.put("sessionId", newSessionId);
             accepted.put("messageId", messageId);

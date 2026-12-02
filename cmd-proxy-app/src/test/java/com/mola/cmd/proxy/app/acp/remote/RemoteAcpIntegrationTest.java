@@ -272,7 +272,9 @@ public class RemoteAcpIntegrationTest {
             com.mola.cmd.proxy.app.acp.task.mcp.TaskMcpServer mcp=new com.mola.cmd.proxy.app.acp.task.mcp.TaskMcpServer(new InetSocketAddress("127.0.0.1",0),tasks)) {
             mcp.start();JSONObject create=new JSONObject();create.put("name","Remote task");create.put("contentMarkdown","Continue execution using the remote SDK");create.put("creatorName","Human");create.put("requestId","publish");String taskId=tasks.create(create).getJSONObject("task").getString("id");
             JSONObject identity=JSON.parseObject("{instanceId:'task-owner',agentId:'remote-caller',groupId:'remote-group',robotNameSnapshot:'Remote Agent'}");
-            com.mola.cmd.proxy.app.acp.task.mcp.TaskCaller caller=new com.mola.cmd.proxy.app.acp.task.mcp.TaskCaller(){public JSONObject identity(){return identity;}public JSONObject claim(com.mola.cmd.proxy.app.acp.task.service.TaskService service,JSONObject request){return service.claim(request,identity,null);}};
+            com.mola.cmd.proxy.app.acp.mcpauth.McpAuthManager auth = com.mola.cmd.proxy.app.acp.mcpauth.McpAuthManager.getInstance();
+            String authSession = auth.createSession("remote-task-test");
+            com.mola.cmd.proxy.app.acp.task.mcp.TaskCaller caller=new com.mola.cmd.proxy.app.acp.task.mcp.TaskCaller(){public JSONObject identity(){return identity;}public String authSessionId(){return authSession;}public JSONObject claim(com.mola.cmd.proxy.app.acp.task.service.TaskService service,JSONObject request){return service.claim(request,identity,null);}};
             JsonObject descriptor=mcp.registerCaller("http://127.0.0.1:"+mcp.getPort(),caller,hook->{});
             try(Client client=new Client(robot(),false)) {
                 client.taskDescriptor=descriptor;client.start();String session=client.getSessionId();callTaskClaim.set(true);
@@ -280,6 +282,8 @@ public class RemoteAcpIntegrationTest {
                 JSONObject task=tasks.get(taskId,new JSONObject()).getJSONObject("task");assertEquals("remote-caller",task.getJSONObject("assignee").getString("agentId"));
                 assertTrue(lastModelRequest.get().toString().contains(taskId));
                 assertTrue(tasks.getRepository().claimOutbox("worker",20,System.currentTimeMillis(),30000).isEmpty());
+            } finally {
+                auth.removeSession(authSession);
             }
         }
     }

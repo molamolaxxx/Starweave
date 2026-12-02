@@ -184,6 +184,12 @@ public final class TaskDispatchService implements AutoCloseable {
                 + "status: " + card.getString("status") + optional(card, "previousContentVersion")
                 + optional(card, "previousStatus") + optional(card, "reason")
                 + optional(card, "actorName") + optional(card, "actorType") + "\n";
+        if ("TASK_COMMENT_ADDED".equals(card.getString("eventType"))) {
+            return header + "A new comment was added to a task you published."
+                    + optional(card, "commentId")
+                    + " Call get_task and find the comment by ID, using commentsCursor if needed."
+                    + " Review the comment and respond as appropriate without taking over the task.";
+        }
         if ("TASK_STATUS_CHANGED".equals(card.getString("eventType"))) {
             if ("PUBLISHER".equals(card.getString("recipientRole"))) {
                 return header + "A task you published has been completed by its assignee. "

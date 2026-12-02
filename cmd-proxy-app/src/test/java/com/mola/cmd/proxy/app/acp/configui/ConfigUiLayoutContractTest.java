@@ -395,8 +395,10 @@ public class ConfigUiLayoutContractTest {
     public void rendersRegisteredMcpToolsFromTheDocumentedStringArrayContract() throws Exception {
         String html = loadConfigUi();
 
-        assertTrue(html.contains("function mcpToolName(tool){return typeof tool==='string'?tool:"));
-        assertTrue(html.contains("tools.map(mcpToolName).filter(Boolean).join('、')"));
+        assertTrue(html.contains("typeof tool === 'string' ? tool : (tool && tool.name)"));
+        assertTrue(html.contains("需要鉴权的工具"));
+        assertTrue(html.contains("selected: new Set(policy.requiredToolNames)"));
+        assertTrue(html.contains("picker.selected.has(name) ? ' checked'"));
     }
 
     @Test

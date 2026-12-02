@@ -25,7 +25,7 @@ public class ContextMessage {
 
     /** Identifies who supplied a USER-role prompt without removing it from model context. */
     public enum UserOrigin {
-        USER, TASK, CHANNEL, TALK_TO, SCHEDULE
+        USER, TASK, CHANNEL, TALK_TO, SCHEDULE, CONTEXT_HANDOFF, CONTEXT_RESUME
     }
 
     private String messageId;

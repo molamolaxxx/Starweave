@@ -12,6 +12,7 @@ import com.mola.cmd.proxy.app.acp.channel.model.ChannelStatus;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelDeliveryContext;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelOutboundTarget;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnContext;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnProgress;
 import com.mola.cmd.proxy.app.acp.talkto.TalkToContextInjector;
 import com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToRequest;
@@ -169,6 +170,106 @@ public class ChannelTalkToGatewayTest {
         assertEquals(1, gateway.routeCount());
         gateway.release(target);
         assertEquals(0, gateway.routeCount());
+    }
+
+    @Test
+    public void progressUsesOneStreamPerTurnAndAnEarlyReplyDoesNotFinishIt() throws Exception {
+        ProgressAdapter adapter = new ProgressAdapter();
+        ChannelTalkToGateway gateway = new ChannelTalkToGateway(
+                Collections.singletonMap("wecom-main", adapter));
+        long expires = System.currentTimeMillis() + 60_000;
+        String alice = gateway.createRoute("wecom-main",
+                new ChannelReplyRoute("req-a", "msg-a", "alice", "chat", "group", expires));
+        String bob = gateway.createRoute("wecom-main",
+                new ChannelReplyRoute("req-b", "msg-b", "bob", "chat", "group", expires));
+        try {
+            gateway.updateChannelProgress(alice, ChannelTurnProgress.RUNNING);
+            String[] a = adapter.awaitProgress("req-a", "<think></think>", false);
+            assertTrue(gateway.deliver(new TalkToRequest(alice, "收到", 0), "agent", "owner")
+                    .contains("已发送到当前会话"));
+            assertEquals(a[1], adapter.awaitProgress("req-a", "收到", false)[1]);
+            RecordingAdapter recorded = adapter;
+            assertEquals(0, recorded.preciseCalls.get());
+            assertEquals(0, recorded.proactiveCalls.get());
+
+            gateway.updateChannelProgress(bob, ChannelTurnProgress.QUEUED);
+            String[] b = adapter.awaitProgress("req-b", "<think></think>", false);
+            assertNotEquals(a[1], b[1]);
+            gateway.updateChannelProgress(alice, ChannelTurnProgress.CANCELLED);
+            gateway.updateChannelProgress(alice, ChannelTurnProgress.COMPLETED);
+            assertEquals(a[1], adapter.awaitProgress("req-a", "", true)[1]);
+            assertTrue(gateway.deliver(new TalkToRequest(alice, "迟到", 0), "agent", "owner")
+                    .contains("轮次已取消"));
+
+            gateway.updateChannelProgress(bob, ChannelTurnProgress.RUNNING);
+            assertTrue(gateway.deliver(new TalkToRequest(bob, "收到", 0), "agent", "owner")
+                    .contains("已发送到当前会话"));
+            assertEquals(b[1], adapter.awaitProgress("req-b", "收到", false)[1]);
+            assertTrue(gateway.deliver(new TalkToRequest(bob, "库存结果", 0), "agent", "owner")
+                    .contains("已发送到当前会话"));
+            assertEquals(b[1], adapter.awaitProgress("req-b", "收到\n\n库存结果", false)[1]);
+            gateway.updateChannelProgress(bob, ChannelTurnProgress.COMPLETED);
+            gateway.release(bob);
+            assertEquals(b[1], adapter.awaitProgress("req-b", "收到\n\n库存结果", true)[1]);
+        } finally {
+            gateway.clear();
+        }
+    }
+
+    @Test
+    public void cumulativeStreamReplyHonorsTheUtf8LimitWithoutDiscardingEarlierText() throws Exception {
+        ProgressAdapter adapter = new ProgressAdapter();
+        ChannelTalkToGateway gateway = new ChannelTalkToGateway(
+                Collections.singletonMap("wecom-main", adapter));
+        String target = gateway.createRoute("wecom-main", route(System.currentTimeMillis() + 60_000));
+        String first = String.join("", Collections.nCopies(6_825, "字"));
+        String combined = first + "\n\n完";
+        try {
+            gateway.updateChannelProgress(target, ChannelTurnProgress.RUNNING);
+            String[] opening = adapter.awaitProgress("req", "<think></think>", false);
+            assertTrue(gateway.deliver(new TalkToRequest(target, first, 0), "agent", "owner")
+                    .contains("已发送到当前会话"));
+            assertEquals(opening[1], adapter.awaitProgress("req", first, false)[1]);
+            assertTrue(gateway.deliver(new TalkToRequest(target, "完", 0), "agent", "owner")
+                    .contains("已发送到当前会话"));
+            assertEquals(opening[1], adapter.awaitProgress("req", combined, false)[1]);
+            assertTrue(gateway.deliver(new TalkToRequest(target, "超出", 0), "agent", "owner")
+                    .contains("超过 20 KiB"));
+            gateway.updateChannelProgress(target, ChannelTurnProgress.COMPLETED);
+            assertEquals(opening[1], adapter.awaitProgress("req", combined, true)[1]);
+            RecordingAdapter recorded = adapter;
+            assertEquals(0, recorded.proactiveCalls.get());
+        } finally {
+            gateway.clear();
+        }
+    }
+
+    @Test
+    public void switchingProgressOffClosesExistingStreamAndOnShowsOtherActiveTurns() throws Exception {
+        ProgressAdapter adapter = new ProgressAdapter();
+        ChannelTalkToGateway gateway = new ChannelTalkToGateway(
+                Collections.singletonMap("wecom-main", adapter));
+        long expires = System.currentTimeMillis() + 60_000;
+        String first = gateway.createRoute("wecom-main",
+                new ChannelReplyRoute("req-a", "msg-a", "alice", "chat", "group", expires));
+        String second = gateway.createRoute("wecom-main",
+                new ChannelReplyRoute("req-b", "msg-b", "bob", "chat", "group", expires));
+        try {
+            gateway.updateChannelProgress(first, ChannelTurnProgress.RUNNING);
+            String[] a = adapter.awaitProgress("req-a", "<think></think>", false);
+            gateway.setWeComProgressEnabled(false);
+            assertEquals(a[1], adapter.awaitProgress("req-a", "", true)[1]);
+            gateway.updateChannelProgress(second, ChannelTurnProgress.QUEUED);
+            assertNull(adapter.progress.poll(100, TimeUnit.MILLISECONDS));
+            gateway.setWeComProgressEnabled(true);
+            String[] b = adapter.awaitProgress("req-b", "<think></think>", false);
+            gateway.updateChannelProgress(first, ChannelTurnProgress.COMPLETED);
+            gateway.updateChannelProgress(second, ChannelTurnProgress.FAILED);
+            assertEquals(b[1], adapter.awaitProgress("req-b", "", true)[1]);
+            assertNull(adapter.progress.poll(100, TimeUnit.MILLISECONDS));
+        } finally {
+            gateway.clear();
+        }
     }
 
     @Test
@@ -747,6 +848,26 @@ public class ChannelTalkToGatewayTest {
             lastChatId = chatId;
             lastMarkdown = markdown;
             return proactiveResult;
+        }
+    }
+
+    private static final class ProgressAdapter extends RecordingAdapter implements ChannelAdapter.TurnProgress {
+        private final java.util.concurrent.BlockingQueue<String[]> progress =
+                new java.util.concurrent.LinkedBlockingQueue<>();
+
+        @Override public ChannelSendResult sendProgress(ChannelReplyRoute route, String streamId,
+                                                        String content, boolean finish) {
+            progress.add(new String[]{route.getRequestId(), streamId, content, String.valueOf(finish)});
+            return ChannelSendResult.success("progress");
+        }
+
+        private String[] awaitProgress(String requestId, String content, boolean finish) throws Exception {
+            String[] frame = progress.poll(5, TimeUnit.SECONDS);
+            assertNotNull(frame);
+            assertEquals(requestId, frame[0]);
+            assertEquals(content, frame[2]);
+            assertEquals(String.valueOf(finish), frame[3]);
+            return frame;
         }
     }
 

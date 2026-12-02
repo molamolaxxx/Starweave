@@ -25,6 +25,7 @@ import com.mola.cmd.proxy.app.acp.acpclient.PromptOptions
 import com.mola.cmd.proxy.app.acp.acpclient.PromptCommandResult
 import com.mola.cmd.proxy.app.acp.talkto.TalkToContextInjector
 import com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher
+import com.mola.cmd.proxy.app.acp.channel.ChannelConfigFileStore
 import com.mola.cmd.proxy.app.acp.channel.ChannelManager
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelConfig
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelStatus
@@ -153,7 +154,7 @@ object AcpProxy {
     private lateinit var talkToDispatcher: TalkToDispatcher
 
     /** 当前实例的外部信道生命周期；只绑定普通 MAIN client。 */
-    private var channelManager: ChannelManager? = null
+    @Volatile private var channelManager: ChannelManager? = null
 
     /** Authenticated external Agent transport and shared HTTP/WebSocket listener. */
     private var agentGatewayManager: AgentGatewayManager? = null
@@ -446,7 +447,7 @@ object AcpProxy {
         startTaskExecutionRuntime()
 
         // client 和普通 TalkTo dispatcher 均就绪后再开放外部消息入口。
-        channelManager = ChannelManager(
+        val manager = ChannelManager(
             channels,
             CmdProxyHome.instanceId(),
             registry,
@@ -455,7 +456,12 @@ object AcpProxy {
             ChannelManager.AdapterFactory { channel, bridge ->
                 WeComChannelAdapter(channel, bridge)
             }
-        ).also { it.start() }
+        )
+        ChannelConfigFileStore.applySavedWeComProgress { enabled ->
+            manager.setWeComProgressEnabled(enabled)
+            channelManager = manager
+        }
+        manager.start()
         log.info("外部信道启动完成, configured={}, statuses={}",
             channels.size, channelManager?.statuses ?: emptyMap<String, ChannelStatus>())
 
@@ -590,11 +596,11 @@ object AcpProxy {
                             team.teamId, member.teamMemberId,
                             previousSessionId, newSessionId)
                     }
-                    client.setNewSessionListener { previousSessionId, newSessionId, prompt, messageId ->
+                    client.setSessionTransitionListener { previousSessionId, newSessionId, prompt, messageId, continuation ->
                         val manager = managerHolder.get()
                             ?: throw IllegalStateException("Team manager is unavailable")
                         manager.onMemberNewSession(team.teamId, member.teamMemberId,
-                            client, previousSessionId, newSessionId, prompt, messageId)
+                            client, previousSessionId, newSessionId, prompt, messageId, continuation)
                     }
                     client.setForceNewSession(options.isForceNewSession)
                     if (options.targetRestoreSessionId != null) {
@@ -1823,7 +1829,7 @@ object AcpProxy {
                 com.mola.cmd.proxy.app.acp.task.dispatch.ListenerTaskCardProjector(
                     registry, manager)
             val promptSink = com.mola.cmd.proxy.app.acp.task.dispatch.LocalTaskPromptSink(
-                registry, manager, projector) { assignee ->
+                registry, manager, projector, service) { assignee ->
                 val robotName = assignee.getString("robotNameSnapshot")
                 val expectedGroup = StarweaveIdentity.identity(
                     CmdProxyHome.instanceId(), robotName).logicalId
@@ -2503,6 +2509,10 @@ object AcpProxy {
     fun setChannelPrivateChatEnabled(channelId: String, enabled: Boolean): Boolean =
         channelManager?.setPrivateChatEnabled(channelId, enabled)
             ?: throw IllegalStateException("channel service is not running")
+
+    fun setWeComProgressEnabled(enabled: Boolean) {
+        channelManager?.setWeComProgressEnabled(enabled)
+    }
 
     @JvmStatic
     @Synchronized

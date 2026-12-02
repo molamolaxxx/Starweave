@@ -7,6 +7,7 @@ import com.mola.cmd.proxy.app.acp.acpclient.AcpClientRegistry;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelConfig;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelEvent;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelReplyRoute;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnProgress;
 import com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToRequest;
 
@@ -171,12 +172,21 @@ public final class ChannelTalkToBridge {
             ChannelConfig config, ChannelBoundTarget target, AcpClient client,
             ChannelTalkToMessage message) {
         synchronized (client) {
-            if (ChannelConfig.USER_BEHAVIOR_INTERRUPT.equals(config.getUserBehavior())
-                    && client.getState() == AbstractAcpClient.State.BUSY) {
+            TalkToDispatcher.InboundDeliveryResult result = target.getDispatcher().deliverInbound(
+                    target.getRoutingKey(), client, message);
+            if (result.getStatus() != TalkToDispatcher.InboundDeliveryResult.Status.QUEUED) {
+                return result;
+            }
+            gateway.updateChannelProgress(message.getTurnContext().getReplyTarget(),
+                    ChannelTurnProgress.QUEUED);
+            if (ChannelConfig.USER_BEHAVIOR_INTERRUPT.equals(config.getUserBehavior())) {
                 try {
-                    client.cancel();
-                    logger.info("channel inbound interrupted active ACP turn: channelId={}, route={}",
-                            config.getId(), target.getRoutingKey());
+                    if (client.requestTalkToInterrupt()) {
+                        logger.info("channel inbound requested active ACP turn cancellation: channelId={}, route={}",
+                                config.getId(), target.getRoutingKey());
+                        return TalkToDispatcher.InboundDeliveryResult.queued(
+                                result.getQueuePosition(), true);
+                    }
                 } catch (IOException e) {
                     // Preserve delivery semantics: the new message can still wait in the inbox.
                     logger.warn("channel inbound failed to cancel active ACP turn; message will still be delivered: "
@@ -184,8 +194,7 @@ public final class ChannelTalkToBridge {
                             config.getId(), target.getRoutingKey(), e);
                 }
             }
-            return target.getDispatcher().deliverInbound(
-                    target.getRoutingKey(), client, message);
+            return result;
         }
     }
 

@@ -352,6 +352,10 @@ public final class ChannelManager implements AutoCloseable {
 
     public Map<String, String> getErrors() { return new LinkedHashMap<>(errors); }
 
+    public void setWeComProgressEnabled(boolean enabled) {
+        gateway.setWeComProgressEnabled(enabled);
+    }
+
     @Override
     public void close() {
         if (!started.compareAndSet(true, false)) return;

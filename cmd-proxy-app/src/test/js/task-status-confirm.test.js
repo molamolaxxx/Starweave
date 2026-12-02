@@ -40,6 +40,7 @@ function fixture(confirm) {
     const agents = fs.readFileSync(path.join(assets, 'agents.js'), 'utf8')
     const tasks = fs.readFileSync(path.join(assets, 'tasks.js'), 'utf8')
     vm.runInContext(agents.slice(agents.indexOf('function taskStatusLabel('), agents.indexOf('\n', agents.indexOf('function taskStatusLabel('))) + '\n' +
+        tasks.slice(tasks.indexOf('function taskIsAdmin('), tasks.indexOf('\n', tasks.indexOf('function taskIsAdmin('))) + '\n' +
         tasks.slice(tasks.indexOf('async function updateTaskStatus('), tasks.indexOf('async function submitTaskComment(')), context)
     context.taskApi = async (url, options) => {
         requests.push({url, options})

@@ -26,9 +26,9 @@ public final class TaskServiceMcpOperations implements TaskMcpOperations {
     }
 
     @Override
-    public JSONObject addTaskComment(String taskId, JSONObject request) {
+    public JSONObject addTaskComment(String taskId, JSONObject request, TaskCaller caller) {
         request.put("authorType", "AGENT");
-        return service.addComment(taskId, request);
+        return service.addComment(taskId, request, caller == null ? null : caller.identity());
     }
 
     @Override public JSONObject listTasks(JSONObject request, TaskCaller caller) {
@@ -53,7 +53,8 @@ public final class TaskServiceMcpOperations implements TaskMcpOperations {
     }
     @Override public JSONObject publishTask(JSONObject request, TaskCaller caller) {
         JSONObject result=requireCaller(caller).publish(service,request);
-        result.put("instruction",result.getJSONObject("task").getJSONObject("target")==null?"待办任务已发布，当前无人认领。发布不会自动分配或触发执行，可由页面分配或通过 claim_task 认领。":"待办任务已发布并指定执行者，系统将投递执行消息。请勿再以发布者身份重复执行该待办任务。");return result;
+        JSONObject target = result.getJSONObject("task").getJSONObject("target");
+        result.put("instruction",TaskService.isAdminTarget(target)?"待办任务已指派给用户（admin），等待用户确认。":target==null?"待办任务已发布，当前无人认领。发布不会自动分配或触发执行，可由页面分配或通过 claim_task 认领。":"待办任务已发布并指定执行者，系统将投递执行消息。请勿再以发布者身份重复执行该待办任务。");return result;
     }
     @Override public JSONObject claimTask(JSONObject request, TaskCaller caller) {
         JSONObject result=requireCaller(caller).claim(service,request);

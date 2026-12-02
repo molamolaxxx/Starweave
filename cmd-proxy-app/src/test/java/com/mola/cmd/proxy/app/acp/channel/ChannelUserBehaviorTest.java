@@ -35,17 +35,32 @@ public class ChannelUserBehaviorTest {
     }
 
     @Test
-    public void interruptModeCancelsBusyTurnBeforeQueuingNewMessage() throws Exception {
+    public void interruptModeCancelsBusyTurnAfterAdmittingNewMessage() throws Exception {
         Fixture fixture = fixture(ChannelConfig.USER_BEHAVIOR_INTERRUPT);
 
         TalkToDispatcher.InboundDeliveryResult result = fixture.bridge.onEvent(event());
 
         assertEquals(TalkToDispatcher.InboundDeliveryResult.Status.QUEUED, result.getStatus());
         assertEquals(1, fixture.client.cancelCount);
-        assertEquals(1, fixture.dispatcher.cancelCountAtDelivery);
+        assertEquals(0, fixture.dispatcher.cancelCountAtDelivery);
+        org.junit.Assert.assertTrue(result.isInterruptRequested());
         TalkToMessage queued = fixture.dispatcher.pollInbox("bound-group");
         assertNotNull(queued);
         assertEquals("hello", queued.getContent());
+    }
+
+    @Test
+    public void rejectedMessageDoesNotCancelActiveTurn() throws Exception {
+        Fixture fixture = fixture(ChannelConfig.USER_BEHAVIOR_INTERRUPT);
+        for (int i = 0; i < 5; i++) {
+            fixture.dispatcher.offerToInbox("bound-group",
+                    new ChannelTalkToMessage("reply", "wecom-main", "sender",
+                            "user", "group", "chat", "pending"));
+        }
+
+        assertEquals(TalkToDispatcher.InboundDeliveryResult.Status.REJECTED,
+                fixture.bridge.onEvent(event()).getStatus());
+        assertEquals(0, fixture.client.cancelCount);
     }
 
     @Test

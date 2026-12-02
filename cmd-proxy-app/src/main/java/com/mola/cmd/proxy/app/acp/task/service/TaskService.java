@@ -17,7 +17,11 @@ import static com.mola.cmd.proxy.app.acp.task.store.TaskRepository.*;
 
 /** Shared task authority for REST and MCP operations. */
 public final class TaskService implements AutoCloseable {
-    public static final List<String> STATUSES=Collections.unmodifiableList(Arrays.asList("START","IN_PROGRESS","COMPLETED","CANCELLED","SUSPENDED"));
+    public static final String ADMIN_REF = "admin";
+    public static final String PENDING_CONFIRMATION = "PENDING_CONFIRMATION";
+    private final TaskNotifications notifications = new TaskNotifications();
+    public TaskNotifications notifications() { return notifications; }
+    public static final List<String> STATUSES=Collections.unmodifiableList(Arrays.asList("START","IN_PROGRESS","COMPLETED","CANCELLED","SUSPENDED",PENDING_CONFIRMATION));
     private final TaskRepository repository;
     private final TaskAttachmentStore attachments;
     private final String ownerInstanceId;
@@ -27,26 +31,38 @@ public final class TaskService implements AutoCloseable {
     public TaskRepository getRepository(){return repository;}
     public TaskAttachmentStore getAttachments(){return attachments;}
     public JSONObject create(JSONObject request){ return createInternal(request, null); }
-    private JSONObject createInternal(JSONObject request, JSONObject publisher){return createInternal(request,publisher,null,null,null);}
-    private JSONObject createInternal(JSONObject request,JSONObject publisher,JSONObject publishFingerprint,java.util.function.Supplier<JSONObject> targetSupplier,String sourceTaskId){
+    private JSONObject createInternal(JSONObject request, JSONObject publisher){return createInternal(request,publisher,null,null,null,null);}
+    private JSONObject createInternal(JSONObject request,JSONObject publisher,JSONObject publishFingerprint,java.util.function.Supplier<JSONObject> targetSupplier,String sourceTaskId,JSONObject sourceSession){
         fields(request,"name","contentMarkdown","attachmentIds","target","creatorName","requestId");
         JSONObject fingerprint=new JSONObject(new java.util.LinkedHashMap<>(request));if(publisher!=null)fingerprint.remove("creatorName");if(publishFingerprint!=null)fingerprint=publishFingerprint;
         final JSONObject key=fingerprint;
-        return repository.transaction(c->dedup(c,publisher==null?"create":"publish:"+identityKey(publisher),key,()->{
+        JSONObject[] notification = new JSONObject[1];
+        JSONObject result = repository.transaction(c->dedup(c,publisher==null?"create":"publish:"+identityKey(publisher),key,()->{
             JSONObject t=new JSONObject(true);String now=Instant.now().toString();
             t.put("id",UUID.randomUUID().toString());t.put("ownerInstanceId",ownerInstanceId);t.put("name",required(request.getString("name"),"name",200));
             t.put("contentMarkdown",markdown(request));t.put("status","START");t.put("revision",1L);t.put("contentVersion",1L);
-            JSONObject target=targetSupplier==null?request.getJSONObject("target"):targetSupplier.get();if(target!=null){if(!Arrays.asList("AGENT","TEAM").contains(target.getString("type")))throw invalid("target.type must be AGENT or TEAM");target=new JSONObject(target);targetValidator.accept(target);}t.put("dispatchMode",target==null?"OPEN":"DIRECT");if(publisher!=null)t.put("creatorIdentity",new JSONObject(new java.util.LinkedHashMap<>(publisher)));
+            JSONObject target=targetSupplier==null?request.getJSONObject("target"):targetSupplier.get();if(target!=null)target=validateTarget(target);t.put("dispatchMode",target==null?"OPEN":"DIRECT");if(publisher!=null)t.put("creatorIdentity",new JSONObject(new java.util.LinkedHashMap<>(publisher)));
+            t.put("sourceSession", sourceSession);
             if(sourceTaskId!=null){
                 JSONObject source=task(c,sourceTaskId);
                 if(source.getJSONObject("assignee")==null||!identityKey(publisher).equals(identityKey(source.getJSONObject("assignee"))))throw new TaskException("SOURCE_TASK_CONFLICT","当前来源任务执行归属无法确认",409);
                 JSONObject parent=new JSONObject(true);parent.put("id",source.getString("id"));parent.put("name",source.getString("name"));parent.put("revision",source.getLong("revision"));parent.put("contentVersion",source.getLong("contentVersion"));t.put("sourceTask",parent);
             }
             t.put("target",target);t.put("assignee",null);t.put("creatorName",required(request.getString("creatorName"),"creatorName",200));t.put("createdAt",now);t.put("updatedAt",now);t.put("completedAt",null);
-            t.put("attachments",attachmentMetadata(c,request.getJSONArray("attachmentIds")));save(c,t,target==null?"PUBLISHED":"CREATED",t.getString("creatorName"));linkContent(c,t);if(target!=null)event(c,t,"TASK_CREATED");return detail(c,t,new JSONObject());}));
+            t.put("attachments",attachmentMetadata(c,request.getJSONArray("attachmentIds")));
+            if (isAdminTarget(target)) notification[0] = assignAdmin(t);
+            save(c,t,target==null?"PUBLISHED":"CREATED",t.getString("creatorName"));
+            linkContent(c,t);
+            if(target!=null && !isAdmin(t)) event(c,t,"TASK_CREATED");
+            return detail(c,t,new JSONObject());}));
+        notifications.publish(notification[0]);
+        return result;
     }
     public JSONObject publish(JSONObject request, JSONObject publisher) {return publish(request,publisher,null,null);}
     public JSONObject publish(JSONObject request,JSONObject publisher,java.util.function.Supplier<JSONObject> resolveTarget,String sourceTaskId) {
+        return publish(request, publisher, resolveTarget, sourceTaskId, null);
+    }
+    public JSONObject publish(JSONObject request,JSONObject publisher,java.util.function.Supplier<JSONObject> resolveTarget,String sourceTaskId,JSONObject sourceSession) {
         fields(request,"name","contentMarkdown","attachmentIds","requestId","assignee_ref");
         if(publisher==null||!ownerInstanceId.equals(publisher.getString("instanceId")))throw new TaskException("CALLER_NOT_ELIGIBLE","发布者不属于当前环境",403);
         if(request.containsKey("assignee_ref"))required(request.getString("assignee_ref"),"assignee_ref",200);
@@ -55,14 +71,58 @@ public final class TaskService implements AutoCloseable {
         JSONObject replay=repository.transaction(c->dedupReplay(c,"publish:"+identityKey(publisher),fingerprint));
         if(replay!=null)return replay;
         JSONObject target=null;
-        if(request.containsKey("assignee_ref")){
+        if(ADMIN_REF.equals(request.getString("assignee_ref"))) {
+            target=adminTarget();
+        } else if(request.containsKey("assignee_ref")){
             if(resolveTarget==null)throw new TaskException("TARGET_UNAVAILABLE","请先 list_agents 并选择可分配执行者",409);
             target=resolveTarget.get();if(target==null)throw new TaskException("TARGET_UNAVAILABLE","执行者不可用",409);
         }
         final JSONObject selected=target;
         JSONObject body=new JSONObject(new java.util.LinkedHashMap<>(request));body.remove("assignee_ref");body.put("creatorName",displayName(publisher));
-        return createInternal(body,publisher,fingerprint,selected==null?null:()->selected,sourceTaskId);
+        return createInternal(body,publisher,fingerprint,selected==null?null:()->selected,sourceTaskId,sourceSession);
     }
+    public static boolean isAdminTarget(JSONObject target) {
+        return target != null && "ADMIN".equals(target.getString("type"));
+    }
+
+    private static boolean isAdmin(JSONObject task) {
+        JSONObject assignee = task.getJSONObject("assignee");
+        return assignee != null && "ADMIN".equals(assignee.getString("surface"));
+    }
+
+    private JSONObject adminTarget() {
+        JSONObject target = new JSONObject(true);
+        target.put("type", "ADMIN");
+        target.put("instanceId", ownerInstanceId);
+        target.put("displayName", "用户（admin）");
+        return target;
+    }
+
+    private JSONObject validateTarget(JSONObject target) {
+        if (isAdminTarget(target)) return adminTarget();
+        if (!Arrays.asList("AGENT", "TEAM").contains(target.getString("type")))
+            throw invalid("target.type must be ADMIN, AGENT or TEAM");
+        JSONObject selected = new JSONObject(target);
+        targetValidator.accept(selected);
+        return selected;
+    }
+
+    private JSONObject assignAdmin(JSONObject task) {
+        JSONObject assignee = new JSONObject(true);
+        assignee.put("surface", "ADMIN");
+        assignee.put("instanceId", ownerInstanceId);
+        assignee.put("ownerId", ADMIN_REF);
+        assignee.put("displayNameSnapshot", "用户（admin）");
+        task.put("assignee", assignee);
+        task.put("executionMode", "CONFIRMATION");
+        task.put("status", PENDING_CONFIRMATION);
+        JSONObject event = new JSONObject(true);
+        event.put("eventId", UUID.randomUUID().toString());
+        event.put("taskId", task.getString("id"));
+        event.put("instanceId", ownerInstanceId);
+        return event;
+    }
+
     public static String identityKey(JSONObject identity) {
         StringBuilder key = new StringBuilder();
         for (String field : Arrays.asList("instanceId","ownerId","surface","agentId","groupId","teamId","teamMemberId"))
@@ -79,10 +139,40 @@ public final class TaskService implements AutoCloseable {
     }
     private static void decorate(JSONObject task) {
         if (!task.containsKey("dispatchMode")) task.put("dispatchMode","DIRECT");
+        task.putIfAbsent("sourceSession", null);
+        task.putIfAbsent("targetSession", null);
         task.put("assignmentState",assignmentState(task));
     }
+
+    public static JSONObject sessionLink(String sessionId, String sessionRef) {
+        if (sessionId == null || sessionId.trim().isEmpty()) return null;
+        JSONObject link = new JSONObject(true);
+        link.put("session_id", sessionId);
+        link.put("session_ref", sessionRef);
+        return link;
+    }
+
+    /** Record the first dispatch session without changing the task's editable revision. */
+    public void recordTargetSession(String id, JSONObject session) {
+        if (session == null) return;
+        repository.transaction(c -> {
+            List<JSONObject> tasks = snapshots(c, "SELECT snapshot FROM task WHERE id=?", id);
+            if (tasks.isEmpty()) return null;
+            JSONObject task = tasks.get(0);
+            if (task.getJSONObject("assignee") != null && !isAdmin(task) && task.get("targetSession") == null) {
+                task.put("targetSession", session);
+                execute(c, "UPDATE task SET snapshot=? WHERE id=?",
+                        com.alibaba.fastjson.JSON.toJSONString(task, com.alibaba.fastjson.serializer.SerializerFeature.WriteMapNullValue), id);
+            }
+            return null;
+        });
+    }
+
     /** No execution outbox event: the claiming Agent continues from the MCP result. */
     public JSONObject claim(JSONObject request, JSONObject caller, String activeTaskId) {
+        return claim(request, caller, activeTaskId, null);
+    }
+    public JSONObject claim(JSONObject request, JSONObject caller, String activeTaskId, JSONObject targetSession) {
         fields(request,"taskId","expectedRevision","observedContentVersion","requestId");
         if (!ownerInstanceId.equals(caller.getString("instanceId"))) throw new TaskException("CALLER_NOT_ELIGIBLE","执行者不属于当前环境",403);
         return repository.transaction(c -> {
@@ -106,6 +196,7 @@ public final class TaskService implements AutoCloseable {
                 }
                 if(!"OPEN".equals(t.getString("dispatchMode"))||!"START".equals(t.getString("status")))throw claimConflict("TASK_NOT_CLAIMABLE","任务当前不可认领，请勿执行或自行重新打开",t);
                 t.put("assignee",new JSONObject(new java.util.LinkedHashMap<>(caller)));t.put("executionMode","CONTINUE");t.put("revision",t.getLongValue("revision")+1);t.put("updatedAt",Instant.now().toString());
+                t.put("targetSession", targetSession);
                 save(c,t,"CLAIMED",displayName(caller));return detail(c,t,new JSONObject());
             });
             JSONObject current=task(c,recorded.getJSONObject("task").getString("id"));
@@ -124,15 +215,26 @@ public final class TaskService implements AutoCloseable {
     /** Human assignment resolves candidates before acquiring the writer; selection and event are atomic. */
     public JSONObject assign(String id,JSONObject request,List<JSONObject> candidates,String mode) {
         fields(request,"target","expectedRevision","requestId","actorName");
-        JSONObject target=request.getJSONObject("target");if(target==null)throw invalid("target is required");targetValidator.accept(target);
-        return repository.transaction(c -> dedup(c,"manual-assign:"+id,request,() -> {
+        JSONObject input=request.getJSONObject("target");if(input==null)throw invalid("target is required");
+        JSONObject target=validateTarget(input);
+        JSONObject[] notification = new JSONObject[1];
+        JSONObject result = repository.transaction(c -> dedup(c,"manual-assign:"+id,request,() -> {
             JSONObject t=task(c,id);if(t.getJSONObject("assignee")!=null)throw claimConflict("TASK_ALREADY_ASSIGNED","任务已被其他执行者接走",t);
             checkRevision(t,request);if(!"OPEN".equals(t.getString("dispatchMode"))||!"START".equals(t.getString("status")))throw claimConflict("TASK_NOT_CLAIMABLE","任务当前不可分配",t);
             t.put("target",new JSONObject(target));
-            JSONObject assignee=TaskRepository.selectAssignee(c,id,candidates,mode);
-            t.put("assignee",assignee);t.put("executionMode","NOTIFICATION");t.put("revision",t.getLongValue("revision")+1);t.put("updatedAt",Instant.now().toString());
-            save(c,t,"ASSIGNED",request.getString("actorName")==null?"ConfigUI 用户":request.getString("actorName"));event(c,t,"TASK_ASSIGNED");return detail(c,t,new JSONObject());
+            t.put("revision",t.getLongValue("revision")+1);t.put("updatedAt",Instant.now().toString());
+            if (isAdminTarget(target)) {
+                notification[0] = assignAdmin(t);
+            } else {
+                t.put("assignee",TaskRepository.selectAssignee(c,id,candidates,mode));
+                t.put("executionMode","NOTIFICATION");
+                event(c,t,"TASK_ASSIGNED");
+            }
+            save(c,t,"ASSIGNED",request.getString("actorName")==null?"ConfigUI 用户":request.getString("actorName"));
+            return detail(c,t,new JSONObject());
         }));
+        notifications.publish(notification[0]);
+        return result;
     }
     public JSONObject get(String id,JSONObject query){return repository.transaction(c->{JSONObject current=task(c,id), selected=current;
         if(query.containsKey("revision")&&query.containsKey("contentVersion"))throw invalid("revision and contentVersion are mutually exclusive");
@@ -144,7 +246,9 @@ public final class TaskService implements AutoCloseable {
         return detail(c,selected,query);
     });}
     private JSONObject detail(Connection c,JSONObject selected,JSONObject query)throws Exception{
-        JSONObject head=task(c,selected.getString("id"));decorate(selected);JSONObject d=new JSONObject(true);d.put("task",selected);
+        JSONObject head=task(c,selected.getString("id"));
+        selected.put("targetSession", head.get("targetSession"));
+        decorate(selected);JSONObject d=new JSONObject(true);d.put("task",selected);
         JSONArray statusValues=new JSONArray();statusValues.addAll(STATUSES);d.put("currentRevision",head.getLongValue("revision"));d.put("currentContentVersion",head.getLongValue("contentVersion"));d.put("currentStatus",head.getString("status"));d.put("statusValues",statusValues);d.put("allowedTransitions",allowedTransitions(head,true));d.put("agentAllowedTransitions",allowedTransitions(head,false));d.put("commentsScope","CURRENT");
         JSONObject cq=new JSONObject();cq.put("cursor",query.getString("commentsCursor"));cq.put("limit",query.get("limit"));
         JSONObject hq=new JSONObject();hq.put("cursor",query.getString("historyCursor"));hq.put("limit",query.get("limit"));
@@ -164,18 +268,27 @@ public final class TaskService implements AutoCloseable {
             JSONArray files=request.containsKey("attachmentIds")?attachmentMetadata(c,request.getJSONArray("attachmentIds")):t.getJSONArray("attachments");
             boolean changed=!Objects.equals(body,t.getString("contentMarkdown"))||!attachmentIds(files).equals(attachmentIds(t.getJSONArray("attachments")));
             if(!changed)return detail(c,t,new JSONObject());
-            if(terminal(t.getString("status"))){if(!request.getBooleanValue("reopen"))throw new TaskException("REOPEN_REQUIRED","Explicit reopen is required to edit a terminal task",409);t.put("status","START");t.put("completedAt",null);}
+            if(terminal(t.getString("status"))){if(!request.getBooleanValue("reopen"))throw new TaskException("REOPEN_REQUIRED","Explicit reopen is required to edit a terminal task",409);t.put("status",isAdmin(t)?PENDING_CONFIRMATION:"START");t.put("completedAt",null);}
             long previousContentVersion=t.getLongValue("contentVersion");t.put("contentMarkdown",body);t.put("attachments",files);t.put("revision",t.getLongValue("revision")+1);t.put("contentVersion",previousContentVersion+1);t.put("updatedAt",Instant.now().toString());
-            checkTotal(c,id,files);save(c,t,"CONTENT_CHANGED","HUMAN");linkContent(c,t);JSONObject eventPayload=new JSONObject(true);eventPayload.put("revision",t.getLong("revision"));eventPayload.put("status",t.getString("status"));eventPayload.put("previousContentVersion",previousContentVersion);if(t.getJSONObject("assignee")!=null||!"OPEN".equals(t.getString("dispatchMode")))event(c,t,"TASK_CONTENT_CHANGED",eventPayload);if(t.getJSONObject("assignee")==null&&"START".equals(t.getString("status")))ensureExecution(c,t);return detail(c,t,new JSONObject());}));
+            checkTotal(c,id,files);save(c,t,"CONTENT_CHANGED","HUMAN");linkContent(c,t);JSONObject eventPayload=new JSONObject(true);eventPayload.put("revision",t.getLong("revision"));eventPayload.put("status",t.getString("status"));eventPayload.put("previousContentVersion",previousContentVersion);if(!isAdmin(t)&&(t.getJSONObject("assignee")!=null||!"OPEN".equals(t.getString("dispatchMode"))))event(c,t,"TASK_CONTENT_CHANGED",eventPayload);if(t.getJSONObject("assignee")==null&&"START".equals(t.getString("status")))ensureExecution(c,t);return detail(c,t,new JSONObject());}));
     }
     public JSONObject updateStatus(String id,JSONObject request){fields(request,"status","expectedRevision","observedContentVersion","requestId","actorName","actorType","reason","reopen");
         return repository.transaction(c->dedup(c,"status:"+id,request,()->{JSONObject t=task(c,id);checkRevision(t,request);
             if(positive(request,"observedContentVersion")!=t.getLongValue("contentVersion"))throw conflict("LATEST_CONTENT_REQUIRED",t);
             String old=t.getString("status"),next=required(request.getString("status"),"status",30);String actor=required(request.getString("actorName"),"actorName",200);
+            boolean admin = isAdmin(t);
+            if (admin) {
+                String actorType = request.getString("actorType");
+                if (actorType != null && !"HUMAN".equals(actorType))
+                    throw new TaskException("ADMIN_CONFIRMATION_REQUIRED","此待办由用户确认",403);
+                actor = "用户（admin）";
+            }
+            if (admin && terminal(old) && "START".equals(next) && request.getBooleanValue("reopen"))
+                next = PENDING_CONFIRMATION;
             if("IN_PROGRESS".equals(next)&&t.getJSONObject("assignee")==null&&"OPEN".equals(t.getString("dispatchMode")))throw new TaskException("TASK_UNASSIGNED","请先认领或分配任务",409);
             if(!STATUSES.contains(next))throw invalid("Unknown status; expected one of "+STATUSES);if(old.equals(next))return detail(c,t,new JSONObject());
             boolean poolResume=old.equals("SUSPENDED")&&next.equals("START")&&"OPEN".equals(t.getString("dispatchMode"))&&t.getJSONObject("assignee")==null;
-            boolean allowed=poolResume||(old.equals("START")&&Arrays.asList("IN_PROGRESS","CANCELLED","SUSPENDED").contains(next))||(old.equals("IN_PROGRESS")&&Arrays.asList("COMPLETED","CANCELLED","SUSPENDED").contains(next))||(old.equals("SUSPENDED")&&Arrays.asList("IN_PROGRESS","CANCELLED").contains(next))||(terminal(old)&&next.equals("START")&&request.getBooleanValue("reopen"));
+            boolean allowed=admin ? allowedTransitions(t,true).contains(next) && (!terminal(old) || request.getBooleanValue("reopen")) : poolResume||(old.equals("START")&&Arrays.asList("IN_PROGRESS","CANCELLED","SUSPENDED").contains(next))||(old.equals("IN_PROGRESS")&&Arrays.asList("COMPLETED","CANCELLED","SUSPENDED").contains(next))||(old.equals("SUSPENDED")&&Arrays.asList("IN_PROGRESS","CANCELLED").contains(next))||(terminal(old)&&next.equals("START")&&request.getBooleanValue("reopen"));
             if(!allowed)throw transitionConflict(t);
             t.put("status",next);t.put("revision",t.getLongValue("revision")+1);t.put("updatedAt",Instant.now().toString());t.put("completedAt",next.equals("COMPLETED")?t.getString("updatedAt"):null);
             String actorType=request.getString("actorType");if(actorType==null)actorType="HUMAN";if(!Arrays.asList("HUMAN","AGENT","SYSTEM").contains(actorType))throw invalid("Unknown actorType");String reason=request.getString("reason");if(reason!=null&&reason.length()>2000)throw invalid("Status reason is too long");
@@ -190,16 +303,31 @@ public final class TaskService implements AutoCloseable {
                 event(c,t,"TASK_STATUS_CHANGED",notification,publisher);
             }
             // Notify the publisher before executor delivery, which may be unavailable.
-            if(t.getJSONObject("assignee")!=null||!"OPEN".equals(t.getString("dispatchMode")))event(c,t,"TASK_STATUS_CHANGED",statusChange);
+            if(!admin&&(t.getJSONObject("assignee")!=null||!"OPEN".equals(t.getString("dispatchMode"))))event(c,t,"TASK_STATUS_CHANGED",statusChange);
             if("START".equals(next)||("SUSPENDED".equals(old)&&"IN_PROGRESS".equals(next)))ensureExecution(c,t);
             return detail(c,t,new JSONObject());}));
     }
-    public JSONObject addComment(String id,JSONObject request){fields(request,"contentMarkdown","attachmentIds","observedContentVersion","authorName","authorType","requestId");
+    public JSONObject addComment(String id,JSONObject request) {
+        return addComment(id, request, null);
+    }
+    public JSONObject addComment(String id,JSONObject request,JSONObject authorIdentity){fields(request,"contentMarkdown","attachmentIds","observedContentVersion","authorName","authorType","requestId");
         return repository.transaction(c->dedup(c,"comment:"+id,request,()->{JSONObject t=task(c,id);long observed=positive(request,"observedContentVersion");if(observed>t.getLongValue("contentVersion"))throw conflict("LATEST_CONTENT_REQUIRED",t);
             String body=markdown(request);JSONArray files=attachmentMetadata(c,request.getJSONArray("attachmentIds"));if(body.trim().isEmpty()&&files.isEmpty())throw invalid("Comment content or attachment required");checkTotal(c,id,files);
             JSONObject comment=new JSONObject(true);comment.put("id",UUID.randomUUID().toString());comment.put("taskId",id);comment.put("contentMarkdown",body);comment.put("attachments",files);comment.put("observedContentVersion",observed);
             comment.put("authorName",required(request.getString("authorName"),"authorName",200));String type=request.getString("authorType");if(type==null)type="HUMAN";if(!Arrays.asList("HUMAN","AGENT").contains(type))throw invalid("Unknown authorType");comment.put("authorType",type);comment.put("createdAt",Instant.now().toString());comment.put("requestId",request.getString("requestId"));
-            execute(c,"INSERT INTO task_comment VALUES(?,?,?,?)",comment.getString("id"),id,comment.getString("createdAt"),com.alibaba.fastjson.JSON.toJSONString(comment, com.alibaba.fastjson.serializer.SerializerFeature.WriteMapNullValue));for(String a:attachmentIds(files))execute(c,"INSERT INTO task_comment_attachment VALUES(?,?)",comment.getString("id"),a);return comment;}));
+            execute(c,"INSERT INTO task_comment VALUES(?,?,?,?)",comment.getString("id"),id,comment.getString("createdAt"),com.alibaba.fastjson.JSON.toJSONString(comment, com.alibaba.fastjson.serializer.SerializerFeature.WriteMapNullValue));
+            for(String a:attachmentIds(files))execute(c,"INSERT INTO task_comment_attachment VALUES(?,?)",comment.getString("id"),a);
+            JSONObject publisher = t.getJSONObject("creatorIdentity");
+            if (publisher != null && ("HUMAN".equals(type)
+                    || (authorIdentity != null && !identityKey(publisher).equals(identityKey(authorIdentity))))) {
+                JSONObject notification = new JSONObject(true);
+                notification.put("recipientRole", "PUBLISHER");
+                notification.put("commentId", comment.getString("id"));
+                notification.put("revision", t.getLong("revision"));
+                event(c, t, "TASK_COMMENT_ADDED", notification, publisher);
+            }
+            return comment;
+        }));
     }
     public JSONObject comments(String id,JSONObject query){return repository.transaction(c->{task(c,id);return pageSnapshots(c,id,query,false);});}
     public JSONObject history(String id,JSONObject query){return repository.transaction(c->{task(c,id);return pageSnapshots(c,id,query,true);});}
@@ -209,11 +337,43 @@ public final class TaskService implements AutoCloseable {
         if(history)for(JSONObject item:list){item.remove("contentMarkdown");item.remove("attachments");}
         long total=count(c,"SELECT COUNT(*) FROM "+table+" WHERE task_id=?",id);JSONObject page=new JSONObject(true);page.put("items",list);page.put("total",total);page.put("nextCursor",offset+list.size()<total?String.valueOf(offset+list.size()):null);return page;
     }
-    public JSONObject list(JSONObject query){return repository.transaction(c->{List<Object> args=new ArrayList<>();String where=filters(query,args,true);int page=number(query,"page",1,1,1000000),size=number(query,"pageSize",20,1,100);long total=count(c,"SELECT COUNT(*) FROM task"+where,args.toArray());args.add(size);args.add((page-1)*size);
-        List<JSONObject> items=snapshots(c,"SELECT snapshot FROM task"+where+" ORDER BY updated_at DESC,id LIMIT ? OFFSET ?",args.toArray());for(JSONObject item:items){decorate(item);item.put("delivery",delivery(c,item.getString("id")));}
-        JSONObject result=new JSONObject(true);result.put("items",items);result.put("total",total);result.put("page",page);result.put("pageSize",size);return result;});}
+    public JSONObject list(JSONObject query) {
+        return repository.transaction(c -> {
+            List<Object> args = new ArrayList<>();
+            String where = filters(query, args, true);
+            int page = number(query,"page",1,1,1000000);
+            int size = number(query,"pageSize",20,1,100);
+            long total = count(c,"SELECT COUNT(*) FROM task"+where,args.toArray());
+            String order = (query.getBooleanValue("adminOnly")
+                    ? "CASE WHEN status='PENDING_CONFIRMATION' THEN 0 ELSE 1 END," : "") + "updated_at DESC,id";
+            String focusId = query.getString("focusId");
+            if (query.getBooleanValue("adminOnly") && focusId != null) {
+                List<Object> focusArgs = new ArrayList<>(args);
+                focusArgs.add(required(focusId, "focusId", 200));
+                long position = count(c, "SELECT COALESCE(MAX(position),0) FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY "
+                        +order+") AS position FROM task"+where+") WHERE id=?", focusArgs.toArray());
+                if (position > 0) page = (int) ((position - 1) / size + 1);
+            }
+            args.add(size);
+            args.add((page-1)*size);
+            List<JSONObject> items = snapshots(c,"SELECT snapshot FROM task"+where+" ORDER BY "+order+" LIMIT ? OFFSET ?",args.toArray());
+            for (JSONObject item : items) {
+                decorate(item);
+                item.put("delivery",delivery(c,item.getString("id")));
+            }
+            JSONObject result = new JSONObject(true);
+            result.put("items",items);
+            result.put("total",total);
+            result.put("page",page);
+            result.put("pageSize",size);
+            return result;
+        });
+    }
     public JSONObject stats(JSONObject query){return repository.transaction(c->{List<Object> args=new ArrayList<>();String where=filters(query,args,false);JSONObject result=new JSONObject(true);for(String s:STATUSES)result.put(s,0L);try(PreparedStatement s=c.prepareStatement("SELECT status,COUNT(*) FROM task"+where+" GROUP BY status")){bind(s,args.toArray());try(ResultSet r=s.executeQuery()){while(r.next())result.put(r.getString(1),r.getLong(2));}}return result;});}
     private String filters(JSONObject q,List<Object> args,boolean status){StringBuilder w=new StringBuilder(" WHERE 1=1");
+        if (q.getBooleanValue("adminOnly")) {
+            w.append(" AND json_extract(snapshot,'$.assignee.surface')='ADMIN'");
+        }
         if(q.containsKey("callerIdentity")){
             JSONObject identity=q.getJSONObject("callerIdentity");
             for(String field:Arrays.asList("instanceId","ownerId","surface","agentId","groupId","teamId","teamMemberId")){
@@ -231,7 +391,7 @@ public final class TaskService implements AutoCloseable {
         if(q.getBooleanValue("claimableOnly"))w.append(" AND status='START' AND json_extract(snapshot,'$.dispatchMode')='OPEN' AND json_extract(snapshot,'$.assignee') IS NULL");
         if(status&&q.containsKey("statuses")){
             if(q.containsKey("status")||q.containsKey("includeTerminal"))throw invalid("statuses cannot be combined with status or includeTerminal");
-            JSONArray values=q.getJSONArray("statuses");if(values==null||values.isEmpty()||values.size()>5)throw invalid("Invalid statuses");
+            JSONArray values=q.getJSONArray("statuses");if(values==null||values.isEmpty()||values.size()>STATUSES.size())throw invalid("Invalid statuses");
             w.append(" AND status IN (");for(int i=0;i<values.size();i++){if(!STATUSES.contains(values.getString(i)))throw invalid("Unknown status");if(i>0)w.append(',');w.append('?');args.add(values.getString(i));}w.append(')');
         }else if(status&&q.containsKey("includeTerminal")&&!q.getBooleanValue("includeTerminal"))w.append(" AND status NOT IN ('COMPLETED','CANCELLED')");
         String text=q.getString("q");if(text!=null&&!text.isEmpty()){w.append(" AND (instr(lower(json_extract(snapshot,'$.name')),lower(?))>0 OR instr(lower(id),lower(?))>0)");args.add(text);args.add(text);}
@@ -315,6 +475,16 @@ public final class TaskService implements AutoCloseable {
     private static TaskException conflict(String code,JSONObject t){JSONObject d=new JSONObject();d.put("currentRevision",t.get("revision"));d.put("currentContentVersion",t.get("contentVersion"));d.put("currentStatus",t.get("status"));return new TaskException(code,"Read the latest task before retrying",409,d);}
     private static TaskException transitionConflict(JSONObject t){JSONObject d=new JSONObject();d.put("currentRevision",t.get("revision"));d.put("currentContentVersion",t.get("contentVersion"));d.put("currentStatus",t.get("status"));d.put("allowedTransitions",allowedTransitions(t,true));d.put("agentAllowedTransitions",allowedTransitions(t,false));return new TaskException("INVALID_TRANSITION","Invalid task status transition",400,d);}
     private static JSONArray allowedTransitions(JSONObject task,boolean includeHumanReopen) {
+        if (isAdmin(task)) {
+            JSONArray result = new JSONArray();
+            if (includeHumanReopen) {
+                if (PENDING_CONFIRMATION.equals(task.getString("status"))) {
+                    result.add("COMPLETED");
+                    result.add("CANCELLED");
+                } else if (terminal(task.getString("status"))) result.add(PENDING_CONFIRMATION);
+            }
+            return result;
+        }
         if("OPEN".equals(task.getString("dispatchMode"))&&task.getJSONObject("assignee")==null) {
             JSONArray result=new JSONArray();String status=task.getString("status");
             if("START".equals(status)){result.add("CANCELLED");result.add("SUSPENDED");}
@@ -332,5 +502,5 @@ public final class TaskService implements AutoCloseable {
     private static int number(JSONObject object,String key,int fallback,int min,int max){Object v=object.get(key);if(v==null||"".equals(v))return fallback;try{int n=Integer.parseInt(v.toString());if(n<min||n>max)throw invalid("Invalid "+key);return n;}catch(NumberFormatException e){throw invalid("Invalid "+key);}}
     private static void fields(JSONObject r,String... allowed){if(r==null)throw invalid("Object body required");Set<String> names=new HashSet<>(Arrays.asList(allowed));for(String name:r.keySet())if(!names.contains(name))throw invalid("Unknown field: "+name);}
     private static TaskException invalid(String message){return new TaskException("INVALID_ARGUMENT",message,400);}
-    @Override public void close(){repository.close();}
+    @Override public void close(){notifications.close();repository.close();}
 }

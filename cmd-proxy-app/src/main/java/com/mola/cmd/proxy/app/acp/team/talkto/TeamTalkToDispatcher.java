@@ -318,7 +318,8 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
                 }
 
                 if (target.getState() == TeamMemberState.BUSY
-                        || targetClient.getState() == AbstractAcpClient.State.BUSY) {
+                        || targetClient.getState() == AbstractAcpClient.State.BUSY
+                        || targetClient.isContextHandoffInProgress()) {
                     LinkedBlockingQueue<QueuedMessage> inbox = inboxes.computeIfAbsent(
                             target.getTeamMemberId(),
                             ignored -> new LinkedBlockingQueue<>(INBOX_CAPACITY));
@@ -337,7 +338,7 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
                                 + " 当前正忙，消息已放入其 Team inbox（第 "
                                 + position + "/" + INBOX_CAPACITY
                                 + " 条，30 分钟内有效）。对方空闲后会自动收到。"
-                                + queuedInterruptResult(interrupted);
+                                + queuedInterruptResult(targetClient, interrupted);
                     }
                     recentMessages.remove(dedupKey, now);
                     circuitBreaker.rollback(circuit, sender.getTeamMemberId(), targetMemberId);
@@ -429,7 +430,8 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
                 return InboundDeliveryResult.direct();
             }
             if (target.getState() != TeamMemberState.BUSY
-                    && targetClient.getState() != AbstractAcpClient.State.BUSY) {
+                    && targetClient.getState() != AbstractAcpClient.State.BUSY
+                    && !targetClient.isContextHandoffInProgress()) {
                 return InboundDeliveryResult.rejected("Team member not busy or ready");
             }
             long now = clock.getAsLong();

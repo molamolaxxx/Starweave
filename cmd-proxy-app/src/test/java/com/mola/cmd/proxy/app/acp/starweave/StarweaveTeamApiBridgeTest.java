@@ -243,6 +243,18 @@ public class StarweaveTeamApiBridgeTest {
             assertEquals(1, StarweaveTeamApiBridge.events(
                     0L, "team-mixed", "member-remote").size());
 
+            JSONObject initial = StarweaveTeamApiBridge.awaitEventBatch(
+                    0L, "team-mixed", "member-remote", null, 0L);
+            assertFalse(initial.getBooleanValue("resyncRequired"));
+            long cursor = initial.getJSONArray("events").getJSONObject(0).getLongValue("eventSeq");
+            JSONObject resumed = StarweaveTeamApiBridge.awaitEventBatch(
+                    cursor, "team-mixed", "member-remote", null, 0L);
+            assertFalse(resumed.getBooleanValue("resyncRequired"));
+            assertTrue(resumed.getJSONArray("events").isEmpty());
+            assertTrue(StarweaveTeamApiBridge.awaitEventBatch(
+                    cursor, "team-mixed", "member-remote", "previous-runtime", 0L)
+                    .getBooleanValue("resyncRequired"));
+
             wrapper.put("ownerChatterId", "starweave-forged");
             try {
                 StarweaveTeamApiBridge.acceptGatewayEvent(

@@ -25,6 +25,15 @@ test('native pause closes streams and duplicate resume signals share one recover
  assert.equal(calls.filter(x=>x==='metadata').length,1);assert.equal(calls.filter(x=>x==='history').length,1);
  assert.deepEqual(calls.slice(-3),['metadata','history','connect']);
 });
+test('online lets a reconnecting EventSource resume from its cursor',()=>{
+ const {c,handlers,timers}=harness();
+ c.teamSession.stream={readyState:0};
+ handlers.online();
+ assert.equal(timers.size,0);
+ c.chatRecoveryNeeded=true;
+ handlers.online();
+ assert.equal(timers.size,1);
+});
 test('hidden pages do not reconnect or request history',async()=>{
  const {c,calls,handlers}=harness();c.document.hidden=true;handlers.visibilitychange();
  await c.recoverVisibleChats();assert.deepEqual(calls,['close']);assert.equal(c.chatRecoveryNeeded,true);

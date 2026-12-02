@@ -1,5 +1,5 @@
 /* 注册配置独立保存，业务请求仍通过 api() 跟随当前环境。 */
-var registryState={serverEnabled:false,clientEnabled:false,tunnelPort:10530},registryBusy=false,registryLoadToken=0,registryDraftVersion=null;
+var registryState={serverEnabled:false,clientEnabled:false,tunnelPort:10530},registryBusy=false,registryLoadToken=0,registryDraftVersion=null,registryLoadedDraft=null;
 function registryStatusLabel(status){return {STOPPED:'未启用',STARTING:'启动中',RUNNING:'运行中',UNREGISTERED:'未注册',CONNECTING:'连接中',REGISTERED:'已注册',ERROR:'连接异常'}[status]||'状态更新中'}
 function registryFriendlyError(error,status){
 var message=typeof error==='string'?error:error&&error.message;
@@ -32,12 +32,19 @@ control.setAttribute('aria-disabled',String(registryBusy||(action[0]==='registry
 });
 }
 function registryActionAvailable(){if(registryBusy){showSnackbar('正在处理上一次操作，请稍候');return false}return true}
-async function loadRegistrySettings(fill){
+function registryDraftFields(){
+return JSON.stringify(['registryCenterUrl','registryDisplayName','registryAccessPassword','registryTunnelPort'].map(function(id){return document.getElementById(id).value}));
+}
+async function loadRegistrySettings(fill,preserveDraft){
 var token=++registryLoadToken,environment=(curInstance&&curInstance.instanceId)||'';
+var loadedFields=preserveDraft?(registryLoadedDraft&&registryLoadedDraft.environment===environment?registryLoadedDraft.fields:registryDraftFields()):null;
 try{var next=await registryRequest();
 if(token!==registryLoadToken||environment!==((curInstance&&curInstance.instanceId)||''))return;
 registryState=next;
-if(fill){registryDraftVersion=next.configVersion;document.getElementById('registryCenterUrl').value=next.centerUrl||'';document.getElementById('registryDisplayName').value=next.displayName||'';document.getElementById('registryAccessPassword').value='';document.getElementById('registryAccessPassword').placeholder=next.accessPasswordSet?'已设置，输入新密码可修改':'未设置（可选）';document.getElementById('registryTunnelPort').value=next.tunnelPort||10530;document.getElementById('registryServerEnabled').checked=!!next.serverEnabled}
+if(fill&&(!preserveDraft||(!registryBusy&&loadedFields===registryDraftFields()))){
+registryDraftVersion=next.configVersion;document.getElementById('registryCenterUrl').value=next.centerUrl||'';document.getElementById('registryDisplayName').value=next.displayName||'';document.getElementById('registryAccessPassword').value='';document.getElementById('registryAccessPassword').placeholder=next.accessPasswordSet?'已设置，输入新密码可修改':'未设置（可选）';document.getElementById('registryTunnelPort').value=next.tunnelPort||10530;document.getElementById('registryServerEnabled').checked=!!next.serverEnabled;
+registryLoadedDraft={environment:environment,fields:registryDraftFields()};
+}
 renderRegistryStatus();
 }catch(e){if(fill&&token===registryLoadToken&&environment===((curInstance&&curInstance.instanceId)||'')){registryState.clientError='设置加载失败，请检查网络后重新打开此页面';renderRegistryStatus();showSnackbar(registryState.clientError)}}
 }
@@ -125,7 +132,7 @@ prompt.busy=true;document.getElementById('registryAccessSubmit').textContent='�
 try{var response=await registryAccessRequest(prompt.id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:password})}),result=await response.json();
 if(registryAccessPrompt!==prompt)return;
 if(!response.ok){document.getElementById('registryAccessError').textContent=registryFriendlyError(result.error);return}
-showSnackbar('验证成功，此浏览器 7 天内无需重复输入密码');finishRegistryAccess(true);
+showSnackbar('验证成功，此浏览器 7 天内无需重复输入密码');finishRegistryAccess(true);window.dispatchEvent(new Event('starweave:environment-authorized'));
 }catch(e){if(registryAccessPrompt===prompt)document.getElementById('registryAccessError').textContent=registryFriendlyError(e)}
 finally{prompt.busy=false;document.getElementById('registryAccessSubmit').textContent='验证并进入'}
 }

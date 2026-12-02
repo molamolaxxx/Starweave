@@ -7,7 +7,7 @@ const path = require('node:path');
 const script = fs.readFileSync(path.join(__dirname, '../www/app.js'), 'utf8');
 const controls = fs.readFileSync(path.join(__dirname, '../www/page-controls.js'), 'utf8');
 
-function harness(saved) {
+function harness(saved, platformId) {
   const handlers = {}, calls = [], stored = new Map(saved ? [['starweave.serverUrl', saved]] : []);
   const elements = Object.fromEntries(['serverUrl', 'connectButton', 'status', 'connectionForm'].map(id => [id, {
     value: '', disabled: true, hidden: true, textContent: '', addEventListener: (name, fn) => handlers[id + ':' + name] = fn
@@ -18,10 +18,10 @@ function harness(saved) {
   }, localStorage: {getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value)},
   navigator: {app: {exitApp: () => calls.push('exitApp')}},
   setTimeout: fn => {timers.set(++timerId, fn); return timerId;}, clearTimeout: id => timers.delete(id),
-  cordova: {exec: (...args) => calls.push({nativeArgs: args}), InAppBrowser: {open: (url, target, options) => {
+  cordova: {platformId, exec: (...args) => calls.push({nativeArgs: args}), InAppBrowser: {open: (url, target, options) => {
     const listeners = {};
     const view = {url, target, options, listeners, shown: false, closed: false,
-      scripts: [], executeScript: (details, callback) => {view.scripts.push(details.code); callback([view.pageOrigin || new URL(view.url).origin]);},
+      scripts: [], executeScript: (details, callback) => {view.scripts.push(details.code); if (callback) callback([details.code.includes("window.openTaskNotification") ? true : (view.pageOrigin || new URL(view.url).origin)]);},
       addEventListener: (name, fn) => listeners[name] = fn,
       show: () => view.shown = true,
       close: () => {view.closed = true; listeners.exit();}
@@ -161,4 +161,31 @@ test('native save dispatch checks current origin and returns completion only to 
   native[0]({cancelled:true});assert.match(view.scripts.at(-1),/starweaveCompleteSave/);assert.match(view.scripts.at(-1),/save-1/);
   const before=h.calls.length;view.pageOrigin='https://untrusted.example';view.listeners.message({data:message});assert.equal(h.calls.length,before);
   view.pageOrigin='https://center.example';view.close();const scripts=view.scripts.length;native[1]('late failure');assert.equal(view.scripts.length,scripts);
+});
+
+test('Android task notification taps wait for the configured WebView and preserve the target environment', () => {
+  const server = 'https://center.example/';
+  const h = harness(server, 'android');
+  h.ready();
+  const listener = h.calls[0].nativeArgs;
+  const view = h.calls[1];
+  assert.equal(listener[2], 'StarweaveTaskNotifications');
+  assert.equal(listener[3], 'listen');
+  listener[0]({server: 'https://other.example/', instanceId: 'wrong', taskId: 'wrong'});
+  listener[0]({server, instanceId: 'env-two', taskId: 'task-one'});
+  assert.equal(view.scripts.length, 0);
+  view.listeners.loadstop({url: view.url});
+  assert.match(view.scripts.at(-1), /window.openTaskNotification/);
+  assert.match(view.scripts.at(-1), /"env-two",task="task-one"/);
+  assert.equal(h.context.pendingTaskNotification, null);
+
+  const data = {type: 'starweave-task-notification', action: 'show',
+    payload: {instanceId: 'env-two', taskId: 'task-one', eventId: 'event-one'}};
+  view.pageOrigin = 'https://other.example';
+  view.listeners.message({data});
+  assert.equal(h.calls.length, 2);
+  view.pageOrigin = 'https://center.example';
+  view.listeners.message({data});
+  assert.equal(h.calls[2].nativeArgs[3], 'show');
+  assert.equal(h.calls[2].nativeArgs[4][1], server);
 });

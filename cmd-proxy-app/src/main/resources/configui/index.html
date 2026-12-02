@@ -40,19 +40,20 @@
 <button class="nav-item" data-page="schedules" onclick="switchPage('schedules')"><span class="material-icons">schedule</span>定时任务<span class="nav-count" id="scheduleCount">0</span></button>
 <button class="nav-item" data-page="observations" onclick="switchPage('observations')"><span class="material-icons">radar</span>观测台<span class="nav-count" id="observationCount">0</span></button>
 <button class="nav-item" data-page="channels" onclick="switchPage('channels')"><span class="material-icons">device_hub</span>消息渠道<span class="nav-count" id="channelCount">0</span></button>
-<button class="nav-item" data-page="mcp-auth" onclick="switchPage('mcp-auth')"><span class="material-icons">verified_user</span>工具权限<span class="nav-count" id="mcpServerCount">0</span></button>
+<button class="nav-item" data-page="mcp-auth" onclick="switchPage('mcp-auth')"><span class="material-icons">verified_user</span>工具权限<span class="nav-count" id="mcpServerCount">…</span></button>
 <button class="nav-item" data-page="basic" onclick="switchPage('basic')"><span class="material-icons">settings</span>系统设置</button>
 </aside>
 <main class="content">
 <section class="page-section" id="page-basic">
 <div class="page-heading"><div><h2>系统设置</h2><p>管理 Starweave 的访问入口、网络代理和接入用户。</p></div></div>
 <div class="card"><div class="card-header"><h2>管理页面</h2></div><div class="card-body">
-<div class="field-group"><label>管理页面端口</label><input type="number" id="cfgPort" min="1" max="65535" placeholder="10528"></div>
-<div class="field-group"><label>HTTP 工作线程数</label><input type="number" id="cfgHttpThreadPoolSize" min="1" max="1024" step="1" placeholder="32"><div class="toggle-desc">默认 32，保存后重启服务生效</div></div>
-<div class="toggle-row"><div><div class="toggle-label">启用管理页面</div><div class="toggle-desc">关闭后，下次启动将无法访问 Starweave 管理页面</div></div><label class="switch"><input type="checkbox" id="cfgEnabled"><span class="slider"></span></label></div>
+<div class="field-group"><label>管理页面端口</label><input type="number" id="cfgPort" min="1" max="65535" placeholder="10528" oninput="markDirty()"></div>
+<div class="field-group"><label>HTTP 工作线程数</label><input type="number" id="cfgHttpThreadPoolSize" min="1" max="1024" step="1" placeholder="32" oninput="markDirty()"><div class="toggle-desc">默认 32，保存后重启服务生效</div></div>
+<div class="toggle-row"><div><div class="toggle-label">启用管理页面</div><div class="toggle-desc">关闭后，下次启动将无法访问 Starweave 管理页面</div></div><label class="switch"><input type="checkbox" id="cfgEnabled" onchange="markDirty()"><span class="slider"></span></label></div>
 <div class="field-group"><label for="registryAccessPassword">本机密码</label><div class="field-row"><input id="registryAccessPassword" type="password" maxlength="128" autocomplete="new-password" placeholder="未设置（可选）"><button type="button" class="btn btn-secondary btn-sm" id="registryPasswordSave" onclick="configureRegistryPassword(false)" title="保存本机密码" aria-label="保存本机密码"><span class="material-icons">check</span></button><button type="button" class="btn btn-secondary btn-sm" id="registryPasswordClear" onclick="configureRegistryPassword(true)" title="移除本机密码" aria-label="移除本机密码"><span class="material-icons">lock_open</span></button></div><div class="toggle-desc">设置后，进入此环境（包括本机）需要验证密码；此浏览器验证后 7 天内免重复输入。</div></div>
 <div class="toggle-row"><div><div class="toggle-label">全局网络代理</div><div class="toggle-desc">统一控制所有智能体的网络代理，仅对已填写代理地址的智能体生效</div></div><label class="switch"><input type="checkbox" id="globalProxy" onchange="runButtonAction(this,'正在应用网络代理…',applyGlobalProxy)"><span class="slider"></span></label></div>
 <div class="toggle-row agent-message-setting"><div><label class="toggle-label" for="cfgTalkToBusyMode">忙碌时收到 Agent 来信</label><div class="toggle-desc">决定其他 Agent 来信的处理时机：等待当前轮次结束，或打断当前轮次后处理。</div></div><select id="cfgTalkToBusyMode" onchange="markDirty()"><option value="QUEUE">排队</option><option value="INTERRUPT">打断</option></select></div>
+<div class="toggle-row"><div><label class="toggle-label" for="cfgWeComProgressEnabled">企微进度气泡</label><div class="toggle-desc">在企微中显示原生思考动画，回复沿用同一个气泡。切换后立即生效。</div></div><label class="switch"><input type="checkbox" id="cfgWeComProgressEnabled" checked onchange="saveWeComProgressSetting(this)"><span class="slider"></span></label></div>
 </div></div>
 <div class="card"><div class="card-header"><h2>注册中心服务器</h2><span class="toggle-desc" id="registryClientStatus"></span></div><div class="card-body">
 <div class="field-group"><label>中心地址</label><div class="field-row"><input id="registryCenterUrl" placeholder="192.168.1.10:10528" autocomplete="off"><button type="button" class="btn btn-secondary btn-sm" id="registryRegister" onclick="registerEnvironment()" title="注册当前环境" aria-label="注册当前环境"><span class="material-icons">cloud_upload</span></button><button type="button" class="btn btn-secondary btn-sm" id="registryCancel" onclick="unregisterEnvironment()" title="取消注册" aria-label="取消注册"><span class="material-icons">link_off</span></button></div></div>
@@ -91,7 +92,7 @@
 <div id="starTeamList" class="structured-grid"></div>
 </section>
 <section class="page-section" id="page-tasks">
-<div class="task-page-actions"><button class="btn btn-secondary" onclick="loadTasks(true)" title="刷新待办任务状态"><span class="material-icons">refresh</span>刷新</button><button class="btn btn-primary" onclick="openTaskCreate()"><span class="material-icons">add_task</span>创建待办任务</button></div>
+<div class="task-page-actions"><button type="button" class="btn btn-secondary" id="taskNotificationEnable" title="开启待办提醒" aria-label="开启待办提醒" hidden onclick="runButtonAction(this,'开启中…',enableTaskNotifications)"><span class="material-icons">notifications</span><span class="task-notification-label">开启待办提醒</span></button><button class="btn btn-secondary" onclick="loadTasks(true)" title="刷新待办任务状态"><span class="material-icons">refresh</span>刷新</button><button class="btn btn-primary" onclick="openTaskCreate()"><span class="material-icons">add_task</span>创建待办任务</button></div>
 <div class="task-stats" id="taskStats" aria-label="待办任务状态统计"></div>
 <div class="toolbar task-toolbar">
 <div class="task-filter-primary">
@@ -122,11 +123,28 @@
 <div class="card observation-card"><div class="card-body"><div class="observation-head"><span>名称</span><span>所属智能体</span><span>观测频率</span><span>状态</span><span>最近观测</span><span>下次观测</span><span>操作</span></div><div id="observationList"></div><div id="observationPagination"></div></div></div>
 </section>
 <section class="page-section" id="page-mcp-auth">
-<div class="page-heading"><div><h2>工具权限</h2><p>管理各个工具服务允许哪些用户访问；权限更改保存后立即生效。</p></div><div class="page-actions"><button class="btn btn-secondary" onclick="loadMcpAuth()"><span class="material-icons">refresh</span>刷新</button></div></div>
+<div class="page-heading"><h2>工具权限</h2><div class="page-actions"><button class="btn btn-secondary" onclick="loadMcpAuth(this)"><span class="material-icons">refresh</span>刷新</button></div></div>
 <div id="mcpAuthList"></div>
-<datalist id="wecomPrincipalOptions"></datalist>
 </section>
 </main>
+</div>
+<div class="dialog-overlay" id="mcpToolDialog" onkeydown="handleMcpToolPickerKey(event)">
+<div class="dialog mcp-tool-dialog" role="dialog" aria-modal="true" aria-labelledby="mcpToolTitle">
+<div class="dialog-title" id="mcpToolTitle" tabindex="-1">需要鉴权的工具</div>
+<div class="dialog-body">
+<div class="mcp-tool-filters">
+<div class="search-box"><span class="material-icons" aria-hidden="true">search</span><input type="search" id="mcpToolSearch" aria-label="搜索工具" placeholder="搜索工具" autocomplete="off" oninput="renderMcpToolPicker(true)"></div>
+<select id="mcpToolFilter" aria-label="筛选工具" onchange="renderMcpToolPicker(true)"><option value="all">全部工具</option><option value="selected">仅看已选</option></select>
+</div>
+<div class="mcp-tool-status">
+<label><input type="checkbox" id="mcpToolBulk" onchange="changeMcpToolResults(this.checked)">全选结果</label>
+<span id="mcpToolSelectionCount" class="toggle-desc" aria-live="polite"></span>
+</div>
+<div id="mcpToolList" class="mcp-auth-tools" role="group" aria-label="工具列表"></div>
+<div id="mcpToolError" class="mcp-auth-error" role="status"></div>
+</div>
+<div class="dialog-actions"><button class="btn btn-secondary" type="button" onclick="finishMcpToolPicker(false)">取消</button><button class="btn btn-primary" id="mcpToolConfirm" type="button" onclick="finishMcpToolPicker(true)">确定</button></div>
+</div>
 </div>
 <button class="btn-fab" onclick="openRobotDialog(-1)" title="添加智能体"><span class="material-icons">add</span></button>
 
@@ -219,6 +237,12 @@
 <div class="file-link-body" id="fileLinkPreviewBody"><div class="file-link-loading" id="fileLinkPreviewLoading" role="status" aria-live="polite"><div class="file-link-skeleton" aria-hidden="true"></div></div><div class="file-link-source" id="fileLinkPreviewSource" hidden><div class="file-link-code-layout"><pre class="file-link-gutter" id="fileLinkPreviewGutter" aria-hidden="true"></pre><pre class="file-link-code"><code id="fileLinkPreviewCode"></code></pre><div class="file-link-focus" id="fileLinkPreviewFocus" aria-hidden="true"></div></div></div><div class="file-link-image" id="fileLinkPreviewImage" hidden></div><div class="file-link-markdown" id="fileLinkPreviewMarkdown" hidden></div><iframe class="file-link-preview" id="fileLinkPreviewFrame" title="文件预览内容" sandbox="" referrerpolicy="no-referrer" hidden></iframe></div>
 </div></div>
 
+<div class="dialog-overlay" id="continuationHistoryDialog"><div class="dialog resource-dialog" role="dialog" aria-modal="true" aria-labelledby="continuationHistoryTitle">
+<div class="robot-dialog-header"><div class="dialog-title" id="continuationHistoryTitle">上一会话</div><button type="button" class="dialog-close" onclick="closeDialog('continuationHistoryDialog')" aria-label="关闭"><span class="material-icons">close</span></button></div>
+<div class="dialog-body" id="continuationHistoryBody" aria-live="polite"></div>
+<div class="dialog-actions"><button type="button" class="btn btn-secondary" id="continuationHistoryMore" hidden onclick="runButtonAction(this,'加载中…',loadContinuationHistory)">加载更早的消息</button><button type="button" class="btn btn-primary" onclick="closeDialog('continuationHistoryDialog')">关闭</button></div>
+</div></div>
+
 <div class="dialog-overlay" id="starRestoreDialog"><div class="dialog" style="max-width:560px">
 <div class="dialog-title">恢复会话</div><div class="dialog-body"><div class="toggle-desc" style="margin-bottom:12px">选择要恢复的历史会话。恢复后，当前消息区会切换到所选 session。</div><div class="session-history-list" id="starRestoreList"></div></div><div class="dialog-actions"><button class="btn btn-secondary" onclick="closeDialog('starRestoreDialog')">取消</button><button class="btn btn-primary" id="starRestoreConfirm" onclick="restoreStarweaveSession()" disabled><span class="material-icons">history</span>恢复</button></div>
 </div></div>
@@ -257,15 +281,19 @@
 <div id="taskConflict" class="task-conflict" role="alert"></div>
 <div id="taskDraftWarning" class="task-draft-warning task-edit-only">正文有未保存的更改；发布评论不会保存正文。</div>
 <div class="field-group"><label>待办任务名称</label><div class="task-name-lock"><input id="taskName" maxlength="200" placeholder="输入待办任务名称"><span class="material-icons task-edit-only" title="创建后不可修改">lock</span></div></div>
+<dl id="taskSessions" class="task-sessions" hidden>
+<dt>来源会话</dt><dd id="taskSourceSession"></dd>
+<dt>目标会话</dt><dd id="taskTargetSession"></dd>
+</dl>
 <div class="field-group"><label>待办任务正文（Markdown）</label><div class="task-editor"><div class="task-editor-toolbar" onmousedown="if(event.target.closest('button'))event.preventDefault()"><button type="button" onclick="taskEditorWrap('**','**')" title="加粗"><span class="material-icons">format_bold</span></button><button type="button" onclick="taskEditorWrap('_','_')" title="斜体"><span class="material-icons">format_italic</span></button><button type="button" onclick="taskEditorLine('## ')" title="标题"><span class="material-icons">title</span></button><button type="button" onclick="taskEditorLine('- ')" title="列表"><span class="material-icons">format_list_bulleted</span></button><button type="button" onclick="taskEditorWrap('[','](https://)')" title="链接"><span class="material-icons">link</span></button><button type="button" onclick="taskEditorWrap('`','`')" title="行内代码"><span class="material-icons">code</span></button><div class="task-editor-tabs"><button type="button" id="taskSourceToggle" aria-pressed="false" onclick="setTaskEditorMode(taskEditor.editorMode==='source'?'edit':'source')">源码</button></div></div><textarea id="taskContent" placeholder="描述目标、范围、验收标准……" oninput="onTaskDraftChange()"></textarea><div id="taskContentPreview" class="task-editor-preview markdown" contenteditable="true" role="textbox" aria-label="待办任务正文" aria-multiline="true" oninput="onTaskRichInput()" onpaste="pasteTaskRichText(event)"></div></div>
 <input id="taskContentFiles" type="file" multiple hidden onchange="uploadTaskFiles(this.files,'content')"><div class="task-dropzone" id="taskContentDrop" onclick="document.getElementById('taskContentFiles').click()" ondragover="taskDragOver(event)" ondragleave="taskDragLeave(event)" ondrop="taskDropFiles(event,'content')"><span class="material-icons" style="font-size:18px;vertical-align:-4px">attach_file</span>拖拽或选择正文附件（单个不超过 20 MiB，每次最多 10 个）</div><div class="task-attachments" id="taskContentAttachments"></div></div>
 
 </main>
 <aside class="task-dialog-side" id="taskActivityPane">
-<div class="task-create-only"><div class="section-title" style="margin-top:0">执行配置</div><div class="task-target-panel"><div class="task-target-fields"><div class="field-group" style="margin:0"><label>目标类型</label><select id="taskTargetType" onchange="renderTaskTargetFields()"><option value="OPEN">发布待认领待办任务</option><option value="AGENT">指定智能体</option><option value="TEAM">指定团队</option></select></div><div class="field-group" style="margin:0"><label id="taskTargetLabel">智能体</label><select id="taskTargetRef" onchange="renderTaskTargetFields()"></select></div><div class="field-group task-target-member" id="taskTeamModeField" style="margin:0"><label>成员分配</label><select id="taskTeamMode" onchange="renderTaskTargetFields()"><option value="FIXED">固定成员</option><option value="RANDOM">随机选择一次并固定</option><option value="AFFINITY">待办任务亲和</option></select></div><div class="field-group task-target-member" id="taskTeamMemberField" style="margin:0"><label>固定成员</label><select id="taskTeamMember"></select></div></div></div></div>
+<div class="task-create-only"><div class="section-title" style="margin-top:0">执行配置</div><div class="task-target-panel"><div class="task-target-fields"><div class="field-group" style="margin:0"><label>目标类型</label><select id="taskTargetType" onchange="renderTaskTargetFields()"><option value="OPEN">发布待认领待办任务</option><option value="AGENT">指定智能体</option><option value="TEAM">指定团队</option><option value="ADMIN">用户（admin）</option></select></div><div class="field-group" style="margin:0"><label id="taskTargetLabel">智能体</label><select id="taskTargetRef" onchange="renderTaskTargetFields()"></select></div><div class="field-group task-target-member" id="taskTeamModeField" style="margin:0"><label>成员分配</label><select id="taskTeamMode" onchange="renderTaskTargetFields()"><option value="FIXED">固定成员</option><option value="RANDOM">随机选择一次并固定</option><option value="AFFINITY">待办任务亲和</option></select></div><div class="field-group task-target-member" id="taskTeamMemberField" style="margin:0"><label>固定成员</label><select id="taskTeamMember"></select></div></div></div></div>
 <div class="task-edit-only"><div class="section-title">评论记录</div><div class="task-comments" id="taskComments"></div><div class="task-comment-compose"><div class="field-group"><label>添加评论</label><textarea id="taskComment" placeholder="记录进展、阻塞、结果或补充说明；支持 Markdown" oninput="updateTaskDraftWarning()"></textarea></div><input id="taskCommentFiles" type="file" multiple hidden onchange="uploadTaskFiles(this.files,'comment')"><div class="task-dropzone" id="taskCommentDrop" onclick="document.getElementById('taskCommentFiles').click()" ondragover="taskDragOver(event)" ondragleave="taskDragLeave(event)" ondrop="taskDropFiles(event,'comment')">添加评论附件</div><div class="task-attachments" id="taskCommentAttachments"></div><button class="btn btn-primary" id="taskCommentSubmit" onclick="submitTaskComment()"><span class="material-icons">add_comment</span>发布评论</button></div></div>
 </aside></div></div>
-<div class="dialog-actions"><button class="btn btn-secondary" onclick="closeTaskDialog()">取消</button><button class="btn btn-primary" id="taskSaveButton" onclick="runButtonAction(this,taskEditor.mode==='assign'?'分配中…':(taskEditor.mode==='create'?'发布中…':'保存中…'),saveTask)"><span class="material-icons">save</span><span id="taskSaveLabel">创建待办任务</span></button></div>
+<div class="dialog-actions"><button class="btn btn-secondary" onclick="closeTaskDialog()">取消</button><button type="button" class="btn btn-primary" id="taskConfirmButton" hidden onclick="runButtonAction(this,'确认中…',confirmAdminTask)"><span class="material-icons">check_circle</span>确认完成</button><button class="btn btn-primary" id="taskSaveButton" onclick="runButtonAction(this,taskEditor.mode==='assign'?'分配中…':(taskEditor.mode==='create'?'发布中…':'保存中…'),saveTask)"><span class="material-icons">save</span><span id="taskSaveLabel">创建待办任务</span></button></div>
 </div></div>
 
 <div class="dialog-overlay" id="taskHistoryDialog"><div class="dialog task-dialog"><div class="robot-dialog-header"><div class="dialog-title">历史版本</div><button class="dialog-close" onclick="closeDialog('taskHistoryDialog')" title="关闭"><span class="material-icons">close</span></button></div><div class="task-dialog-grid"><aside class="task-dialog-side"><div class="task-history" id="taskHistory"></div></aside><main class="task-dialog-main markdown" id="taskHistoryContent">选择一个版本查看</main></div></div></div>
@@ -290,6 +318,7 @@
 <div class="dialog-title" id="registryAccessTitle">验证环境密码</div><form onsubmit="submitRegistryAccessPassword();return false"><div class="dialog-body"><div class="field-group"><label id="registryAccessName" for="registryLoginPassword"></label><input id="registryLoginPassword" type="password" maxlength="128" autocomplete="current-password" required></div><div class="channel-error" id="registryAccessError" role="alert"></div><div class="toggle-desc">验证后，此浏览器 7 天内无需重复输入密码。</div></div><div class="dialog-actions"><button type="button" class="btn btn-secondary" onclick="finishRegistryAccess(false)">取消</button><button type="submit" class="btn btn-primary" id="registryAccessSubmit">验证并进入</button></div></form>
 </div></div>
 <div class="snackbar" id="snackbar"></div>
+<div class="task-notification-toasts" id="taskNotificationToasts" role="status" aria-live="polite"></div>
 
 <div class="dialog-overlay confirm-overlay" id="confirmDialog" role="presentation">
 <div class="dialog confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirmDialogTitle" aria-describedby="confirmDialogMessage">
@@ -327,6 +356,8 @@
 <script src="/assets/js/channels.js"></script>
 <script src="/assets/js/agents.js"></script>
 <script src="/assets/js/tasks.js"></script>
+<script src="/assets/js/task-notification-claims.js"></script>
+<script src="/assets/js/task-notifications.js"></script>
 <script src="/assets/js/schedules.js"></script>
 <script src="/assets/js/observations.js"></script>
 <script src="/assets/js/ui.js"></script>

@@ -38,6 +38,7 @@ public final class StarweaveTeamApiBridge {
     private static final Deque<JSONObject> EVENTS = new ArrayDeque<>();
     private static final java.util.concurrent.atomic.AtomicLong EVENT_SEQUENCE =
             new java.util.concurrent.atomic.AtomicLong();
+    private static String eventStreamEpoch = UUID.randomUUID().toString();
     private static final StarweaveUploadStore UPLOADS = new StarweaveUploadStore();
     private static volatile Runtime runtime;
 
@@ -56,10 +57,15 @@ public final class StarweaveTeamApiBridge {
     }
 
     public static void clear(TeamManager expected) {
-        Runtime current = runtime;
-        if (current != null && current.manager == expected) runtime = null;
-        synchronized (EVENTS) { EVENTS.clear(); }
-        EVENT_SEQUENCE.set(0L);
+        synchronized (EVENTS) {
+            Runtime current = runtime;
+            if (current == null || current.manager != expected) return;
+            runtime = null;
+            EVENTS.clear();
+            EVENT_SEQUENCE.set(0L);
+            eventStreamEpoch = UUID.randomUUID().toString();
+            EVENTS.notifyAll();
+        }
     }
 
     public static JSONObject list() {
@@ -321,12 +327,15 @@ public final class StarweaveTeamApiBridge {
         }
         // A lower replay bound, sampled before history. Overlap is merged by message ID/revision.
         long replayAfter;
+        String streamEpoch;
         synchronized (EVENTS) {
-            replayAfter = EVENTS.isEmpty() ? 0L : EVENTS.getLast().getLongValue("eventSeq");
+            replayAfter = EVENT_SEQUENCE.get();
+            streamEpoch = eventStreamEpoch;
         }
         JSONObject result = executeMember(current, request);
         if ("history".equals(request.getString("action")) && result.getJSONObject("data") != null) {
             result.getJSONObject("data").put("replayAfter", replayAfter);
+            result.getJSONObject("data").put("streamEpoch", streamEpoch);
         }
         return result;
     }
@@ -590,35 +599,36 @@ public final class StarweaveTeamApiBridge {
 
     public static JSONArray events(long afterSeq, String teamId, String teamMemberId) {
         validateEventTarget(teamId, teamMemberId);
-        JSONArray result = new JSONArray();
         synchronized (EVENTS) {
-            for (JSONObject event : EVENTS) {
-                if (event.getLongValue("eventSeq") <= afterSeq) continue;
-                if (teamId != null && !teamId.equals(event.getString("teamId"))) continue;
-                if (teamMemberId != null
-                        && !teamMemberId.equals(event.getString("teamMemberId"))) continue;
-                result.add(new JSONObject(event));
-            }
+            return eventsLocked(afterSeq, teamId, teamMemberId);
         }
-        return result;
     }
 
     /** Waits for the next filtered Team event batch without making ConfigUI poll. */
-    public static JSONArray awaitEvents(long afterSeq, String teamId,
-                                        String teamMemberId, long timeoutMillis) {
+    public static JSONObject awaitEventBatch(long afterSeq, String teamId, String teamMemberId,
+                                             String expectedEpoch, long timeoutMillis) {
         validateEventTarget(teamId, teamMemberId);
         long deadline = System.currentTimeMillis() + Math.max(0L, timeoutMillis);
         synchronized (EVENTS) {
+            String epoch = expectedEpoch == null ? eventStreamEpoch : expectedEpoch;
             while (true) {
-                JSONArray available = eventsLocked(afterSeq, teamId, teamMemberId);
-                if (!available.isEmpty()) return available;
+                long latest = EVENT_SEQUENCE.get();
+                long first = EVENTS.isEmpty() ? latest + 1 : EVENTS.getFirst().getLongValue("eventSeq");
+                boolean resync = !eventStreamEpoch.equals(epoch) || afterSeq < first - 1 || afterSeq > latest;
+                JSONArray available = resync ? new JSONArray() : eventsLocked(afterSeq, teamId, teamMemberId);
+                JSONObject batch = new JSONObject();
+                batch.put("firstAvailableSeq", first);
+                batch.put("latestSeq", latest);
+                batch.put("checkpoint", latest);
+                batch.put("resyncRequired", resync);
+                batch.put("events", available);
                 long remaining = deadline - System.currentTimeMillis();
-                if (remaining <= 0L) return available;
+                if (resync || !available.isEmpty() || remaining <= 0L) return batch;
                 try {
                     EVENTS.wait(remaining);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                    return available;
+                    return batch;
                 }
             }
         }

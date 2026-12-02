@@ -8,6 +8,7 @@ import com.mola.cmd.proxy.app.acp.channel.ChannelTalkToGateway;
 import com.mola.cmd.proxy.app.acp.channel.archive.ChannelMessageArchive;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelBinding;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelConfig;
+import com.mola.cmd.proxy.app.acp.mcpauth.McpAuthManager;
 import org.junit.Test;
 
 import java.nio.file.Files;
@@ -59,6 +60,22 @@ public class WeComChannelArchiveIntegrationTest {
             assertEquals("CHANNEL_INBOUND_DISABLED", detail.getString("resultCode"));
             assertEquals("ignored-1", detail.getString("messageId"));
             assertEquals("张三", detail.getJSONObject("sender").getString("name"));
+
+            config.setInboundEnabled(true);
+            config.setInboundAllowlistEnabled(true);
+            body.addProperty("msgid", "unlisted-2");
+            WeComFrame unlisted = WeComProtocol.parse("{\"cmd\":\"aibot_msg_callback\","
+                    + "\"headers\":{\"req_id\":\"req-2\"},\"body\":" + body + "}");
+            ChannelMessageArchive.Receipt unlistedReceipt = archive.receive(config.getArchiveId(),
+                    config.getId(), unlisted.getRequestId(), body);
+            adapter.processMessage(unlisted, unlistedReceipt.getId());
+            assertEquals("CHANNEL_CONVERSATION_NOT_ALLOWLISTED", archive.detail(config.getArchiveId(),
+                    unlistedReceipt.getId()).getString("resultCode"));
+            JSONObject user = McpAuthManager.getInstance().principalSnapshot().stream()
+                    .map(JSONObject.class::cast)
+                    .filter(item -> "user-1".equals(item.getString("principalId")))
+                    .findFirst().orElseThrow(AssertionError::new);
+            assertEquals("仍然需要记录", user.getString("lastMessagePreview"));
         }
     }
 }

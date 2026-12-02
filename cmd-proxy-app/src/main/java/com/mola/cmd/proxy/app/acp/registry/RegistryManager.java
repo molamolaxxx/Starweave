@@ -127,6 +127,14 @@ public final class RegistryManager implements AutoCloseable {
         result.put("code", "ENVIRONMENT_LOCKED"); result.put("message", result.getString("error"));
         result.put("accepted", false); respond(exchange, 401, result); return false;
     }
+
+    /** Rechecks an already validated streaming request without writing HTTP headers. */
+    public boolean hasCurrentEnvironmentAccess(HttpExchange exchange) {
+        RegistryConfig snapshot = config;
+        return snapshot.accessPasswordHash.isEmpty()
+                || RegistryEnvironmentAccess.expiresAt(snapshot, exchange) > 0;
+    }
+
     public void handleAccess(HttpExchange exchange) throws IOException {
         if (!RegistryEnvironmentAccess.sameOrigin(exchange)) { respond(exchange, 403, error("请从当前管理页面验证环境密码")); return; }
         RegistryConfig snapshot = config;

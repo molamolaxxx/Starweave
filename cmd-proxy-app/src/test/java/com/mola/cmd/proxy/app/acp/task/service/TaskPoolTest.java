@@ -21,6 +21,60 @@ public class TaskPoolTest {
     JSONObject claim(JSONObject task,String key){JSONObject r=obj("{requestId:'"+key+"'}");r.put("taskId",task.getString("id"));r.put("expectedRevision",task.getLong("revision"));r.put("observedContentVersion",task.getLong("contentVersion"));return r;}
     void fails(String code,Runnable action){try{action.run();fail(code);}catch(TaskException e){assertEquals(e.getMessage(),code,e.getCode());}}
     JSONObject state(JSONObject task,String next,String key){JSONObject r=claim(task,key);r.remove("taskId");r.put("status",next);r.put("actorName","Human");return service.updateStatus(task.getString("id"),r).getJSONObject("task");}
+    @Test public void adminAssignmentsNotifyOnceAndAreConfirmedOnlyByTheUser() throws Exception {
+        JSONObject request = obj("{name:'用户审批',assignee_ref:'admin',requestId:'admin-publish'}");
+        JSONObject open = publish("other");
+        try (TaskNotifications.Subscription events = service.notifications().subscribe()) {
+            JSONObject review = service.publish(request, a).getJSONObject("task");
+            String id = review.getString("id");
+            assertEquals("PENDING_CONFIRMATION", review.getString("status"));
+            assertEquals("ADMIN", review.getJSONObject("assignee").getString("surface"));
+            JSONObject first = JSON.parseObject(events.await(0));
+            assertEquals(id, first.getString("taskId"));
+            assertEquals("instance", first.getString("instanceId"));
+            assertEquals(id, service.publish(request, a).getJSONObject("task").getString("id"));
+            assertNull(events.await(0));
+
+            JSONObject assignment = obj("{target:{type:'ADMIN'},expectedRevision:1,requestId:'admin-assign'}");
+            JSONObject assigned = service.assign(open.getString("id"), assignment, Collections.emptyList(), null)
+                    .getJSONObject("task");
+            assertEquals(2, assigned.getLongValue("revision"));
+            JSONObject second = JSON.parseObject(events.await(0));
+            assertEquals(open.getString("id"), second.getString("taskId"));
+            assertNotEquals(first.getString("eventId"), second.getString("eventId"));
+            service.assign(open.getString("id"), assignment, Collections.emptyList(), null);
+            assertNull(events.await(0));
+
+            JSONObject direct = publish("still-open");
+            assertEquals(1, service.list(obj("{claimableOnly:true}")).getLongValue("total"));
+            assertEquals(direct.getString("id"), service.list(obj("{claimableOnly:true}")).getJSONArray("items")
+                    .getJSONObject(0).getString("id"));
+            assertEquals(3, service.list(new JSONObject()).getLongValue("total"));
+            assertEquals(2, service.list(obj("{adminOnly:true}")).getLongValue("total"));
+            assertEquals(2, service.stats(obj("{adminOnly:true}")).getLongValue("PENDING_CONFIRMATION"));
+            assertTrue(service.getRepository().claimOutbox("worker",20,System.currentTimeMillis(),30000).isEmpty());
+
+            JSONObject agent = claim(review, "agent-complete");
+            agent.remove("taskId");
+            agent.put("actorName", "Agent A");
+            agent.put("status", "COMPLETED");
+            fails("ADMIN_CONFIRMATION_REQUIRED", () -> new TaskServiceMcpOperations(service).updateTaskStatus(id, agent));
+            JSONObject completed = state(review, "COMPLETED", "human-complete");
+            assertEquals("COMPLETED", completed.getString("status"));
+            assertEquals(1, service.stats(obj("{adminOnly:true}")).getLongValue("COMPLETED"));
+            assertEquals(1, service.stats(obj("{adminOnly:true}")).getLongValue("PENDING_CONFIRMATION"));
+            JSONObject focused = service.list(obj("{adminOnly:true,pageSize:1,focusId:'"+id+"'}"));
+            assertEquals(2, focused.getIntValue("page"));
+            assertEquals(id, focused.getJSONArray("items").getJSONObject(0).getString("id"));
+            assertNull(events.await(0));
+            assertEquals(1, service.getRepository().claimOutbox("worker",20,System.currentTimeMillis(),30000).size());
+        }
+        try (TaskNotifications.Subscription late = service.notifications().subscribe()) {
+            assertNull(late.await(0));
+            assertEquals(2, service.list(obj("{adminOnly:true}")).getLongValue("total"));
+        }
+    }
+
     @Test public void publishEditSuspendReopenAndRetryNeverAutomaticallyAssign() {
         JSONObject t=publish("p");assertEquals("UNCLAIMED",t.getString("assignmentState"));assertNull(t.getJSONObject("assignee"));
         JSONObject edit=obj("{expectedRevision:1,contentMarkdown:'new',requestId:'edit'}");service.edit(t.getString("id"),edit);

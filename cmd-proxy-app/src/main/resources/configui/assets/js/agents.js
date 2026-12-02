@@ -44,6 +44,7 @@ var featuresTab='<section class="robot-tab-panel" data-robot-panel="features" ro
 '<div class="grid-2" id="dAutoSleepPanel" style="'+(r.autoSleep.enabled?'':'display:none')+'"><div class="field-group"><label>空闲阈值（分钟）</label><input type="number" id="dAutoSleepIdle" min="1" value="'+(r.autoSleep.idleMinutes||30)+'"></div></div>'+
 '<div class="toggle-row"><div><div class="toggle-label">自动开启新会话</div><div style="color:#757575;font-size:12px">同时应用于该智能体的独立会话和团队成员实例</div></div><label class="switch"><input type="checkbox" id="dAutoNewSession"'+(r.autoNewSession.enabled?' checked':'')+' onchange="toggleAutoNewSessionPanel()"><span class="slider"></span></label></div>'+
 '<div class="grid-2" id="dAutoNewSessionPanel" style="'+(r.autoNewSession.enabled?'':'display:none')+'"><div class="field-group"><label>检查间隔（分钟）</label><input type="number" id="dAutoNewSessionCheck" min="1" value="'+(r.autoNewSession.checkIntervalMinutes||360)+'"></div><div class="field-group"><label>空闲阈值（分钟）</label><input type="number" id="dAutoNewSessionIdle" min="1" value="'+(r.autoNewSession.idleMinutes||180)+'"></div></div></section>';
+var continuation=r.contextContinuation||{enabled:false,thresholdPercent:40};
 var memoryTab='<section class="robot-tab-panel" data-robot-panel="memory" role="tabpanel"><div class="robot-tab-intro">管理智能体如何读取、整理和隔离长期记忆。</div><div class="section-title">记忆</div>'+
 '<div class="toggle-row"><div><div class="toggle-label">记忆读取</div></div><label class="switch"><input type="checkbox" id="dMemRead"'+(m.readEnabled!==false?' checked':'')+' onchange="toggleMemPanel()"><span class="slider"></span></label></div>'+
 '<div class="toggle-row"><div><div class="toggle-label">记忆写入</div></div><label class="switch"><input type="checkbox" id="dMemWrite"'+(m.writeEnabled!==false?' checked':'')+' onchange="toggleMemPanel()"><span class="slider"></span></label></div>'+
@@ -60,7 +61,9 @@ var memoryTab='<section class="robot-tab-panel" data-robot-panel="memory" role="
 '<div class="field-group"><label>&nbsp;</label><div class="toggle-row" style="border:none;padding:0"><div><div class="toggle-label">定期整理记忆</div><div class="toggle-desc">由 Dream 任务归纳长期记忆</div></div><label class="switch"><input type="checkbox" id="dMemDream"'+(m.dreamEnabled!==false?' checked':'')+'><span class="slider"></span></label></div></div>'+
 '<div class="field-group"><label>最短整理间隔（小时）</label><input type="number" id="dMemDreamH" min="1" value="'+(m.dreamMinHours||24)+'"></div>'+
 '<div class="field-group"><label>触发整理的最少会话数</label><input type="number" id="dMemDreamS" min="1" value="'+(m.dreamMinSessions||5)+'"></div>'+
-'</div></div></section>';
+'</div></div>'+
+'<div class="toggle-row"><div><div class="toggle-label">上下文延续</div><div class="toggle-desc">达到设定占比后，智能体在本轮结束时生成交接摘要并开启新会话。</div></div><label class="switch"><input type="checkbox" aria-label="上下文延续" id="dContextContinuation"'+(continuation.enabled?' checked':'')+' onchange="toggleContextContinuationPanel(this)"><span class="slider"></span></label></div>'+
+'<div class="field-group" id="dContextContinuationPanel"'+(continuation.enabled?'':' hidden')+'><label for="dContextContinuationThreshold">触发占比（%）</label><input type="number" id="dContextContinuationThreshold" min="1" max="100" step="1" value="'+(Number(continuation.thresholdPercent)||40)+'"></div></section>';
 var relationsTab='<section class="robot-tab-panel" data-robot-panel="relations" role="tabpanel"><div class="robot-tab-intro">设置智能体可以加入的团队、可调用的子智能体，以及能够联系的伙伴。</div><div class="section-title">远程团队授权</div>'+
 '<div class="field-group"><label>允许以下用户远程调用此智能体</label><div class="chip-input-row"><input type="text" id="dTeamSharedOwnerInput" placeholder="输入 Chatter ID 后按回车" onkeydown="handleTeamSharedOwnerKey(event)"><button type="button" class="btn btn-secondary btn-sm" onclick="addTeamSharedOwner()"><span class="material-icons">add</span>添加</button></div><div id="dTeamSharedOwnerList" class="chip-list"></div><div style="color:#757575;font-size:12px;margin-top:8px">授权后，此智能体可被指定用户加入远程团队；移除用户即停止接受新的调用请求。</div></div>'+
 '<div class="section-title">子智能体</div><div id="dSubList"></div><div style="color:#757575;font-size:12px;margin:0 0 10px">可以选择当前智能体，以创建 self-fork。</div><button class="btn btn-secondary btn-sm" onclick="addSubAgent()"><span class="material-icons">add</span>添加子智能体</button>'+
@@ -97,6 +100,7 @@ var tabButton=document.querySelector('[data-robot-tab="'+tab+'"]');if(tabButton)
 switchRobotTab(tab);showSnackbar(message);
 var field=fieldId&&document.getElementById(fieldId);if(field){field.classList.add('field-invalid');field.addEventListener('input',function clearInvalid(){field.classList.remove('field-invalid');if(tabButton)tabButton.classList.remove('has-error');field.removeEventListener('input',clearInvalid)});setTimeout(function(){field.focus()},0)}
 }
+function toggleContextContinuationPanel(input){document.getElementById('dContextContinuationPanel').hidden=!input.checked}
 function toggleMemPanel(){var show=document.getElementById('dMemRead').checked||document.getElementById('dMemWrite').checked;document.getElementById('memPanel').style.display=show?'':'none'}
 function toggleMemExecutionPanel(){var robot=document.getElementById('dMemExecutionMode').value==='robot';document.getElementById('dMemModelPanel').style.display=robot?'none':'';document.getElementById('dMemRobotPanel').style.display=robot?'':'none'}
 function memoryRobotOptions(selected){
@@ -291,6 +295,11 @@ observationEnabled:document.getElementById('dObservation').checked,
 autoSleep:{enabled:document.getElementById("dAutoSleep").checked,idleMinutes:Math.max(1,parseInt(document.getElementById("dAutoSleepIdle").value)||30)},
 autoNewSession:{enabled:document.getElementById('dAutoNewSession').checked,checkIntervalMinutes:Math.max(1,parseInt(document.getElementById('dAutoNewSessionCheck').value)||360),idleMinutes:Math.max(1,parseInt(document.getElementById('dAutoNewSessionIdle').value)||180)}
 });
+var continuationEnabled=document.getElementById('dContextContinuation').checked;
+var continuationThreshold=Number(document.getElementById('dContextContinuationThreshold').value);
+var validContinuationThreshold=Number.isInteger(continuationThreshold)&&continuationThreshold>=1&&continuationThreshold<=100;
+if(continuationEnabled&&!validContinuationThreshold){showRobotValidation('memory','dContextContinuationThreshold','请输入 1 到 100 之间的整数');return}
+robot.contextContinuation={enabled:continuationEnabled,thresholdPercent:validContinuationThreshold?continuationThreshold:40};
 var memReadEnabled=document.getElementById('dMemRead').checked;
 var memWriteEnabled=document.getElementById('dMemWrite').checked;
 if(memReadEnabled||memWriteEnabled){
@@ -454,7 +463,7 @@ if(dirTargetInputId==='dWorkDir'||dirTargetInputId==='dCodexHome'||dirTargetInpu
 }
 function syncDialogScrollLock(){document.body.classList.toggle('dialog-open',!!document.querySelector('.dialog-overlay.show'))}
 function showDialog(id){var dialog=document.getElementById(id);if(dialog){dialog.classList.add('show');syncDialogScrollLock()}}
-function closeDialog(id){if(id==='dirDialog'){dirPickerGeneration++;dirBrowseSequence++;dirPathValid=false;syncDirButtons()}if(id==='robotDialog')resetWorkDirCheck();if(id==='channelDialog')stopChannelKnownTargetsRefresh();var dialog=document.getElementById(id);if(dialog)dialog.classList.remove('show');syncDialogScrollLock()}
+function closeDialog(id){if(id==='dirDialog'){dirPickerGeneration++;dirBrowseSequence++;dirPathValid=false;syncDirButtons()}if(id==='robotDialog')resetWorkDirCheck();if(id==='channelDialog')stopChannelKnownTargetsRefresh();if(id==='mcpToolDialog')mcpToolPicker=null;var dialog=document.getElementById(id);if(dialog)dialog.classList.remove('show');syncDialogScrollLock()}
 
 async function applyGlobalProxy(){
 var toggle=document.getElementById('globalProxy'),enabled=toggle.checked;
@@ -474,6 +483,30 @@ await reloadService((enabled?'已开启 ':'已关闭 ')+affected+' 个智能体�
 }
 
 var configSavePending=false;
+async function saveWeComProgressSetting(toggle){
+var snapshot=config,previous=snapshot.weComProgressEnabled!==false,enabled=toggle.checked;
+if(configSavePending){toggle.checked=previous;showSnackbar('配置正在保存，请稍后再试');return}
+return runButtonAction(toggle,'保存中…',async function(){
+    configSavePending=true;
+    configEditRevision++;
+    try{
+        var response=await api('/api/config',{method:'PATCH',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({_configVersion:snapshot._configVersion,weComProgressEnabled:enabled})});
+        if(response.configConflictHandled)return;
+        var result=await response.json();
+        if(!response.ok||!result.ok)throw new Error(result.error||result.message||'请求失败');
+        snapshot._configVersion=result._configVersion;
+        snapshot.weComProgressEnabled=enabled;
+    }catch(error){
+        showSnackbar('保存企微进度气泡设置失败：'+error.message);
+    }finally{
+        configSavePending=false;
+        configEditRevision++;
+        if(config===snapshot)toggle.checked=snapshot.weComProgressEnabled!==false;
+    }
+});
+}
+
 async function saveConfig(silent){
 if(configSavePending){showSnackbar('配置正在保存，请稍后再试');return false}
 var httpThreadPoolSize=Number(document.getElementById('cfgHttpThreadPoolSize').value);
@@ -483,9 +516,10 @@ config.talkTo=Object.assign({},config.talkTo,{busyMode:document.getElementById('
 delete config.autoNewSession;
 delete config.globalProxyEnabled;
 configSavePending=true;
+var editRevision=++configEditRevision;
 try{var r=await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(config)});
 if(r.configConflictHandled)return false;
-var d=await r.json();if(d.ok){if(d._configVersion)config._configVersion=d._configVersion;if(d.embeddedPiStates)(config.robots||[]).forEach(function(robot){var state=d.embeddedPiStates[robot.name];if(state&&robot.embeddedPi){robot.embeddedPi.stateId=state.stateId;robot.embeddedPi.apiKey=state.apiKey;delete robot._piCopyFromStateId}});clearDirty();if(!silent)showSnackbar('配置已保存')}else{showSnackbar('保存失败'+(d.error?':'+d.error:''));return false}}
+var d=await r.json();if(d.ok){if(d._configVersion)config._configVersion=d._configVersion;if(d.embeddedPiStates)(config.robots||[]).forEach(function(robot){var state=d.embeddedPiStates[robot.name];if(state&&robot.embeddedPi){robot.embeddedPi.stateId=state.stateId;robot.embeddedPi.apiKey=state.apiKey;delete robot._piCopyFromStateId}});if(editRevision===configEditRevision)clearDirty();if(!silent)showSnackbar('配置已保存')}else{showSnackbar('保存失败'+(d.error?':'+d.error:''));return false}}
 catch(e){showSnackbar('保存失败:'+e.message);return false}
 finally{configSavePending=false}
 return true;
@@ -525,8 +559,8 @@ catch(e){showSnackbar('应用失败:'+e.message)}
 finally{if(btn){btn.disabled=false;btn.innerHTML='<span class="material-icons">refresh</span>'}}
 }
 
-function taskStatusLabel(status){return {START:'未开始',IN_PROGRESS:'进行中',COMPLETED:'已完成',CANCELLED:'已取消',SUSPENDED:'已挂起'}[status]||status||'未知'}
-function taskStatusIcon(status){return {START:'radio_button_unchecked',IN_PROGRESS:'pending',COMPLETED:'check_circle',CANCELLED:'cancel',SUSPENDED:'pause_circle'}[status]||'help_outline'}
+function taskStatusLabel(status){return {START:'未开始',IN_PROGRESS:'进行中',PENDING_CONFIRMATION:'待用户确认',COMPLETED:'已完成',CANCELLED:'已取消',SUSPENDED:'已挂起'}[status]||status||'未知'}
+function taskStatusIcon(status){return {START:'radio_button_unchecked',IN_PROGRESS:'pending',PENDING_CONFIRMATION:'person_pin',COMPLETED:'check_circle',CANCELLED:'cancel',SUSPENDED:'pause_circle'}[status]||'help_outline'}
 function taskClass(value){return normalized(value).replace(/_/g,'-')}
 function taskDate(value){if(!value)return '—';var date=new Date(value);if(isNaN(date.getTime()))return String(value);return date.toLocaleString('zh-CN',{hour12:false})}
 function taskRequestId(){return 'task-ui-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,10)}

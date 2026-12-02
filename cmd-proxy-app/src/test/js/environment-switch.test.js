@@ -15,6 +15,7 @@ function harness(extra = {}) {
         curInstance:{instanceId:'a',displayName:'A'},instances:[{instanceId:'a',displayName:'A'},{instanceId:'b',displayName:'B'},{instanceId:'c',displayName:'C'}],
         config:{robots:[{name:'old'}]},dirty:false,activePage:'acp',location:{hash:'instance=a'},
         channelRuntime:{},teamSharingRuntime:{},channelBindingTargets:{},mcpAuthRuntime:{},starSessions:{},starTeams:{},teamSession:{},taskState:{},taskEditor:{},
+        newTaskState:()=>({}),currentPort:()=>10528,
         scheduleState:{},channelMessages:{},resourceDream:{},fileLinkPreview:{request:0},observationState:{},
         resetObservationState(){context.observationState={};},resetObservationTokens(){},
         envName:i=>i.displayName,showSnackbar:m=>messages.push(m),setEnvMenuOpen(){},renderEnvTabs(){context.syncEnvironmentGate();},
@@ -219,7 +220,7 @@ test('team history, context and session-list POST queries do not lock the enviro
 
 function loadingHarness(page='acp') {
     const calls=[],timers=[],waits={};
-    const names=['loadChannelStatus','loadItemRefreshStatus','loadTeamSharingStatus','loadChannelBindingTargets','loadMcpAuth','loadRegistrySettings','loadStarweaveSessions','loadStarweaveTeams','loadTaskCount','loadScheduleCount','loadObservationCount'];
+    const names=['loadChannelStatus','loadItemRefreshStatus','loadTeamSharingStatus','loadChannelBindingTargets','loadMcpAuth','loadMcpServerCount','loadRegistrySettings','loadStarweaveSessions','loadStarweaveTeams','loadTaskCount','loadScheduleCount','loadObservationCount'];
     const extra={activePage:page,clearDirty(){},render(){calls.push('render');},normalizeChannelOutboundTargets(){}};
     for(const name of names)extra[name]=()=>{calls.push(name);return waits[name]?.promise||Promise.resolve();};
     const h=harness(extra);
@@ -240,7 +241,7 @@ test('configuration loads independent page data concurrently and leaves unrelate
     assert.ok(!h.calls.includes('loadChannelBindingTargets'));assert.ok(!h.calls.includes('loadMcpAuth'));
     h.context.environmentGate.switching=false;h.context.environmentGate.loading=false;
     h.context.flushEnvironmentBackgroundLoads();h.timers[0]();await new Promise(setImmediate);
-    for(const name of ['loadTaskCount','loadScheduleCount','loadObservationCount','loadStarweaveSessions','loadStarweaveTeams'])assert.ok(h.calls.includes(name));
+    for(const name of ['loadTaskCount','loadScheduleCount','loadObservationCount','loadMcpServerCount','loadStarweaveSessions','loadStarweaveTeams'])assert.ok(h.calls.includes(name));
 });
 test('each page awaits its required data and avoids redundant background list reads',async()=>{
     for(const [page,names] of [['channels',['loadChannelBindingTargets']],['mcp-auth',['loadMcpAuth']],['basic',['loadRegistrySettings']],['sessions',['loadStarweaveSessions']],['teams',['loadStarweaveSessions','loadStarweaveTeams']]]){
@@ -250,6 +251,7 @@ test('each page awaits its required data and avoids redundant background list re
         assert.ok(!h.calls.includes('render'));h.waits[names[0]].resolve();await loading;
         h.context.environmentGate.switching=false;h.context.flushEnvironmentBackgroundLoads();h.timers[0]();await new Promise(setImmediate);
         for(const name of names)assert.equal(h.calls.filter(x=>x===name).length,1);
+        assert.equal(h.calls.filter(x=>x==='loadMcpServerCount').length,page==='mcp-auth'?0:1);
     }
 });
 test('deferred sidebar reads are discarded after a new environment version or failed recovery',async()=>{

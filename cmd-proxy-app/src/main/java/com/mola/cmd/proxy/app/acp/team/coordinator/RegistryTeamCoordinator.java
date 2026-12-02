@@ -232,7 +232,7 @@ public final class RegistryTeamCoordinator implements AutoCloseable, MixedTeamCo
         return event != null && Arrays.asList("MESSAGE_UPDATED", "USER_MESSAGE_ACCEPTED", "MESSAGE_CHUNK",
                 "MESSAGE_COMPLETE", "MESSAGE_ERROR", "TOOL_CALL", "TALK_TO_SEND", "TALK_TO_RECEIVE",
                 "TALK_TO_QUEUED", "TALK_TO_REJECTED", "SCHEDULE_EVENT", "SUB_AGENT_EVENT", "COMPACTION_EVENT",
-                "TASK_EVENT", "LIFECYCLE_EVENT", "MEMBER_SESSION_CHANGED").contains(event.getString("type"));
+                "TASK_EVENT", "LIFECYCLE_EVENT", "MEMBER_SESSION_CHANGED", "CONTEXT_CONTINUATION").contains(event.getString("type"));
     }
     private boolean receiveRealtime(String source, JSONObject message) {
         try { return dispatchRealtime(source, message); }

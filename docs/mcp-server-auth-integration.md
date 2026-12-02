@@ -214,8 +214,12 @@ Content-Type: application/json
 |---|---|---:|---|
 | `authSessionId` | string | 是 | 初始化阶段取得的关联 ID |
 | `serverId` | string | 是 | 必须与注册时一致 |
-| `toolName` | string | 否 | 当前执行的工具名；当前用于审计 |
+| `toolName` | string | 否 | 当前执行的准确工具名，需与本次连接注册的名称一致，才能应用按工具选择的鉴权规则 |
 | `requestId` | string | 否 | MCP Server 自己的调用追踪 ID，最长 128 字符 |
+
+ConfigUI 开启白名单时须选择至少一个需要鉴权的工具。已注册且未被选中的工具可以通过用户白名单层，返回 `allowed=true`。省略工具名或传入当前连接未注册的工具名时，继续应用 Server 用户白名单。升级前保存的整服务白名单在管理员保存工具选择后切换到按工具判定。
+
+MCP Server 继续根据 `allowed` 判定是否执行。`acp-harness-runtime` 和 `starweave-tasks` 由 Starweave 内部注册，两个名称保留给内置服务。
 
 ### 6.2 允许响应
 
@@ -227,7 +231,7 @@ Content-Type: application/json
   "allowed": true,
   "code": "AUTH_DISABLED",
   "serverId": "com.mola.order-mcp",
-  "userId": null,
+  "principalId": null,
   "serverTime": 1786767610000
 }
 ```
@@ -238,32 +242,33 @@ Content-Type: application/json
 {
   "success": true,
   "allowed": true,
-  "code": "WECOM_USER_ALLOWED",
+  "code": "PRINCIPAL_ALLOWED",
   "serverId": "com.mola.order-mcp",
-  "userId": "zhangsan",
-  "channelId": "wecom-main",
+  "principalId": "zhangsan",
+  "sourceType": "WECOM",
+  "sourceId": "wecom-main",
   "turnId": "4fe84b86-90e4-4e9d-a8c5-829c0abc18ee",
   "expiresAt": 1786768200000,
   "serverTime": 1786767610000
 }
 ```
 
-MCP Server 可以使用返回的 `userId` 记录业务审计，但不得用请求参数中的 userid 替代它。
+MCP Server 可以使用返回的 `principalId` 记录业务审计。该字段由 Starweave 提供。
 
 ### 6.3 拒绝响应
 
-权限拒绝统一返回 `200 OK`，由 `allowed=false` 表示。这能让 MCP middleware 对所有业务拒绝使用同一种解析路径。
+用户白名单拒绝返回 `200 OK` 和 `allowed=false`。会话失效时返回 `404`。
 
-#### 当前没有企微用户
+#### 当前回合的身份绑定已过期
 
 ```json
 {
   "success": true,
   "allowed": false,
-  "code": "NO_ACTIVE_WECOM_USER",
+  "code": "PRINCIPAL_BINDING_EXPIRED",
   "serverId": "com.mola.order-mcp",
-  "userId": null,
-  "message": "当前调用没有关联的企微用户",
+  "principalId": null,
+  "message": "当前用户身份绑定已过期",
   "serverTime": 1786767610000
 }
 ```
@@ -274,10 +279,10 @@ MCP Server 可以使用返回的 `userId` 记录业务审计，但不得用请�
 {
   "success": true,
   "allowed": false,
-  "code": "WECOM_USER_NOT_ALLOWED",
+  "code": "PRINCIPAL_NOT_ALLOWED",
   "serverId": "com.mola.order-mcp",
-  "userId": "wangwu",
-  "message": "当前企微用户无权访问该 MCP Server",
+  "principalId": "wangwu",
+  "message": "当前用户无权访问该 MCP Server",
   "serverTime": 1786767610000
 }
 ```
@@ -290,7 +295,7 @@ MCP Server 可以使用返回的 `userId` 记录业务审计，但不得用请�
   "allowed": false,
   "code": "SERVER_NOT_REGISTERED",
   "serverId": "com.mola.order-mcp",
-  "userId": null,
+  "principalId": null,
   "message": "MCP Server 尚未完成注册",
   "serverTime": 1786767610000
 }
@@ -301,11 +306,13 @@ MCP Server 可以使用返回的 `userId` 记录业务审计，但不得用请�
 | code | allowed | MCP Server 行为 |
 |---|---:|---|
 | `AUTH_DISABLED` | true | 继续执行 |
-| `WECOM_USER_ALLOWED` | true | 继续执行，可记录 userId |
+| `TOOL_AUTH_NOT_REQUIRED` | true | 当前工具已注册且未被选中，继续执行 |
+| `PRINCIPAL_ALLOWED` | true | 继续执行，可记录 `principalId` |
+| `NO_PRINCIPAL_ALLOWED` | true | 当前来源没有用户身份，继续执行 |
 | `AUTH_SESSION_NOT_FOUND` | false | 拒绝并提示鉴权 session 已失效 |
 | `SERVER_NOT_REGISTERED` | false | 拒绝并尝试重新注册；本次调用不自动放行 |
-| `NO_ACTIVE_WECOM_USER` | false | 拒绝，当前调用不是有效企微 turn |
-| `WECOM_USER_NOT_ALLOWED` | false | 拒绝，用户不在白名单 |
+| `PRINCIPAL_BINDING_EXPIRED` | false | 拒绝，当前回合的身份绑定已过期 |
+| `PRINCIPAL_NOT_ALLOWED` | false | 拒绝，用户不在白名单 |
 
 ### 6.4 协议错误
 
@@ -327,7 +334,7 @@ handleToolCall(toolName, arguments):
     if decision.allowed != true:
         return MCP tool error(decision.message or "无权访问该 MCP Server")
 
-    auditUserId = decision.userId
+    auditUserId = decision.principalId
     return executeBusinessTool(arguments, auditUserId)
 ```
 
@@ -391,7 +398,7 @@ toolName
 requestId
 allowed
 decisionCode
-userId（仅在业务允许记录时）
+principalId（仅在业务允许记录时）
 耗时
 ```
 
@@ -401,8 +408,8 @@ authSessionId 只记录哈希或末尾 6～8 位，不记录完整值。
 
 ```text
 mcp auth check: serverId=com.mola.order-mcp, tool=create_order,
-session=***7a91fd, userId=zhangsan, allowed=true,
-code=WECOM_USER_ALLOWED, elapsedMs=12
+session=***7a91fd, principalId=zhangsan, allowed=true,
+code=PRINCIPAL_ALLOWED, elapsedMs=12
 ```
 
 ## 11. 接入验收清单

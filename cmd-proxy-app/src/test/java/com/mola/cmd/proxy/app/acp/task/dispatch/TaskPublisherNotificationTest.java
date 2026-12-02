@@ -134,6 +134,59 @@ public class TaskPublisherNotificationTest {
         }
     }
 
+    @Test public void userCommentOnAdminTaskNotifiesPublisherOnceWithoutChangingTaskState() throws Exception {
+        try (TaskService service = new TaskService(temporary.newFolder().toPath(), "instance")) {
+            JSONObject publisher = identity("publisher");
+            JSONObject task = service.publish(
+                    JSON.parseObject("{name:'Review',requestId:'admin',assignee_ref:'admin'}"), publisher)
+                    .getJSONObject("task");
+            String taskId = task.getString("id");
+            JSONObject request = JSON.parseObject(
+                    "{contentMarkdown:'Please clarify',observedContentVersion:1,authorName:'User',requestId:'comment'}");
+            JSONObject comment = service.addComment(taskId, request);
+            assertEquals(comment.getString("id"), service.addComment(taskId, request).getString("id"));
+            JSONObject view = service.get(taskId, new JSONObject());
+            assertEquals(1, publisherEvents(view.getJSONArray("delivery")));
+            assertEquals(task.getString("status"), view.getJSONObject("task").getString("status"));
+            assertEquals(task.getLong("revision"), view.getJSONObject("task").getLong("revision"));
+
+            try (TaskDispatchService dispatch = dispatcher(service, (recipient, card, prompt) -> {
+                assertEquals(TaskService.identityKey(publisher), TaskService.identityKey(recipient));
+                assertEquals("TASK_COMMENT_ADDED", card.getString("eventType"));
+                assertEquals(comment.getString("id"), card.getString("commentId"));
+                assertTrue(prompt.contains("A new comment was added"));
+                assertTrue(LocalTaskPromptSink.taskOptions(card).isTaskNotification());
+                return TaskDeliveryAdapter.DeliveryResult.accepted("comment-receipt");
+            })) {
+                assertEquals(1, dispatch.processAvailable());
+                assertEquals(0, dispatch.processAvailable());
+            }
+        }
+    }
+
+    @Test public void commentNotificationDoesNotWaitForExecutorDelivery() throws Exception {
+        try (TaskService service = new TaskService(temporary.newFolder().toPath(), "instance")) {
+            JSONObject task = claimed(service, identity("publisher"), identity("worker"));
+            String taskId = task.getString("id");
+            service.addComment(taskId, JSON.parseObject(
+                    "{contentMarkdown:'Feedback',observedContentVersion:1,authorName:'User',requestId:'comment'}"));
+            AtomicInteger delivered = new AtomicInteger();
+            try (TaskDispatchService dispatch = dispatcher(service, (recipient, card, prompt) -> {
+                if ("worker".equals(recipient.getString("agentId"))) {
+                    return TaskDeliveryAdapter.DeliveryResult.retry("Executor unavailable");
+                }
+                assertEquals("TASK_COMMENT_ADDED", card.getString("eventType"));
+                delivered.incrementAndGet();
+                return TaskDeliveryAdapter.DeliveryResult.accepted("comment-receipt");
+            })) {
+                dispatch.processAvailable();
+                JSONArray events = service.get(taskId, new JSONObject()).getJSONArray("delivery");
+                assertEquals("RETRY", events.getJSONObject(0).getString("state"));
+                assertEquals(1, delivered.get());
+            }
+        }
+    }
+
     private static TaskDispatchService dispatcher(TaskService service, TaskDeliveryAdapter adapter) {
         TaskExecutionDirectory directory = new TaskExecutionDirectory() {
             @Override public JSONObject resolveAgent(JSONObject target) { return identity("worker"); }

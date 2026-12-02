@@ -29,6 +29,7 @@ public final class CmdProxyControlServer implements Closeable {
     private final int requestedPort;
     private HttpServer server;
     private ExecutorService executor;
+    private CmdProxyMcpHttpHandler harness;
     private String baseUrl = "";
 
     public CmdProxyControlServer() {
@@ -45,7 +46,8 @@ public final class CmdProxyControlServer implements Closeable {
         HttpServer created = HttpServer.create(new InetSocketAddress(loopback, requestedPort), 0);
         ExecutorService createdExecutor = Executors.newCachedThreadPool(new DaemonThreadFactory());
         created.setExecutor(createdExecutor);
-        created.createContext(CmdProxyMcpHttpHandler.PATH, new CmdProxyMcpHttpHandler());
+        CmdProxyMcpHttpHandler createdHarness = new CmdProxyMcpHttpHandler();
+        created.createContext(CmdProxyMcpHttpHandler.PATH, createdHarness);
         created.createContext("/api/mcp-auth/v1/servers/register",
                 exchange -> handleAuth(exchange, true));
         created.createContext("/api/mcp-auth/v1/check",
@@ -55,10 +57,12 @@ public final class CmdProxyControlServer implements Closeable {
         } catch (RuntimeException e) {
             created.stop(0);
             createdExecutor.shutdownNow();
+            createdHarness.close();
             throw e;
         }
         server = created;
         executor = createdExecutor;
+        harness = createdHarness;
         baseUrl = "http://127.0.0.1:" + created.getAddress().getPort();
         McpAuthManager.getInstance().setBaseUrl(baseUrl);
         logger.info("cmd-proxy 控制服务已启动: {}", baseUrl);
@@ -120,6 +124,8 @@ public final class CmdProxyControlServer implements Closeable {
         if (server == null) return;
         server.stop(0);
         if (executor != null) executor.shutdownNow();
+        harness.close();
+        harness = null;
         McpAuthManager.getInstance().clearBaseUrl(baseUrl);
         server = null;
         executor = null;

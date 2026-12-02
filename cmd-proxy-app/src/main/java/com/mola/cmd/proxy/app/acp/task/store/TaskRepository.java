@@ -105,7 +105,13 @@ public final class TaskRepository implements AutoCloseable {
     public List<JSONObject> claimOutbox(String workerId,int limit,long nowMillis,long leaseMillis) {
         if(workerId==null || workerId.trim().isEmpty() || limit<1 || limit>100 || leaseMillis<1 || leaseMillis>600000) throw new TaskException("INVALID_ARGUMENT","Invalid outbox lease",400);
         return transaction(c->{ List<JSONObject> result=new ArrayList<>();
-            String sql="SELECT * FROM task_outbox o WHERE ((state IN ('PENDING','RETRY') AND next_attempt_at<=?) OR (state='PROCESSING' AND lease_until<=?)) AND NOT EXISTS (SELECT 1 FROM task_outbox earlier WHERE earlier.task_id=o.task_id AND earlier.seq<o.seq AND earlier.state NOT IN ('ACKNOWLEDGED','SUPERSEDED','COMPLETED')) ORDER BY rowid LIMIT ?";
+            // Comments go to the publisher and should not wait for executor delivery.
+            String sql = "SELECT * FROM task_outbox o"
+                    + " WHERE ((state IN ('PENDING','RETRY') AND next_attempt_at<=?) OR (state='PROCESSING' AND lease_until<=?))"
+                    + " AND NOT EXISTS (SELECT 1 FROM task_outbox earlier WHERE earlier.task_id=o.task_id"
+                    + " AND earlier.seq<o.seq AND earlier.state NOT IN ('ACKNOWLEDGED','SUPERSEDED','COMPLETED')"
+                    + " AND (earlier.event_type='TASK_COMMENT_ADDED')=(o.event_type='TASK_COMMENT_ADDED'))"
+                    + " ORDER BY rowid LIMIT ?";
             try(PreparedStatement s=c.prepareStatement(sql)) { bind(s,nowMillis,nowMillis,limit); try(ResultSet r=s.executeQuery()) { while(r.next()) result.add(outbox(r)); } }
             for(JSONObject e:result) { String token=UUID.randomUUID().toString();
                 execute(c,"UPDATE task_outbox SET state='PROCESSING',attempts=attempts+1,lease_token=?,lease_until=? WHERE event_id=?",token,nowMillis+leaseMillis,e.getString("eventId"));

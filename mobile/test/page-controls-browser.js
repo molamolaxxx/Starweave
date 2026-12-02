@@ -62,6 +62,9 @@ const server = http.createServer((request, response) => {
       await page.goto('http://127.0.0.1:' + server.address().port);
       await page.addScriptTag({content: core});
       await page.evaluate(() => {
+        // Exercise navigation without the settings scripts or configuration API.
+        window.registryBusy = false;
+        window.refreshPageConfig = function () {};
         ['loadRegistrySettings', 'closeStarweaveStream', 'loadStarweaveSessions', 'loadStarweaveTeams', 'loadTasks', 'loadSchedules', 'refreshChannelBindingTargets', 'loadAgentGatewayRuntime', 'loadObservations', 'syncStarweaveViewport'].forEach(name => window[name] = function () {});
         const navigate = window.switchPage;
         window.navigationCalls = [];
@@ -77,7 +80,7 @@ const server = http.createServer((request, response) => {
       assert.equal(await page.locator('#starweaveMobileSettings').count(), 0, 'desktop has no native bridge or APK controls');
       await page.evaluate(() => {
         window.nativeMessages = [];
-        window.cordova_iab = {postMessage: value => nativeMessages.push(JSON.parse(value))};
+        window.starweaveNative = {postMessage: value => nativeMessages.push(JSON.parse(value))};
         starweaveInstallPageControls('https://starweave.example.com/path/'); starweaveInstallPageControls();
       });
       assert.equal(await page.locator('#starweaveMobileSettings').count(), 1);

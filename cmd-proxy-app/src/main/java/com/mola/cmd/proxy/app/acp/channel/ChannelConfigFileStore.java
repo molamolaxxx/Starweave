@@ -166,6 +166,17 @@ public final class ChannelConfigFileStore {
     }
 
     public static final String UI_VERSION = "_configVersion";
+    public static final String WECOM_PROGRESS_ENABLED = "weComProgressEnabled";
+
+    public static boolean isWeComProgressEnabled(JSONObject config) {
+        return !Boolean.FALSE.equals(config.get(WECOM_PROGRESS_ENABLED));
+    }
+
+    public static void applySavedWeComProgress(java.util.function.Consumer<Boolean> apply)
+            throws IOException {
+        updateConfig(CmdProxyHome.resolve("acpConfig.json"),
+                config -> apply.accept(isWeComProgressEnabled(config)));
+    }
 
     public static String uiVersion(JSONObject config) {
         JSONObject snapshot = JSON.parseObject(config.toJSONString());
@@ -183,25 +194,48 @@ public final class ChannelConfigFileStore {
     /** Atomically checks and saves UI configuration while retaining runtime discoveries and secrets. */
     public static String saveVersionedUiConfig(JSONObject submitted, String secretMask)
             throws IOException {
+        return saveVersionedUiConfig(submitted, secretMask, enabled -> { });
+    }
+
+    public static String saveVersionedUiConfig(JSONObject submitted, String secretMask,
+                                               java.util.function.Consumer<Boolean> progressUpdated)
+            throws IOException {
         String expected = submitted.getString(UI_VERSION);
         submitted.remove(UI_VERSION);
         return saveUiConfig(CmdProxyHome.resolve("acpConfig.json"), submitted,
-                secretMask, true, expected);
+                secretMask, true, expected, progressUpdated);
+    }
+
+    public static String saveWeComProgressEnabled(String expected, boolean enabled, Runnable committed)
+            throws IOException {
+        String[] version = new String[1];
+        updateConfig(CmdProxyHome.resolve("acpConfig.json"), config -> {
+            ConfigVersion.require(expected, uiVersion(config));
+            config.put(WECOM_PROGRESS_ENABLED, enabled);
+            version[0] = uiVersion(config);
+        }, committed);
+        return version[0];
     }
 
     static void saveUiConfig(Path configPath, JSONObject submitted, String secretMask)
             throws IOException {
-        saveUiConfig(configPath, submitted, secretMask, false, null);
+        saveUiConfig(configPath, submitted, secretMask, false, null, enabled -> { });
     }
 
     private static String saveUiConfig(Path configPath, JSONObject submitted, String secretMask,
-                                       boolean checkVersion, String expected) throws IOException {
+                                       boolean checkVersion, String expected,
+                                       java.util.function.Consumer<Boolean> progressUpdated)
+            throws IOException {
         synchronized (LOCK) {
             JSONObject previous = Files.exists(configPath)
                     ? JSON.parseObject(new String(Files.readAllBytes(configPath),
                             StandardCharsets.UTF_8))
                     : new JSONObject();
             if (checkVersion) ConfigVersion.require(expected, uiVersion(previous));
+            if (!submitted.containsKey(WECOM_PROGRESS_ENABLED)
+                    && previous.containsKey(WECOM_PROGRESS_ENABLED)) {
+                submitted.put(WECOM_PROGRESS_ENABLED, previous.get(WECOM_PROGRESS_ENABLED));
+            }
             com.mola.cmd.proxy.app.acp.remote.RemoteAcpManager.validateSave(submitted, previous);
             JSONArray channels = submitted.getJSONArray("channels");
             com.mola.cmd.proxy.app.acp.acpclient.agent.EmbeddedPiConfigStore.merge(submitted, previous, secretMask);
@@ -235,6 +269,7 @@ public final class ChannelConfigFileStore {
             String content = JSON.toJSONString(submitted,
                     SerializerFeature.PrettyFormat, SerializerFeature.SortField);
             writeAtomically(configPath, content);
+            progressUpdated.accept(isWeComProgressEnabled(submitted));
             return uiVersion(JSON.parseObject(content));
         }
     }

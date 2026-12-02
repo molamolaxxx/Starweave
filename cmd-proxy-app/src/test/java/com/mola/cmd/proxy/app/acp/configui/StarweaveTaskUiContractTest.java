@@ -22,7 +22,7 @@ public class StarweaveTaskUiContractTest {
         assertTrue(page.contains("id=\"taskPagination\""));
         assertTrue(page.contains("onclick=\"openTaskCreate()\""));
         assertFalse(page.contains("<h2>任务</h2>"));
-        assertTrue(html.contains("var taskStatuses=['START','IN_PROGRESS','COMPLETED','CANCELLED','SUSPENDED']"));
+        assertTrue(html.contains("var taskStatuses=['START','IN_PROGRESS','PENDING_CONFIRMATION','COMPLETED','CANCELLED','SUSPENDED']"));
         assertTrue(html.contains("function taskStatsQuery()"));
         assertTrue(html.contains("async function loadTaskCount()"));
         assertTrue(html.contains("var background=[loadTaskCount,loadScheduleCount,loadObservationCount]"));

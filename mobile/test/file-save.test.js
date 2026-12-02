@@ -5,14 +5,18 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const controls = fs.readFileSync(require('node:path').join(__dirname, '../www/page-controls.js'), 'utf8');
 
-for (const platform of ['android', 'ios']) test(platform + ' save bridge preserves binary, handles cancel/failure, and rejects overlap', async () => {
+for (const platform of ['android', 'legacy-android', 'ios']) test(platform + ' save bridge preserves binary, handles cancel/failure, and rejects overlap', async () => {
   const messages = [];
   class Reader {
     readAsDataURL(blob) { blob.arrayBuffer().then(bytes => { this.result = 'data:application/octet-stream;base64,' + Buffer.from(bytes).toString('base64');this.onload(); }); }
   }
   const bridge = {postMessage(value) { messages.push(JSON.parse(value)); }};
-  const window = {location: {href: 'https://center.example/', origin: 'https://center.example'},
-    ...(platform === 'android' ? {cordova_iab: bridge} : {webkit: {messageHandlers: {cordova_iab: bridge}}})};
+  const bridges = {
+    android: {starweaveNative: bridge},
+    'legacy-android': {cordova_iab: bridge},
+    ios: {webkit: {messageHandlers: {cordova_iab: bridge}}}
+  };
+  const window = {location: {href: 'https://center.example/', origin: 'https://center.example'}, ...bridges[platform]};
   const context = vm.createContext({window, FileReader: Reader, URL, Promise, document: {
     addEventListener() {}, getElementById() { return null; }, querySelector() { return null; },
     createElement() { return {textContent: '', style: {}}; }, head: {appendChild() {}}

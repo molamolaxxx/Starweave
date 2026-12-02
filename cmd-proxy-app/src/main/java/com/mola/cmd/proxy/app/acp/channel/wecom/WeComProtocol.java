@@ -35,9 +35,13 @@ public final class WeComProtocol {
     }
 
     public static String respondMarkdown(String requestId, String streamId, String markdown) {
+        return respondStream(requestId, streamId, markdown, true);
+    }
+
+    public static String respondStream(String requestId, String streamId, String markdown, boolean finish) {
         JsonObject stream = new JsonObject();
         stream.addProperty("id", streamId);
-        stream.addProperty("finish", true);
+        stream.addProperty("finish", finish);
         stream.addProperty("content", markdown);
         JsonObject body = new JsonObject();
         body.addProperty("msgtype", "stream");

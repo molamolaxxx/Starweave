@@ -24,6 +24,9 @@ import com.mola.cmd.proxy.app.acp.task.api.ExternalTaskApiHandler;
 import com.mola.cmd.proxy.app.acp.task.api.ExternalTaskApiService;
 import com.mola.cmd.proxy.app.acp.task.api.TaskRestHandler;
 import com.mola.cmd.proxy.app.acp.task.model.TaskException;
+import com.mola.cmd.proxy.app.acp.task.service.TaskNotifications;
+import com.mola.cmd.proxy.app.acp.task.service.TaskService;
+import okhttp3.Call;
 import com.mola.cmd.proxy.app.acp.schedule.ScheduleAdminApiBridge;
 import com.mola.cmd.proxy.app.acp.team.TeamSharingStatusRegistry;
 import com.mola.cmd.proxy.app.acp.common.InstanceRegistry;
@@ -51,6 +54,10 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.*;
@@ -101,6 +108,8 @@ public class ConfigUiServer {
     private final EnvironmentHttpProxy environmentProxy = new EnvironmentHttpProxy();
     private ExecutorService executor;
     private ExecutorService starweaveStreamExecutor;
+    private ExecutorService taskNotificationExecutor;
+    private final Semaphore taskNotificationSlots = new Semaphore(32);
     private ScheduledExecutorService updateCheckExecutor;
     private final Semaphore starweaveStreamSlots = new Semaphore(16);
     private final ConcurrentMap<String, Long> refreshingRobots = new ConcurrentHashMap<>();
@@ -236,6 +245,12 @@ public class ConfigUiServer {
         this.memoryDreamTrigger = java.util.Objects.requireNonNull(trigger);
     }
 
+    private Consumer<Boolean> weComProgressUpdater = enabled -> { };
+
+    public void setWeComProgressUpdater(Consumer<Boolean> updater) {
+        weComProgressUpdater = java.util.Objects.requireNonNull(updater);
+    }
+
     public void start() throws IOException {
         Path configPath = Paths.get(CONFIG_PATH);
         JSONObject config = Files.isRegularFile(configPath)
@@ -246,6 +261,11 @@ public class ConfigUiServer {
         logger.info("ConfigUI HTTP 线程池大小: {}", httpThreadPoolSize);
         starweaveStreamExecutor = Executors.newFixedThreadPool(16, runnable -> {
             Thread thread = new Thread(runnable, "starweave-session-stream");
+            thread.setDaemon(true);
+            return thread;
+        });
+        taskNotificationExecutor = Executors.newFixedThreadPool(32, runnable -> {
+            Thread thread = new Thread(runnable, "starweave-task-notifications");
             thread.setDaemon(true);
             return thread;
         });
@@ -273,7 +293,9 @@ public class ConfigUiServer {
         createProtectedContext(ExternalTaskApiHandler.PREFIX,
                 new ExternalTaskApiHandler(new ExternalTaskApiService(
                         Paths.get(CONFIG_PATH), TaskApiBridge::getService)));
-        createProtectedContext(TaskRestHandler.PREFIX, proxied(this::handleTasks));
+        createProtectedContext(TaskRestHandler.PREFIX,
+                proxied(exchange -> { if (allowStarweaveOrigin(exchange)) handleTasks(exchange); }));
+        createProtectedContext(TaskRestHandler.PREFIX + "/notifications", this::handleTaskNotifications);
         createProtectedContext("/api/schedules/v1/", proxied(this::handleSchedules));
         createProtectedContext("/api/observations/v1/", proxied(this::handleObservations));
         // REST API：带 instance 参数且非本环境时，转发到目标环境的 ConfigUI
@@ -461,6 +483,7 @@ public class ConfigUiServer {
         }
         JSONObject result = new JSONObject(true);
         result.put("principals", McpAuthManager.getInstance().principalSnapshot());
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
         sendResponse(exchange, 200, "application/json", JSON.toJSONString(result));
     }
 
@@ -500,6 +523,7 @@ public class ConfigUiServer {
         if (starweaveStreamExecutor != null) {
             starweaveStreamExecutor.shutdownNow();
         }
+        if (taskNotificationExecutor != null) taskNotificationExecutor.shutdownNow();
         if (executor != null) {
             executor.shutdownNow();
         }
@@ -542,9 +566,166 @@ public class ConfigUiServer {
         };
     }
 
+    private void handleTaskNotifications(HttpExchange exchange) throws IOException {
+        if (!allowStarweaveOrigin(exchange)) return;
+        if (!"GET".equals(exchange.getRequestMethod())
+                || !(TaskRestHandler.PREFIX + "/notifications").equals(exchange.getRequestURI().getPath())) {
+            sendResponse(exchange, 405, "text/plain", "Method Not Allowed");
+            return;
+        }
+        String scope = param(exchange, "scope");
+        if (scope != null && (scope.length() > 8192 || scope.split(",", -1).length > 64)) {
+            sendResponse(exchange, 400, "text/plain", "Invalid notification scope");
+            return;
+        }
+        String target = param(exchange, "instance");
+        boolean local = target == null || target.isEmpty() || target.equals(CmdProxyHome.instanceId())
+                || exchange.getRequestHeaders().getFirst(PROXY_HEADER) != null;
+        if (scope != null && (!local || exchange.getRequestHeaders().getFirst(PROXY_HEADER) != null)) {
+            sendResponse(exchange, 400, "text/plain", "Invalid notification scope");
+            return;
+        }
+        if (scope == null && local && !registryManager.allowEnvironmentAccess(exchange)) return;
+        if (!taskNotificationSlots.tryAcquire()) {
+            sendResponse(exchange, 429, "text/plain", "Notification stream limit");
+            return;
+        }
+        try {
+            taskNotificationExecutor.execute(() -> {
+                try {
+                    if (scope != null) relayTaskNotifications(exchange, scope);
+                    else if (local) serveTaskNotifications(exchange);
+                    else forward(exchange, target);
+                } catch (InterruptedException stopped) {
+                    Thread.currentThread().interrupt();
+                } catch (Exception closed) {
+                    logger.debug("Starweave 待办通知流已结束: {}", closed.getMessage());
+                } finally {
+                    exchange.close();
+                    taskNotificationSlots.release();
+                }
+            });
+        } catch (RejectedExecutionException stopped) {
+            taskNotificationSlots.release();
+            sendResponse(exchange, 503, "text/plain", "Notification stream stopped");
+        }
+    }
+
+    private void relayTaskNotifications(HttpExchange exchange, String scope) throws IOException, InterruptedException {
+        Set<String> environments = new LinkedHashSet<>(Arrays.asList(scope.split(",")));
+        environments.remove("");
+        boolean includeLocal = environments.remove(CmdProxyHome.instanceId());
+        Map<String, RemoteTaskNotifications> remotes = new LinkedHashMap<>();
+        environments.forEach(id -> remotes.put(id, new RemoteTaskNotifications()));
+        BlockingQueue<String> events = new ArrayBlockingQueue<>(128);
+        try {
+            startTaskNotificationResponse(exchange);
+            try (OutputStream output = exchange.getResponseBody()) {
+                long nextMaintenance = 0;
+                boolean ready = false;
+                TaskNotifications.Subscription local = null;
+                try {
+                    while (!Thread.currentThread().isInterrupted()) {
+                        if (System.nanoTime() >= nextMaintenance) {
+                            nextMaintenance = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                            if (includeLocal && local == null && registryManager.hasCurrentEnvironmentAccess(exchange)) {
+                                try { local = TaskApiBridge.getService().notifications().subscribe(events::offer); }
+                                catch (TaskException unavailable) { /* Wait for the service to start. */ }
+                            }
+                            if (local != null && (local.isClosed() || !registryManager.hasCurrentEnvironmentAccess(exchange))) {
+                                local.close();
+                                local = null;
+                            }
+                            Map<String, String> registeredSources = new LinkedHashMap<>();
+                            for (InstanceRegistry.InstanceInfo environment : registryManager.environments()) {
+                                registeredSources.put(environment.instanceId, environment.sourceInstanceId);
+                            }
+                            for (Map.Entry<String, RemoteTaskNotifications> entry : remotes.entrySet()) {
+                                RemoteTaskNotifications remote = entry.getValue();
+                                if (remote.denied || (remote.call != null && !remote.finished)) continue;
+                                int port = findEnvironmentPort(entry.getKey());
+                                if (port <= 0) continue;
+                                remote.finished = false;
+                                String routeId = entry.getKey();
+                                String expected = registeredSources.getOrDefault(routeId, routeId);
+                                remote.call = environmentProxy.subscribeTaskNotifications(exchange, port, payload -> {
+                                    try {
+                                        JSONObject event = JSON.parseObject(payload);
+                                        if (expected.equals(event.getString("instanceId"))) {
+                                            // The target sends its own identity. Links on this center use its registered ID.
+                                            event.put("instanceId", routeId);
+                                            events.offer(event.toJSONString());
+                                        }
+                                    } catch (RuntimeException malformed) {
+                                        logger.debug("忽略格式错误的待办通知");
+                                    }
+                                }, status -> {
+                                    remote.denied = status == 401 || status == 403;
+                                    remote.finished = true;
+                                });
+                            }
+                            writeSseComment(output, ready ? "heartbeat" : "ready");
+                            ready = true;
+                        }
+                        String event = events.poll(5, TimeUnit.SECONDS);
+                        if (event != null) {
+                            JSONObject value = JSON.parseObject(event);
+                            String eventEnvironment = value.getString("instanceId");
+                            if (CmdProxyHome.instanceId().equals(eventEnvironment)
+                                    && !registryManager.hasCurrentEnvironmentAccess(exchange)) continue;
+                            if ((includeLocal && CmdProxyHome.instanceId().equals(eventEnvironment))
+                                    || (remotes.containsKey(eventEnvironment) && !remotes.get(eventEnvironment).denied))
+                                writeSse(output, null, "task-assigned", event);
+                        }
+                    }
+                } finally {
+                    if (local != null) local.close();
+                }
+            }
+        } finally {
+            for (RemoteTaskNotifications remote : remotes.values()) if (remote.call != null) remote.call.cancel();
+        }
+    }
+
+    private static final class RemoteTaskNotifications {
+        Call call;
+        volatile boolean finished;
+        volatile boolean denied;
+    }
+
+    private static void startTaskNotificationResponse(HttpExchange exchange) throws IOException {
+        exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+        exchange.getResponseHeaders().set("Cache-Control", "no-cache, no-transform");
+        exchange.getResponseHeaders().set("X-Accel-Buffering", "no");
+        exchange.sendResponseHeaders(200, 0);
+    }
+
+    private void serveTaskNotifications(HttpExchange exchange) throws IOException, InterruptedException {
+        TaskService service;
+        try {
+            service = TaskApiBridge.getService();
+        } catch (TaskException unavailable) {
+            sendResponse(exchange, unavailable.getHttpStatus(), "text/plain", unavailable.getMessage());
+            return;
+        }
+        try (TaskNotifications.Subscription events =
+                     service.notifications().subscribe()) {
+            startTaskNotificationResponse(exchange);
+            try (OutputStream output = exchange.getResponseBody()) {
+                writeSseComment(output, "ready");
+                while (!Thread.currentThread().isInterrupted()) {
+                    String payload = events.await(10);
+                    if ("".equals(payload) || !registryManager.hasCurrentEnvironmentAccess(exchange)) return;
+                    if (payload == null) writeSseComment(output, "heartbeat");
+                    else writeSse(output, null, "task-assigned", payload);
+                }
+            }
+        }
+    }
+
     /** Resolve the current service for each request so reload never retains a closed database. */
     private void handleTasks(HttpExchange exchange) throws IOException {
-        com.mola.cmd.proxy.app.acp.task.service.TaskService service;
+        TaskService service;
         try {
             service = TaskApiBridge.getService();
         } catch (TaskException unavailable) {
@@ -698,23 +879,28 @@ public class ConfigUiServer {
     }
 
     private int resolveEnvironmentPort(HttpExchange exchange, String instanceId) throws IOException {
+        int port = findEnvironmentPort(instanceId);
+        if (port > 0) return port;
+        int status = port == -503 ? 503 : port == -409 ? 409 : 404;
+        String code = status == 503 ? "ENVIRONMENT_OFFLINE" : status == 409 ? "CONFIG_UI_DISABLED" : "INSTANCE_NOT_FOUND";
+        String message = status == 503 ? "目标环境离线" : status == 409 ? "目标环境未开启配置页" : "环境不存在或已退出";
+        sendResponse(exchange, status, "application/json", JSON.toJSONString(apiError(code, message)));
+        return 0;
+    }
+
+    private int findEnvironmentPort(String instanceId) {
         if (registryManager != null) {
             try {
                 int remotePort = registryManager.resolve(instanceId);
                 if (remotePort > 0) return remotePort;
-            } catch (IllegalStateException e) {
-                sendResponse(exchange, 503, "application/json", JSON.toJSONString(apiError("ENVIRONMENT_OFFLINE", "目标环境离线")));
-                return 0;
+            } catch (IllegalStateException offline) {
+                return -503;
             }
         }
         for (InstanceRegistry.InstanceInfo info : InstanceRegistry.listAll()) {
-            if (!instanceId.equals(info.instanceId)) continue;
-            if (info.configUiPort > 0) return info.configUiPort;
-            sendResponse(exchange, 409, "application/json", JSON.toJSONString(apiError("CONFIG_UI_DISABLED", "目标环境未开启配置页")));
-            return 0;
+            if (instanceId.equals(info.instanceId)) return info.configUiPort > 0 ? info.configUiPort : -409;
         }
-        sendResponse(exchange, 404, "application/json", JSON.toJSONString(apiError("INSTANCE_NOT_FOUND", "环境不存在或已退出")));
-        return 0;
+        return -404;
     }
 
     /** 读取 query 参数（已 URL 解码） */
@@ -831,6 +1017,9 @@ public class ConfigUiServer {
         addConfigUiAsset(assets, "js/channels.js", "application/javascript; charset=utf-8", false);
         addConfigUiAsset(assets, "js/agents.js", "application/javascript; charset=utf-8", false);
         addConfigUiAsset(assets, "js/tasks.js", "application/javascript; charset=utf-8", false);
+        addConfigUiAsset(assets, "js/task-notification-claims.js", "application/javascript; charset=utf-8", false);
+        addConfigUiAsset(assets, "js/task-notifications.js", "application/javascript; charset=utf-8", false);
+        addConfigUiAsset(assets, "js/task-notification-worker.js", "application/javascript; charset=utf-8", false);
         addConfigUiAsset(assets, "js/schedules.js", "application/javascript; charset=utf-8", false);
         addConfigUiAsset(assets, "js/observations.js", "application/javascript; charset=utf-8", false);
         addConfigUiAsset(assets, "js/ui.js", "application/javascript; charset=utf-8", false);
@@ -866,9 +1055,37 @@ public class ConfigUiServer {
             case "POST":
                 handlePostConfig(exchange);
                 break;
+            case "PATCH":
+                handleWeComProgressSetting(exchange);
+                break;
             default:
                 sendResponse(exchange, 405, "text/plain", "Method Not Allowed");
         }
+    }
+
+    private void handleWeComProgressSetting(HttpExchange exchange) throws IOException {
+        JSONObject request = JSON.parseObject(readBody(exchange));
+        Object value = request == null ? null : request.get(ChannelConfigFileStore.WECOM_PROGRESS_ENABLED);
+        if (!(value instanceof Boolean)) {
+            sendResponse(exchange, 400, "application/json",
+                    apiError("INVALID_CONFIG", "企微进度气泡开关必须为布尔值").toJSONString());
+            return;
+        }
+        boolean enabled = (Boolean) value;
+        String version;
+        try {
+            version = ChannelConfigFileStore.saveWeComProgressEnabled(
+                    request.getString(ChannelConfigFileStore.UI_VERSION), enabled,
+                    () -> weComProgressUpdater.accept(enabled));
+        } catch (ConfigVersion.Conflict e) {
+            sendResponse(exchange, 409, "application/json",
+                    apiError("VERSION_CONFLICT", e.getMessage()).toJSONString());
+            return;
+        }
+        JSONObject response = new JSONObject(true);
+        response.put("ok", true);
+        response.put(ChannelConfigFileStore.UI_VERSION, version);
+        sendResponse(exchange, 200, "application/json", response.toJSONString());
     }
 
     static int httpThreadPoolSize(JSONObject config) {
@@ -908,6 +1125,10 @@ public class ConfigUiServer {
         JSONObject json = JSON.parseObject(body);
         try {
             httpThreadPoolSize(json);
+            if (json.containsKey(ChannelConfigFileStore.WECOM_PROGRESS_ENABLED)
+                    && !(json.get(ChannelConfigFileStore.WECOM_PROGRESS_ENABLED) instanceof Boolean)) {
+                throw new IllegalArgumentException("企微进度气泡开关必须为布尔值");
+            }
             JSONObject talkTo = json.getJSONObject("talkTo");
             if (talkTo != null && talkTo.containsKey("busyMode")
                     && !"QUEUE".equals(talkTo.get("busyMode"))
@@ -985,7 +1206,7 @@ public class ConfigUiServer {
         }
         String version;
         try {
-            version = ChannelConfigFileStore.saveVersionedUiConfig(json, SECRET_MASK);
+            version = ChannelConfigFileStore.saveVersionedUiConfig(json, SECRET_MASK, weComProgressUpdater);
         } catch (ConfigVersion.Conflict e) {
             JSONObject error = apiError("VERSION_CONFLICT", e.getMessage());
             error.put("error", e.getMessage());
@@ -1506,20 +1727,32 @@ public class ConfigUiServer {
         }
 
         // Validate ownership/current index before committing streaming headers.
-        StarweaveSessionApiBridge.eventBatch(groupId, sessionId, after, generation);
+        try {
+            StarweaveSessionApiBridge.eventBatch(groupId, sessionId, after, generation);
+        } catch (RuntimeException stale) {
+            sendStarweaveError(exchange, null, stale);
+            return;
+        }
+        serveStarweaveEvents(exchange, after, "starweave", "starweave stream ready",
+                cursor -> StarweaveSessionApiBridge.awaitEventBatch(groupId, sessionId,
+                        cursor, generation, 10_000L));
+    }
+
+    private void serveStarweaveEvents(HttpExchange exchange, long after, String eventName,
+                                      String readyComment, java.util.function.LongFunction<JSONObject> nextBatch)
+            throws IOException {
         exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
         exchange.getResponseHeaders().set("Cache-Control", "no-cache, no-transform");
         exchange.getResponseHeaders().set("Connection", "keep-alive");
         exchange.getResponseHeaders().set("X-Accel-Buffering", "no");
         exchange.sendResponseHeaders(200, 0);
 
-        long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(25);
         try (OutputStream output = exchange.getResponseBody()) {
-            writeSseComment(output, "starweave stream ready");
-            while (System.currentTimeMillis() < deadline
-                    && !Thread.currentThread().isInterrupted()) {
-                JSONObject batch = StarweaveSessionApiBridge.awaitEventBatch(
-                        groupId, sessionId, after, generation, 10_000L);
+            writeSseComment(output, readyComment);
+            while (!Thread.currentThread().isInterrupted()) {
+                JSONObject batch = nextBatch.apply(after);
+                if (Thread.currentThread().isInterrupted()
+                        || !registryManager.hasCurrentEnvironmentAccess(exchange)) return;
                 if (batch.getBooleanValue("resyncRequired")) {
                     JSONObject payload = new JSONObject(true);
                     payload.put("firstAvailableSeq", batch.getLongValue("firstAvailableSeq"));
@@ -1529,14 +1762,21 @@ public class ConfigUiServer {
                 }
                 com.alibaba.fastjson.JSONArray values = batch.getJSONArray("events");
                 if (values == null || values.isEmpty()) {
-                    writeSseComment(output, "heartbeat");
+                    long checkpoint = batch.getLongValue("checkpoint");
+                    if (checkpoint > after) {
+                        // A filtered Team stream can advance past events for other members.
+                        after = checkpoint;
+                        writeSse(output, Long.toString(after), "cursor", "{}");
+                    } else {
+                        writeSseComment(output, "heartbeat");
+                    }
                     continue;
                 }
                 for (int i = 0; i < values.size(); i++) {
                     JSONObject event = values.getJSONObject(i);
                     after = Math.max(after, event.getLongValue("eventSeq"));
                     writeSse(output, Long.toString(event.getLongValue("eventSeq")),
-                            "starweave", event.toJSONString());
+                            eventName, event.toJSONString());
                 }
             }
         }
@@ -1867,32 +2107,16 @@ public class ConfigUiServer {
         }
 
         // Validate Team ownership before committing streaming headers.
-        StarweaveTeamApiBridge.events(after, teamId, teamMemberId);
-        exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
-        exchange.getResponseHeaders().set("Cache-Control", "no-cache, no-transform");
-        exchange.getResponseHeaders().set("Connection", "keep-alive");
-        exchange.getResponseHeaders().set("X-Accel-Buffering", "no");
-        exchange.sendResponseHeaders(200, 0);
-
-        long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(25);
-        try (OutputStream output = exchange.getResponseBody()) {
-            writeSseComment(output, "starweave team stream ready");
-            while (System.currentTimeMillis() < deadline
-                    && !Thread.currentThread().isInterrupted()) {
-                com.alibaba.fastjson.JSONArray values = StarweaveTeamApiBridge.awaitEvents(
-                        after, teamId, teamMemberId, 10_000L);
-                if (values.isEmpty()) {
-                    writeSseComment(output, "heartbeat");
-                    continue;
-                }
-                for (int i = 0; i < values.size(); i++) {
-                    JSONObject event = values.getJSONObject(i);
-                    after = Math.max(after, event.getLongValue("eventSeq"));
-                    writeSse(output, Long.toString(event.getLongValue("eventSeq")),
-                            "starweave-team", event.toJSONString());
-                }
-            }
+        try {
+            StarweaveTeamApiBridge.events(after, teamId, teamMemberId);
+        } catch (RuntimeException stale) {
+            sendStarweaveError(exchange, null, stale);
+            return;
         }
+        String streamEpoch = param(exchange, "streamEpoch");
+        serveStarweaveEvents(exchange, after, "starweave-team", "starweave team stream ready",
+                cursor -> StarweaveTeamApiBridge.awaitEventBatch(cursor, teamId,
+                        teamMemberId, streamEpoch, 10_000L));
     }
 
     private void handleStarweaveTeamResources(HttpExchange exchange, String action)

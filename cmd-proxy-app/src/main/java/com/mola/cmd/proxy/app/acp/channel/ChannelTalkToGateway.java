@@ -8,11 +8,14 @@ import com.mola.cmd.proxy.app.acp.channel.model.ChannelSendResult;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelDeliveryContext;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelOutboundTarget;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnContext;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnProgress;
+import com.mola.cmd.proxy.app.acp.channel.wecom.WeComProtocol;
 import com.mola.cmd.proxy.app.acp.talkto.ExternalTalkToContactProvider;
 import com.mola.cmd.proxy.app.acp.talkto.ExternalTalkToGateway;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToRequest;
 import com.mola.cmd.proxy.app.acp.talkto.model.ExternalTalkToContact;
 
+import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.Comparator;
@@ -21,11 +24,20 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Bounded turn-scoped route store and outbound channel gateway. */
 public final class ChannelTalkToGateway implements ExternalTalkToGateway, ExternalTalkToContactProvider {
+    private static final Logger logger = LoggerFactory.getLogger(ChannelTalkToGateway.class);
     private static final String PREFIX = "channel:";
+    private static final String THINKING_PLACEHOLDER = "<think></think>";
+    private static final int MAX_STREAM_CONTENT_BYTES = 20_480;
     private static final long DEFAULT_TTL_MS = 24L * 60L * 60L * 1000L;
     private static final int DEFAULT_MAX_ROUTES = 10_000;
 
@@ -35,6 +47,13 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
     private final SecureRandom random = new SecureRandom();
     private final long ttlMs;
     private final int maxRoutes;
+    private final ThreadPoolExecutor progressSender = new ThreadPoolExecutor(4, 4, 30,
+            TimeUnit.SECONDS, new ArrayBlockingQueue<>(DEFAULT_MAX_ROUTES), task -> {
+                Thread thread = new Thread(task, "wecom-turn-progress");
+                thread.setDaemon(true);
+                return thread;
+            });
+    private volatile boolean progressEnabled = true;
 
     public ChannelTalkToGateway(Map<String, ChannelAdapter> adapters) {
         this(adapters, Collections.emptyMap(), DEFAULT_TTL_MS, DEFAULT_MAX_ROUTES);
@@ -56,6 +75,7 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         this.configs = configs;
         this.ttlMs = ttlMs;
         this.maxRoutes = maxRoutes;
+        progressSender.allowCoreThreadTimeOut(true);
     }
 
     public String createRoute(String channelId, ChannelReplyRoute route) {
@@ -121,12 +141,109 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
     }
 
     public void discard(String target) {
-        routes.remove(target);
+        RouteEntry entry = routes.remove(target);
+        if (entry != null) updateProgress(entry, ChannelTurnProgress.FAILED);
     }
 
     @Override
     public void release(String target) {
         discard(target);
+    }
+
+    public void setWeComProgressEnabled(boolean enabled) {
+        if (progressEnabled == enabled) return;
+        progressEnabled = enabled;
+        for (RouteEntry entry : routes.values()) {
+            synchronized (entry) {
+                if (!enabled && entry.progressOpened && !entry.progressFinished) {
+                    entry.hideProgress = true;
+                }
+                scheduleProgress(entry);
+            }
+        }
+    }
+
+    @Override
+    public void updateChannelProgress(String target, ChannelTurnProgress progress) {
+        RouteEntry entry = routes.get(target);
+        if (entry != null) updateProgress(entry, progress);
+    }
+
+    private void updateProgress(RouteEntry entry, ChannelTurnProgress progress) {
+        synchronized (entry) {
+            if (entry.progress != null && (entry.progress.isTerminal()
+                    || entry.progress.ordinal() > progress.ordinal())) return;
+            if (entry.progress == null && progress.isTerminal()
+                    && progress != ChannelTurnProgress.CANCELLED) return;
+            entry.progress = progress;
+            if (progress.isTerminal() && !progressEnabled && !entry.progressOpened) {
+                entry.progressFinished = true;
+            }
+            scheduleProgress(entry);
+        }
+    }
+
+    // The caller holds the entry monitor. Lifecycle events enqueue work without waiting for WeCom.
+    private void scheduleProgress(RouteEntry entry) {
+        if (entry.progress == null || entry.progressFinished || entry.preciseConsumed || entry.preciseInFlight
+                || entry.progressScheduled || trim(entry.route.getRequestId()).isEmpty()) return;
+        if (entry.progressOpened && progressEnabled && !entry.hideProgress && !entry.progress.isTerminal()) return;
+        ChannelAdapter adapter = adapters.get(entry.channelId);
+        if (!(adapter instanceof ChannelAdapter.TurnProgress)) return;
+        if (progressEnabled && !entry.progress.isTerminal() && entry.streamId == null) {
+            entry.streamId = WeComProtocol.requestId("stream");
+            entry.progressAdapter = (ChannelAdapter.TurnProgress) adapter;
+        }
+        if (entry.streamId == null || adapter != entry.progressAdapter
+                || (!progressEnabled && !entry.progressOpened)) return;
+        entry.progressScheduled = true;
+        try {
+            progressSender.execute(() -> sendProgress(entry));
+        } catch (RejectedExecutionException e) {
+            entry.progressScheduled = false;
+            if (!progressSender.isShutdown()) {
+                logger.warn("WeCom progress queue is full, channelId={}", entry.channelId);
+            }
+        }
+    }
+
+    private void sendProgress(RouteEntry entry) {
+        entry.sendLock.lock();
+        try {
+            while (true) {
+                String content;
+                boolean finish;
+                synchronized (entry) {
+                    boolean hidden = entry.hideProgress || !progressEnabled;
+                    finish = hidden || entry.progress.isTerminal();
+                    if (entry.progressFinished || entry.progressAdapter != adapters.get(entry.channelId)
+                            || (finish ? !entry.progressOpened : entry.progressOpened)) {
+                        entry.progressScheduled = false;
+                        return;
+                    }
+                    entry.progressOpened = true;
+                    entry.progressFinished = finish;
+                    content = !finish ? THINKING_PLACEHOLDER
+                            : entry.progress == ChannelTurnProgress.CANCELLED ? "" : entry.streamReplyContent;
+                }
+                ChannelSendResult result = sendStreamFrame(entry, content, finish);
+                if (!result.isSuccess()) {
+                    logger.warn("WeCom stream send failed, channelId={}, finish={}, reason={}",
+                            entry.channelId, finish, result.getError());
+                }
+            }
+        } finally {
+            entry.sendLock.unlock();
+        }
+    }
+
+    private ChannelSendResult sendStreamFrame(RouteEntry entry, String content, boolean finish) {
+        try {
+            return entry.progressAdapter.sendProgress(entry.route, entry.streamId, content, finish);
+        } catch (RuntimeException e) {
+            logger.warn("WeCom stream send failed, channelId={}, finish={}", entry.channelId, finish, e);
+            return ChannelSendResult.failure(safeError(e.getMessage()));
+        }
     }
 
     @Override
@@ -165,13 +282,50 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
             }
             ChannelAdapter adapter = adapters.get(entry.channelId);
             if (adapter == null) return failure("信道当前不可用。");
-            if (!entry.preciseConsumed) {
-                return deliverFirstReply(entry, adapter, request.getContent());
+            boolean precise;
+            boolean stream;
+            synchronized (entry) {
+                if (entry.progress == ChannelTurnProgress.CANCELLED) {
+                    return failure("回复轮次已取消。");
+                }
+                stream = !system && entry.streamId != null && adapter == entry.progressAdapter
+                        && progressEnabled && !entry.hideProgress && !entry.progressFinished
+                        && !entry.progress.isTerminal();
+                if (stream) entry.progressOpened = true;
+                precise = !entry.preciseConsumed && entry.streamId == null;
+                if (precise) entry.preciseInFlight = true;
+            }
+            if (stream) return deliverStreamReply(entry, request.getContent());
+            if (precise) {
+                try {
+                    return deliverFirstReply(entry, adapter, request.getContent());
+                } finally {
+                    synchronized (entry) {
+                        entry.preciseInFlight = false;
+                        scheduleProgress(entry);
+                    }
+                }
             }
             return deliverFollowUp(entry, adapter, request.getContent());
         } finally {
             entry.sendLock.unlock();
         }
+    }
+
+    private String deliverStreamReply(RouteEntry entry, String content) {
+        String combined = entry.streamReplyContent.isEmpty()
+                ? content : entry.streamReplyContent + "\n\n" + content;
+        if (combined.getBytes(StandardCharsets.UTF_8).length > MAX_STREAM_CONTENT_BYTES) {
+            return failure("企微气泡累计正文超过 20 KiB，请缩短本次回复。");
+        }
+        ChannelSendResult result = sendStreamFrame(entry, combined, false);
+        if (result.isSuccess() || "ack timeout".equals(result.getError())) {
+            entry.streamReplyContent = combined;
+        }
+        if (result.isSuccess()) {
+            return "[talkTo 结果]\n已发送到当前会话。";
+        }
+        return failure("信道流式回复失败：" + safeError(result.getError()));
     }
 
     private String deliverFirstReply(RouteEntry entry, ChannelAdapter adapter, String content) {
@@ -275,7 +429,10 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         return false;
     }
 
-    public void clear() { routes.clear(); }
+    public void clear() {
+        routes.clear();
+        progressSender.shutdownNow();
+    }
     int routeCount() { cleanupExpired(); return routes.size(); }
 
     private void cleanupExpired() {
@@ -383,7 +540,16 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         private final long expiresAt;
         private final String ownerKey;
         private final ReentrantLock sendLock = new ReentrantLock(true);
-        private boolean preciseConsumed;
+        private volatile boolean preciseConsumed;
+        private boolean preciseInFlight;
+        private ChannelTurnProgress progress;
+        private String streamReplyContent = "";
+        private boolean progressScheduled;
+        private boolean progressOpened;
+        private boolean progressFinished;
+        private boolean hideProgress;
+        private String streamId;
+        private ChannelAdapter.TurnProgress progressAdapter;
 
         private RouteEntry(String channelId, ChannelReplyRoute route,
                            long createdAt, long expiresAt, String ownerKey,

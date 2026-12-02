@@ -66,11 +66,10 @@ public class ConversationHistoryManager {
     private final Map<String, com.mola.cmd.proxy.app.acp.common.ChatHistoryPages> uiPages = new java.util.concurrent.ConcurrentHashMap<>();
 
     public synchronized com.alibaba.fastjson.JSONObject uiHistoryPage(String sessionId, String before, int limit,
-            java.util.function.Supplier<com.alibaba.fastjson.JSONObject> projection) {
+            boolean includeLiveTurn, java.util.function.Supplier<com.alibaba.fastjson.JSONObject> projection) {
         Path directory = sessionBaseDir.resolve(sessionId).normalize();
         if (!directory.startsWith(sessionBaseDir.normalize())) throw new IllegalArgumentException("会话位置无效");
-        ensureCurrentUiIdentities();
-        StringBuilder version = new StringBuilder("v1:");
+        StringBuilder version = new StringBuilder("v2:");
         try {
             if (Files.isDirectory(directory)) try (Stream<Path> files = Files.list(directory)) {
                 for (Path path : files.filter(p -> p.getFileName().toString().startsWith("turn_") && p.toString().endsWith(".json")).sorted().collect(java.util.stream.Collectors.toList())) {
@@ -78,8 +77,12 @@ public class ConversationHistoryManager {
                 }
             }
         } catch (IOException e) { throw new IllegalStateException("会话历史读取失败", e); }
-        String memory = PRETTY_GSON.toJson(currentTurn) + PRETTY_GSON.toJson(acceptedUiMessages) + PRETTY_GSON.toJson(streamingAssistant);
-        version.append(UUID.nameUUIDFromBytes(memory.getBytes(StandardCharsets.UTF_8)));
+        if (includeLiveTurn) {
+            ensureCurrentUiIdentities();
+            String memory = PRETTY_GSON.toJson(currentTurn) + PRETTY_GSON.toJson(acceptedUiMessages)
+                    + PRETTY_GSON.toJson(streamingAssistant);
+            version.append(UUID.nameUUIDFromBytes(memory.getBytes(StandardCharsets.UTF_8)));
+        }
         return uiPages.computeIfAbsent(sessionId, id -> new com.mola.cmd.proxy.app.acp.common.ChatHistoryPages(directory.resolve("ui-message-pages"), sessionBaseDir + "\n" + id))
                 .page(version.toString(), projection, before, limit);
     }
@@ -93,8 +96,12 @@ public class ConversationHistoryManager {
 
     /** UI snapshot includes partial output; model history remains unchanged. */
     public synchronized List<ContextMessage> getUiHistory(String sessionId) {
+        return getUiHistory(sessionId, true);
+    }
+
+    public synchronized List<ContextMessage> getUiHistory(String sessionId, boolean includeLiveTurn) {
         List<ContextMessage> result = new ArrayList<>();
-        for (ContextMessage message : getFullHistory(sessionId)) {
+        for (ContextMessage message : getFullHistory(sessionId, includeLiveTurn)) {
             if (message.isUiHidden()) continue;
             if (UI_ASSISTANT_SEGMENT.equals(message.getEventType())) {
                 JsonObject data = message.getEventData();
@@ -103,8 +110,10 @@ public class ConversationHistoryManager {
                         .withIdentity(message.getMessageId(), message.getRevision()));
             } else result.add(message);
         }
-        result.addAll(acceptedUiMessages.values());
-        if (streamingAssistant != null) result.add(streamingAssistant);
+        if (includeLiveTurn) {
+            result.addAll(acceptedUiMessages.values());
+            if (streamingAssistant != null) result.add(streamingAssistant);
+        }
         return result;
     }
 
@@ -145,7 +154,9 @@ public class ConversationHistoryManager {
                                             List<String> attachments, String messageId) {
         if (messageId != null) acceptedUiMessages.remove(messageId);
         currentTurn.add(new ContextMessage(ContextMessage.Role.USER, content, origin, attachments)
-                .withIdentity(messageId, 1L));
+                .withIdentity(messageId, 1L)
+                .withUiHidden(origin == ContextMessage.UserOrigin.CONTEXT_HANDOFF
+                        || origin == ContextMessage.UserOrigin.CONTEXT_RESUME));
     }
 
     /** 累积的文件绝对路径（去重） */
@@ -716,6 +727,10 @@ public class ConversationHistoryManager {
      * 获取完整的会话上下文（磁盘 + 内存未落盘部分）。
      */
     public synchronized List<ContextMessage> getFullHistory(String sessionId) {
+        return getFullHistory(sessionId, true);
+    }
+
+    public synchronized List<ContextMessage> getFullHistory(String sessionId, boolean includeLiveTurn) {
         List<ContextMessage> result = new ArrayList<>();
         if (sessionId != null) {
             Path sessionDir = sessionBaseDir.resolve(sessionId);
@@ -745,8 +760,10 @@ public class ConversationHistoryManager {
             }
         }
         // 首次展示时补稳定标识，随后 flush 持久化同一 ID，游标不会随落盘失效。
-        ensureCurrentUiIdentities();
-        result.addAll(currentTurn);
+        if (includeLiveTurn) {
+            ensureCurrentUiIdentities();
+            result.addAll(currentTurn);
+        }
         return Collections.unmodifiableList(result);
     }
 

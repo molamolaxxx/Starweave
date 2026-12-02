@@ -71,7 +71,8 @@ const server = http.createServer((req,res) => {
   // Source and derived links open the related task in both directions.
   await page.evaluate(()=>{
    const previousApi=api;
-   window.childTask={...pool[0],id:'task-child',name:'派生任务',sourceTask:{id:'task-one',name:'公开任务'}};
+   window.childTask={...pool[0],id:'task-child',name:'派生任务',sourceTask:{id:'task-one',name:'公开任务'},
+    sourceSession:{session_id:'publisher-session'},targetSession:{session_id:'executor-session'}};
    api=async(url,options)=>{
     if(url.endsWith('/task-child'))return new Response(JSON.stringify({accepted:true,data:{task:childTask,sourceTask:{id:'task-one',name:'公开任务',deleted:false},derivedTasks:{items:[],total:0,page:1,pageSize:20}}}));
     if(url.endsWith('/task-one'))return new Response(JSON.stringify({accepted:true,data:{task:pool[0],derivedTasks:{items:[{id:'task-child',name:'派生任务'}],total:1,page:1,pageSize:20}}}));
@@ -79,18 +80,46 @@ const server = http.createServer((req,res) => {
    };
    return openTaskEdit('task-child',true);
   });
-  assert.match(await page.locator('#taskRelations').innerText(),/来源任务/);
+  assert.match(await page.locator('#taskRelations').innerText(),/来源待办任务/);
+  assert.equal(await page.locator('#taskSourceSession').innerText(),'publisher-session');
+  assert.equal(await page.locator('#taskTargetSession').innerText(),'executor-session');
   await page.locator('[data-related-task="task-one"]').click();
   await page.waitForFunction(()=>taskEditor.task.id==='task-one');
+  assert.equal(await page.locator('#taskSourceSession').innerText(),'—');
+  assert.equal(await page.locator('#taskTargetSession').innerText(),'—');
   assert.match(await page.locator('#taskRelations').innerText(),/派生任务/);
   await page.locator('[data-related-task="task-child"]').click();
   await page.waitForFunction(()=>taskEditor.task.id==='task-child');
   await page.evaluate(()=>renderTaskRelations({task:childTask,sourceTask:{id:'task-one',name:'公开任务',deleted:true}}));
-  assert.match(await page.locator('#taskRelations').innerText(),/来源任务已删除/);
+  assert.match(await page.locator('#taskRelations').innerText(),/来源待办任务已删除/);
   assert.equal(await page.locator('[data-related-task="task-one"]').count(),0);
   await page.evaluate(()=>renderTaskRelations({task:childTask,derivedTasks:{items:Array.from({length:20},(_,i)=>({id:'derived-'+i,name:'派生任务 '+i+'：较长的任务说明用于验证关联记录区域独立滚动'})),total:20,page:1,pageSize:20}}));
   assert.ok((await page.locator('#taskRelations').boundingBox()).height<=161);
   assert.ok(await page.locator('#taskRelations').evaluate(el=>el.scrollHeight>el.clientHeight));
-  assert.deepEqual(errors,[]);await page.close();console.log(`Task pool create/assign/retry passed: ${width}px`);
+  await page.locator('#taskDialog .dialog-close').click();
+  for (const lane of ['ordinary', 'team-history', 'team-live']) {
+   const team = lane !== 'ordinary';
+   const currentPage = team ? 'teams' : 'sessions';
+   await page.evaluate(async ({lane, team, currentPage}) => {
+    if (activePage !== currentPage) {
+     switchPage(currentPage);
+     await loadStarweaveSessions(false);
+    }
+    const payload = {taskId:'task-one', name:'公开任务'};
+    const messages = document.getElementById(team ? 'teamSessionMessages' : 'starSessionMessages');
+    messages.innerHTML = lane === 'ordinary' ? eventCardHtml({kind:'TASK_ASSIGNED', payload})
+     : lane === 'team-history' ? teamPersistedEventHtml({eventType:'TASK_ASSIGNED', payload})
+     : teamLiveItemHtml({kind:'TASK_ASSIGNED', payload});
+    if (team) showDialog('teamSessionDialog');
+   }, {lane, team, currentPage});
+   const card = page.locator((team ? '#teamSessionMessages' : '#starSessionMessages') + ' .task-card-open');
+   await card.click();
+   await page.waitForFunction(() => taskEditor.mode === 'view' && taskEditor.task?.id === 'task-one');
+   assert.equal(await page.locator('.nav-item.active').getAttribute('data-page'), currentPage, lane);
+   await page.locator('#taskDialog .dialog-close').click();
+   assert.equal(await page.locator('#taskDialog').isVisible(), false, lane);
+   assert.equal(await card.isVisible(), true, lane);
+  }
+  assert.deepEqual(errors,[]);await page.close();console.log(`Task pool and in-session task dialogs passed: ${width}px`);
  }}finally{await browser.close();await new Promise(resolve=>server.close(resolve));}
 })().catch(e=>{console.error(e);process.exitCode=1;});

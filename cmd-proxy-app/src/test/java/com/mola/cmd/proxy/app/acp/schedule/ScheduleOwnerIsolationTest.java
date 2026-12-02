@@ -320,6 +320,7 @@ public class ScheduleOwnerIsolationTest {
         awaitExecutionCount(root, "DEFERRED", 1);
         assertSame(delivery, actualDelivery.get());
         assertTrue(actualPrompt.get().contains("已绑定创建时的原始外部信道会话"));
+        assertTrue(actualPrompt.get().contains("最终输出不会自动发送到该会话"));
         assertTrue(actualPrompt.get().contains("target 必须精确设置为“回复”"));
         assertFalse(actualPrompt.get().contains("user-a"));
     }

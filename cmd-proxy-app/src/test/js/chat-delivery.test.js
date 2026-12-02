@@ -39,8 +39,8 @@ test('snapshot reconnects from lower replay boundary and stale snapshots cannot 
  const c=fixture(),history=deferred();let connects=0;c.connectTeamSessionStream=()=>connects++;
  c.teamSessionPost=op=>op==='history'?history.promise:Promise.resolve({});
  const loading=c.loadTeamSessionSnapshot();assert.equal(c.teamSession.loading,true);
- history.resolve({sessionId:'new',replayAfter:7,messages:[{role:'USER',messageId:'u',content:'你好'}]});await loading;
- assert.equal(c.teamSession.lastSeq,7);assert.equal(c.teamSession.members[0].sessionId,'new');assert.equal(connects,1);
+ history.resolve({sessionId:'new',replayAfter:7,streamEpoch:'stream-1',messages:[{role:'USER',messageId:'u',content:'你好'}]});await loading;
+ assert.equal(c.teamSession.lastSeq,7);assert.equal(c.teamSession.streamEpoch,'stream-1');assert.equal(c.teamSession.members[0].sessionId,'new');assert.equal(connects,1);
  const late=deferred();c.teamSessionPost=op=>op==='history'?late.promise:Promise.resolve({});const old=c.loadTeamSessionSnapshot();c.teamSession.teamMemberId='other';late.resolve({sessionId:'wrong',messages:[]});await old;assert.equal(c.teamSession.members[0].sessionId,'new');
 });
 test('a send response after switching members does not refresh the new conversation',async()=>{
@@ -68,7 +68,7 @@ test('attachments appear immediately and remain attached after acknowledgement',
 test('definite rejection marks the existing bubble as failed',async()=>{
  for(const send of ['sendStarweaveMessage','sendTeamSessionMessage']){
   const c=fixture();c.fetch=async()=>({ok:false,json:async()=>({accepted:false,message:'busy'})});c.loadTeamSessionSnapshot=async()=>{};
-  await c[send]();const entry=Object.values(c.chatOutbox)[0];assert.equal(entry.status,'failed');assert.match(c.pendingChatHtml(entry.scope,'old'),/发送失败：busy/);
+  await c[send]();const entry=Object.values(c.chatOutbox)[0];assert.equal(entry.status,'failed');assert.match(c.pendingChatHtml(entry.scope,entry.sessionId),/发送失败：busy/);
  }
 });
 test('snapshot replay preserves distinct task cards and renders each event once',()=>{
@@ -78,12 +78,24 @@ test('snapshot replay preserves distinct task cards and renders each event once'
  c.teamSession.messages=[{payload:{eventId:'one'}},{payload:{eventId:'one'}},{payload:{eventId:'two'}}];
  c.renderTeamSessionMessages();assert.equal(c.document.getElementById('teamSessionMessages').innerHTML,'[one][two]');
 });
-test('disconnect reloads history before replay and ignores an old stream error',async()=>{
- const c=fixture();vm.runInContext('connectTeamSessionStream = '+source.match(/function connectTeamSessionStream\(\).*\n/)[0],c);
- const timers=[];c.setTimeout=fn=>timers.push(fn);c.EventSource=function(){this.addEventListener=()=>{};this.close=()=>{}};
- let loads=0;c.loadTeamSessionSnapshot=async()=>loads++;
- c.connectTeamSessionStream();const old=c.teamSession.stream;old.onerror();assert.equal(c.teamSession.stream,null);timers.shift()();assert.equal(loads,1);
- c.connectTeamSessionStream();const next=c.teamSession.stream;old.onerror();assert.equal(c.teamSession.stream,next);assert.equal(timers.length,0);
+test('team stream resumes transient disconnects and reloads history for invalid cursors or terminal errors',()=>{
+ const c=fixture();
+ vm.runInContext(source.slice(source.indexOf('function connectTeamSessionStream(){'),source.indexOf('function renderTeamSessionUploads(){')),c);
+ c.teamSession.lastSeq=7;c.teamSession.streamEpoch='stream-1';
+ const timers=[];c.setTimeout=fn=>timers.push(fn);
+ c.EventSource=function(url){
+  this.url=url;this.readyState=0;this.handlers={};
+  this.addEventListener=(type,handler)=>this.handlers[type]=handler;
+  this.close=()=>{this.readyState=2};
+ };
+ c.connectTeamSessionStream();const old=c.teamSession.stream;
+ assert.match(old.url,/after=7&streamEpoch=stream-1/);
+ old.onerror();c.connectTeamSessionStream();assert.equal(c.teamSession.stream,old);assert.equal(timers.length,0);
+ old.handlers.RESYNC_REQUIRED();assert.equal(c.teamSession.stream,null);assert.equal(timers.length,1);
+ timers.length=0;c.chatRecoveryTimer=0;
+ c.connectTeamSessionStream();const next=c.teamSession.stream;
+ old.onerror();assert.equal(c.teamSession.stream,next);assert.equal(timers.length,0);
+ next.readyState=2;next.onerror();assert.equal(c.teamSession.stream,null);assert.equal(timers.length,1);
 });
 test('a failed history request reconnects instead of leaving the conversation frozen',async()=>{
  const c=fixture();let connects=0;c.connectTeamSessionStream=()=>connects++;c.teamSessionPost=async()=>{throw Error('network')};
@@ -92,4 +104,29 @@ test('a failed history request reconnects instead of leaving the conversation fr
 test('server error cannot falsely claim that a potentially accepted send failed',async()=>{
  const c=fixture();c.fetch=async()=>({ok:false,status:504,json:async()=>({message:'timeout'})});c.loadTeamSessionSnapshot=async()=>{};
  await c.sendTeamSessionMessage();assert.equal(Object.values(c.chatOutbox)[0].status,'unknown');
+});
+
+test('a missed acceptance event cannot pin a previous session message under new replies',async()=>{
+ for(const send of ['sendStarweaveMessage','sendTeamSessionMessage']){
+  const c=fixture(),http=deferred(),team=send==='sendTeamSessionMessage';
+  c.fetch=()=>http.promise;c.loadTeamSessionSnapshot=async()=>{};
+  const sending=c[send](),entry=Object.values(c.chatOutbox)[0];
+  const session=team?c.teamSession.members[0]:c.starSessions.items[0],previous=session.sessionId;
+  assert.match(c.pendingChatHtml(entry.scope,previous),/你好/);
+  session.sessionId='continued';
+  assert.equal(c.pendingChatHtml(entry.scope,session.sessionId),'');
+  const command=team?{accepted:true,data:{sessionId:previous}}:{accepted:true};
+  http.resolve({ok:true,json:async()=>({accepted:true,data:command})});await sending;
+  assert.equal(c.pendingChatHtml(entry.scope,session.sessionId),'');
+  assert.match(c.pendingChatHtml(entry.scope,previous),/你好/);
+  c.confirmChatMessage(entry.id);
+  assert.equal(c.pendingChatHtml(entry.scope,previous),'');
+ }
+});
+test('a send acknowledged in a new session during wake appears when metadata catches up',async()=>{
+ const c=fixture();c.loadTeamSessionSnapshot=async()=>{};
+ c.fetch=async()=>({ok:true,json:async()=>({accepted:true,data:{accepted:true,data:{sessionId:'wake'}}})});
+ await c.sendTeamSessionMessage();
+ assert.match(c.pendingChatHtml(c.teamChatScope(),'wake'),/你好/);
+ assert.equal(c.pendingChatHtml(c.teamChatScope(),'unrelated'),'');
 });

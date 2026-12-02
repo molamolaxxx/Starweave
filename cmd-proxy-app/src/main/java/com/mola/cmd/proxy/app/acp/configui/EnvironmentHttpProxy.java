@@ -3,11 +3,15 @@ package com.mola.cmd.proxy.app.acp.configui;
 import com.sun.net.httpserver.HttpExchange;
 import okhttp3.*;
 import okio.BufferedSink;
+import okio.BufferedSource;
 import java.io.*;
 import java.net.URLDecoder;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Semaphore;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 /** 本机与注册环境共用的字节流代理，不解释业务内容、不重放修改请求。 */
 public final class EnvironmentHttpProxy implements AutoCloseable {
@@ -16,6 +20,15 @@ public final class EnvironmentHttpProxy implements AutoCloseable {
             .connectTimeout(5, TimeUnit.SECONDS).readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS).retryOnConnectionFailure(false)
             .followRedirects(false).followSslRedirects(false).build();
+    private final Semaphore notificationSlots = new Semaphore(64);
+    private final OkHttpClient notificationClient = createNotificationClient();
+    private static OkHttpClient createNotificationClient() {
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(64);
+        dispatcher.setMaxRequestsPerHost(64);
+        return new OkHttpClient.Builder().dispatcher(dispatcher).connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS).retryOnConnectionFailure(false).followRedirects(false).build();
+    }
     private final Set<Call> active = ConcurrentHashMap.newKeySet();
     private volatile boolean closed;
 
@@ -86,6 +99,49 @@ public final class EnvironmentHttpProxy implements AutoCloseable {
             }
         } finally { active.remove(call); call.cancel(); exchange.close(); }
     }
+    /** Subscribes to one environment on behalf of a same-origin browser stream. */
+    Call subscribeTaskNotifications(HttpExchange exchange, int port, Consumer<String> receive, IntConsumer ended) {
+        if (closed || !notificationSlots.tryAcquire()) return null;
+        Request.Builder request = new Request.Builder()
+                .url("http://127.0.0.1:" + port + "/api/starweave/v1/tasks/notifications")
+                .header(PROXY_HEADER, "1").header("Connection", "close");
+        for (String name : Arrays.asList("Host", "Origin", "Sec-Fetch-Site", "Cookie")) {
+            List<String> values = exchange.getRequestHeaders().get(name);
+            if (values != null) for (String value : values) request.addHeader(name, value);
+        }
+        Call call = notificationClient.newCall(request.build());
+        active.add(call);
+        call.enqueue(new Callback() {
+            private void finish(int status) {
+                active.remove(call);
+                notificationSlots.release();
+                ended.accept(status);
+            }
+
+            @Override public void onFailure(Call failure, IOException error) { finish(0); }
+
+            @Override public void onResponse(Call success, Response response) {
+                try (Response upstream = response) {
+                    if (!upstream.isSuccessful() || upstream.body() == null
+                            || !upstream.header("Content-Type", "").startsWith("text/event-stream")) return;
+                    BufferedSource input = upstream.body().source();
+                    boolean assignment = false;
+                    while (!input.exhausted()) {
+                        String line = input.readUtf8LineStrict(8192);
+                        if (assignment && line.startsWith("data: ")) receive.accept(line.substring(6));
+                        if (line.isEmpty()) assignment = false;
+                        else if (line.startsWith("event: ")) assignment = line.equals("event: task-assigned");
+                    }
+                } catch (IOException disconnected) {
+                    // The downstream subscription reconnects without replaying missed events.
+                } finally {
+                    finish(response.code());
+                }
+            }
+        });
+        return call;
+    }
+
     public static String stripInstanceParam(String rawQuery) {
         if (rawQuery == null || rawQuery.isEmpty()) return "";
         StringJoiner result = new StringJoiner("&");
@@ -106,5 +162,7 @@ public final class EnvironmentHttpProxy implements AutoCloseable {
     @Override public void close() {
         closed = true; for (Call call : active) call.cancel();
         client.connectionPool().evictAll(); client.dispatcher().executorService().shutdownNow();
+        notificationClient.connectionPool().evictAll();
+        notificationClient.dispatcher().executorService().shutdownNow();
     }
 }

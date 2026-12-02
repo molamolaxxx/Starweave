@@ -513,8 +513,8 @@ public class ScheduleTaskManager {
                         task.getTitle(), task.getPrompt());
                 if (task.getChannelDeliveryContext() != null) {
                     prompt += "\n\n[定时任务投递]\n"
-                            + "本任务已绑定创建时的原始外部信道会话。请直接生成应送达用户的最终内容；"
-                            + "如需调用 talk_to，target 必须精确设置为“回复”。"
+                            + "本任务已绑定创建时的原始外部信道会话。最终输出不会自动发送到该会话。"
+                            + "仅在任务要求通知时调用 talk_to，target 必须精确设置为“回复”。"
                             + "不要查询历史记录、猜测 userid 或改用默认信道目标。";
                 }
                 String effectiveGroupName = resolveGroupName(

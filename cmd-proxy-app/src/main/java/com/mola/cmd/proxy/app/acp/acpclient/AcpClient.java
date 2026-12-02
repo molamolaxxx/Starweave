@@ -3,6 +3,7 @@ package com.mola.cmd.proxy.app.acp.acpclient;
 import com.google.gson.*;
 import com.mola.cmd.proxy.app.acp.AcpRobotParam;
 import com.mola.cmd.proxy.app.acp.AutoNewSessionConfig;
+import com.mola.cmd.proxy.app.acp.ContextContinuationConfig;
 import com.mola.cmd.proxy.app.acp.action.ActionRuntimeRegistry;
 import com.mola.cmd.proxy.app.acp.sessionquery.ConversationQueryService;
 import com.mola.cmd.proxy.app.acp.action.ActionToolService;
@@ -21,6 +22,7 @@ import com.mola.cmd.proxy.app.acp.observation.ObservationManager;
 import com.mola.cmd.proxy.app.acp.schedule.ScheduleTaskManager;
 import com.mola.cmd.proxy.app.acp.schedule.model.ScheduleOwnerKey;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnContext;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnProgress;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelDeliveryContext;
 import com.mola.cmd.proxy.app.acp.mcpauth.McpAuthManager;
 import com.mola.cmd.proxy.app.acp.subagent.SubAgentContextInjector;
@@ -355,7 +357,32 @@ public class AcpClient extends AbstractAcpClient {
                           String prompt, String messageId);
     }
 
-    private NewSessionListener newSessionListener;
+    @FunctionalInterface
+    public interface SessionTransitionListener {
+        void onNewSession(String previousSessionId, String newSessionId,
+                          String prompt, String messageId, boolean continuation);
+    }
+
+    private static final String CONTEXT_HANDOFF_PROMPT =
+            "【系统内部交接】当前会话已达到上下文延续阈值。请将本会话压缩成一份约 2000 token 的交接摘要。"
+            + "记录当前目标、最新用户要求和关键原话、决定及理由、已完成和已验证的结果、待验证事项、"
+            + "阻塞和下一步。保留必要的文件路径、附件名、任务 ID 和关键错误，省略长日志及凭据。"
+            + "如果已有上一份摘要，请将新增进展整合进去。明确标记已授权且仍需执行的工作和等待用户确认的事项。"
+            + "交接轮只制作摘要。通过 MCP 调用 new_session，把摘要传给 prompt。";
+
+    private static final AcpResponseListener CONTEXT_HANDOFF_OUTPUT = new AcpResponseListener() {
+        @Override public void onMessage(String text) {}
+        @Override public void onToolCall(String id, String title, String status, JsonObject update) {}
+        @Override public void onComplete(String response) {}
+        @Override public void onError(Exception error) {}
+    };
+
+    private SessionTransitionListener newSessionListener;
+    private String contextHandoffAttemptedSession;
+    private boolean contextHandoffInProgress;
+    private Runnable contextHandoffReady;
+    private long contextUsageRevision;
+    private boolean contextUsageValidForHandoff;
     private PendingNewSession pendingNewSession;
     private boolean newSessionCancelled;
 
@@ -373,7 +400,23 @@ public class AcpClient extends AbstractAcpClient {
     }
 
     public void setNewSessionListener(NewSessionListener listener) {
+        this.newSessionListener = listener == null ? null
+                : (oldId, newId, prompt, messageId, continuation) ->
+                        listener.onNewSession(oldId, newId, prompt, messageId);
+    }
+
+    public void setSessionTransitionListener(SessionTransitionListener listener) {
         this.newSessionListener = listener;
+    }
+
+    public void setContextHandoffReady(Runnable listener) {
+        contextHandoffReady = listener;
+    }
+
+    /** Covers the internal summary turn and session switch before the resume prompt. */
+    public synchronized boolean isContextHandoffInProgress() {
+        State current = getState();
+        return contextHandoffInProgress && (current == State.BUSY || current == State.STARTING);
     }
 
     private synchronized String executeMcpNewSession(JsonObject arguments) {
@@ -388,13 +431,29 @@ public class AcpClient extends AbstractAcpClient {
         if (pendingNewSession != null) {
             throw new IllegalStateException("已有待执行的新会话请求");
         }
+        String prompt = arguments.get("prompt").getAsString();
+        if (options.isContextHandoff()) {
+            if (prompt.length() > 12_000) {
+                throw new IllegalArgumentException("交接摘要过长，请压缩到 12000 字符以内后重试");
+            }
+            String reference = historyReferenceForSession(sessionId);
+            prompt = "【上下文延续】以下是前一会话的交接摘要。"
+                    + "继续已获授权且尚未完成的工作。需要用户确认的事项请继续等待。"
+                    + "如果没有待执行工作，请等待用户下一条消息。"
+                    + (reference == null ? "" : "\n上一会话引用 " + reference)
+                    + "\n\n" + prompt;
+        }
         pendingNewSession = new PendingNewSession(sessionId, currentLifecycleGeneration(),
-                arguments.get("prompt").getAsString(), options.forNewSession());
+                prompt, options.forNewSession());
         return "已接收，将在本轮结束后创建新会话并执行提示词。";
     }
 
     /** Called only after the old turn has released its MCP/auth context. */
     void finishSuccessfulTurn(long generation, PromptOptions options) {
+        finishSuccessfulTurn(generation, options, false);
+    }
+
+    private void finishSuccessfulTurn(long generation, PromptOptions options, boolean freshUsage) {
         PendingNewSession request;
         synchronized (this) {
             request = pendingNewSession;
@@ -410,7 +469,11 @@ public class AcpClient extends AbstractAcpClient {
                 boolean restarted = false;
                 synchronized (this) {
                     if (!newSessionCancelled && getState() == State.STARTING) {
-                        restartForNewSession();
+                        if (request.options.isContextResume()) {
+                            createContinuationSession();
+                        } else {
+                            restartForNewSession();
+                        }
                         state.set(State.STARTING);
                         restarted = true;
                     }
@@ -422,7 +485,8 @@ public class AcpClient extends AbstractAcpClient {
                 // Owner callbacks can acquire manager locks; never hold the client monitor.
                 if (newSessionListener != null) {
                     newSessionListener.onNewSession(request.sessionId, sessionId,
-                            request.prompt, request.options.getClientMessageId());
+                            request.prompt, request.options.getClientMessageId(),
+                            request.options.isContextResume());
                 }
                 synchronized (this) {
                     if (!newSessionCancelled && getState() == State.STARTING) {
@@ -434,6 +498,11 @@ public class AcpClient extends AbstractAcpClient {
                 finishCancelledNewSession(request);
             } catch (Exception failure) {
                 releaseChannelTurn(request.options);
+                if (request.options.isContextResume()
+                        && java.util.Objects.equals(request.sessionId, sessionId)) {
+                    recoverContextHandoff(State.STARTING, options, failure);
+                    return;
+                }
                 if (setStateIfActive(currentLifecycleGeneration(), State.ERROR)) {
                     notifyAfterTurnFailed();
                     getLiveOutputListener().onError(new IOException("创建新会话并运行失败", failure));
@@ -441,36 +510,76 @@ public class AcpClient extends AbstractAcpClient {
             }
             return;
         }
-        if (compareAndSetStateIfActive(generation, State.BUSY, State.READY)) {
+        if (freshUsage && startContextHandoff(generation, options)) return;
+        finishTurnReady(generation, State.BUSY, options);
+    }
+
+    private void finishTurnReady(long generation, State previous, PromptOptions options) {
+        if (compareAndSetStateIfActive(generation, previous, State.READY)) {
             lastActivityAt.set(System.currentTimeMillis());
+            if (options.isContextHandoff() && contextHandoffReady != null) {
+                try {
+                    contextHandoffReady.run();
+                } catch (RuntimeException error) {
+                    logger.warn("上下文延续结束通知失败, sessionId={}", sessionId, error);
+                }
+            }
             notifyAfterTurnReady();
             if (getState() == State.READY) deliverInboxAfterTurn(generation, options);
         }
     }
 
+    private synchronized boolean startContextHandoff(long generation, PromptOptions options) {
+        ContextContinuationConfig config = robotParam == null ? null : robotParam.getContextContinuation();
+        if (config == null || !config.isEnabled() || newSessionCancelled || compactionInProgress
+                || !contextUsageValidForHandoff
+                || options.isContextHandoff() || options.isContextResume()
+                || queuedWorkCancellationPending.get()
+                || contextUsagePercentage < config.getThresholdPercent() || sessionId == null
+                || sessionId.equals(contextHandoffAttemptedSession)
+                || !agentProvider.supportsClientMcpServers()
+                || !availableActionTools().contains("new_session")
+                || !isLifecycleGenerationActive(generation) || getState() != State.BUSY) {
+            return false;
+        }
+        contextHandoffAttemptedSession = sessionId;
+        try {
+            if (historyManager.getFullHistory(sessionId).stream().anyMatch(message ->
+                    message.getUserOrigin() == ContextMessage.UserOrigin.CONTEXT_HANDOFF)) return false;
+        } catch (RuntimeException failure) {
+            logger.warn("无法确认是否已执行过上下文延续, sessionId={}", sessionId, failure);
+            return false;
+        }
+        if (!compareAndSetStateIfActive(generation, State.BUSY, State.READY)) return false;
+        return sendInternal(CONTEXT_HANDOFF_PROMPT, null, Collections.emptyList(),
+                options.forContextHandoff());
+    }
+
+    private void recoverContextHandoff(State previous, PromptOptions options, Exception error) {
+        logger.warn("上下文延续未完成，保留原会话, sessionId={}", sessionId, error);
+        long generation = currentLifecycleGeneration();
+        if (process != null && process.isAlive()) {
+            finishTurnReady(generation, previous, options);
+        } else if (compareAndSetStateIfActive(generation, previous, State.ERROR)) {
+            notifyAfterTurnFailed();
+            getLiveOutputListener().onError(new IOException("上下文延续失败，已保留原会话", error));
+        }
+    }
+
     private void finishCancelledNewSession(PendingNewSession request) {
         releaseChannelTurn(request.options);
-        if (state.compareAndSet(State.STARTING, State.READY)) notifyAfterTurnReady();
+        if (request.options.isContextResume()) {
+            finishTurnReady(currentLifecycleGeneration(), State.STARTING, request.options);
+        } else if (state.compareAndSet(State.STARTING, State.READY)) {
+            notifyAfterTurnReady();
+        }
     }
 
     /** Retains logical identity and feature wiring, but creates a fresh provider runtime. */
     protected void restartForNewSession() throws IOException {
-        historyManager.forceFlush(sessionId);
-        if (memoryManager != null && historyManager.getTurnCount() > initialTurnCount) {
-            final String oldSession = sessionId;
-            final int oldTurns = historyManager.getTurnCount();
-            historyManager.markMemoryExtractionPending(oldSession, oldTurns);
-        }
+        flushSessionBeforeRotation();
         releaseRuntimeForSleep();
-        lifecycleBoundary();
-        historyManager.reset();
-        initialTurnCount = 0;
-        lastMessageAt.set(0L);
-        contextUsagePercentage = -1D;
-        compactionInProgress = false;
-        acpHarnessReinjectionPending.set(false);
-        restoredSession = false;
-        targetRestoreSessionId = null;
+        resetForNewSession();
         forceNewSession = true;
         state.set(State.SLEEP);
         try {
@@ -480,6 +589,60 @@ public class AcpClient extends AbstractAcpClient {
         }
         lastActivityAt.set(System.currentTimeMillis());
         notifySessionReady();
+    }
+
+    /** Prepare the new provider session before changing the current session identity or history. */
+    private void createContinuationSession() throws IOException {
+        String previous = sessionId;
+        flushSessionBeforeRotation();
+        String next = requestNewSessionId();
+        if (previous.equals(next)) throw new IOException("Provider 返回了原会话 ID");
+        try {
+            applyInitialSessionConfigOptions(next);
+        } catch (IOException | RuntimeException failure) {
+            releaseProviderSession(next);
+            throw failure;
+        }
+        resetForNewSession();
+        setSessionId(next);
+        historyManager.saveLastSessionId(next);
+        releaseProviderSession(previous);
+        lastActivityAt.set(System.currentTimeMillis());
+        notifySessionReady();
+    }
+
+    private void releaseProviderSession(String id) {
+        String method = agentProvider.getSessionCloseMethod();
+        if (method == null || method.trim().isEmpty()) return;
+        JsonObject params = new JsonObject();
+        params.addProperty("sessionId", id);
+        try {
+            sendJson(buildRequest(method.trim(), params));
+        } catch (IOException error) {
+            logger.warn("无法关闭已切换的 ACP 会话, sessionId={}", id, error);
+        }
+    }
+
+    private void flushSessionBeforeRotation() {
+        historyManager.forceFlush(sessionId);
+        if (memoryManager != null && historyManager.getTurnCount() > initialTurnCount) {
+            final String oldSession = sessionId;
+            final int oldTurns = historyManager.getTurnCount();
+            historyManager.markMemoryExtractionPending(oldSession, oldTurns);
+        }
+    }
+
+    private void resetForNewSession() {
+        lifecycleBoundary();
+        historyManager.reset();
+        initialTurnCount = 0;
+        lastMessageAt.set(0L);
+        contextUsagePercentage = -1D;
+        contextUsageValidForHandoff = false;
+        compactionInProgress = false;
+        acpHarnessReinjectionPending.set(false);
+        restoredSession = false;
+        targetRestoreSessionId = null;
     }
 
     /**
@@ -859,6 +1022,12 @@ public class AcpClient extends AbstractAcpClient {
      * 创建全新的 ACP 会话。
      */
     private void newSession() throws IOException {
+        setSessionId(requestNewSessionId());
+        historyManager.saveLastSessionId(getSessionId());
+        logger.info("ACP session 创建成功: {}", getSessionId());
+    }
+
+    private String requestNewSessionId() throws IOException {
         JsonObject params = new JsonObject();
         params.addProperty("cwd", workspacePath);
 
@@ -868,9 +1037,12 @@ public class AcpClient extends AbstractAcpClient {
 
         JsonObject response = sendRequest("session/new", params);
         JsonObject result = response.getAsJsonObject("result");
-        setSessionId(result.get("sessionId").getAsString());
-        historyManager.saveLastSessionId(getSessionId());
-        logger.info("ACP session 创建成功: {}", getSessionId());
+        JsonElement id = result == null ? null : result.get("sessionId");
+        if (id == null || !id.isJsonPrimitive() || !id.getAsJsonPrimitive().isString()
+                || id.getAsString().trim().isEmpty()) {
+            throw new IOException("session/new 返回了无效的会话 ID");
+        }
+        return id.getAsString();
     }
 
 
@@ -944,19 +1116,22 @@ public class AcpClient extends AbstractAcpClient {
 
     private boolean sendInternal(String userInput, List<Map<String, String>> files,
                               Collection<String> localFiles, PromptOptions options) {
-        AcpResponseListener outputListener = executionListener();
+        final PromptOptions effectiveOptions = options == null ? PromptOptions.defaults() : options;
+        AcpResponseListener outputListener = effectiveOptions.isContextHandoff()
+                ? CONTEXT_HANDOFF_OUTPUT : executionListener();
         if (userInput == null || userInput.trim().isEmpty()) {
             outputListener.onError(new IllegalArgumentException("用户输入不能为空"));
             return false;
         }
-        final PromptOptions effectiveOptions = options == null ? PromptOptions.defaults() : options;
-        if (!effectiveOptions.isInboundTalkTo()) consecutiveInboxTurns.set(0);
+        if (!effectiveOptions.isInboundTalkTo() && !effectiveOptions.isContextHandoff()
+                && !effectiveOptions.isContextResume()) consecutiveInboxTurns.set(0);
         final long generation;
         synchronized (this) {
             if (getState() == State.SLEEP || getState() == State.ERROR) {
                 try {
                     prepareForMessage();
                 } catch (IOException | RuntimeException failure) {
+                    releaseChannelTurn(effectiveOptions);
                     outputListener.onError(new IOException("恢复智能体失败", failure));
                     return false;
                 }
@@ -970,6 +1145,7 @@ public class AcpClient extends AbstractAcpClient {
             }
             talkToInterruptRequested = false;
             newSessionCancelled = false;
+            contextHandoffInProgress = effectiveOptions.isContextHandoff();
         }
         acceptedPromptOptions.set(effectiveOptions);
         lastMessageAt.set(System.currentTimeMillis());
@@ -999,8 +1175,9 @@ public class AcpClient extends AbstractAcpClient {
         }
 
         // Only admitted turns may appear in a UI snapshot before the provider starts.
-        historyManager.acceptUiMessage(effectiveOptions.getClientMessageId(),
-                userInput, attachmentNames);
+        if (!effectiveOptions.isContextHandoff() && !effectiveOptions.isContextResume()) {
+            historyManager.acceptUiMessage(effectiveOptions.getClientMessageId(), userInput, attachmentNames);
+        }
 
         AcpResponseListener guardedListener = new LifecycleGuardedAcpResponseListener(
                 outputListener, () -> isLifecycleGenerationActive(generation));
@@ -1009,6 +1186,7 @@ public class AcpClient extends AbstractAcpClient {
         try {
             executor.submit(() -> {
                 boolean succeeded = false;
+                long usageAtStart = contextUsageRevision;
                 Exception turnFailure = null;
                 try {
                     activeMcpListener.set(guardedListener);
@@ -1021,6 +1199,7 @@ public class AcpClient extends AbstractAcpClient {
                         McpAuthManager.getInstance().bind(
                                 authSessionId, authContext, effectiveOptions.getAuthTurnId());
                     }
+                    updateChannelProgress(effectiveOptions, ChannelTurnProgress.RUNNING);
                     sendPrompt(userInput, historyManager.getFileAbsolutePaths(), newImagePaths,
                             attachmentNames, guardedListener, effectiveOptions);
                     completeScheduleExecution(effectiveOptions, true, null);
@@ -1032,6 +1211,7 @@ public class AcpClient extends AbstractAcpClient {
                             e.getClass().getName() + ": " + e.getMessage());
                     releaseMcpAuthBinding(effectiveOptions);
                     logger.error("ACP send 失败", e);
+                    updateChannelProgress(effectiveOptions, ChannelTurnProgress.FAILED);
                     releaseChannelTurn(effectiveOptions);
                     if (!recoverInterruptedTurnFailure(generation, guardedListener, e)) turnFailure = e;
                 } finally {
@@ -1040,10 +1220,22 @@ public class AcpClient extends AbstractAcpClient {
                     acceptedPromptOptions.compareAndSet(effectiveOptions, null);
                     queuedWorkCancellationPending.set(false);
                 }
-                if (succeeded) finishSuccessfulTurn(generation, effectiveOptions);
-                else if (turnFailure != null) finishFailedTurn(generation, guardedListener, turnFailure);
+                try {
+                    if (succeeded) {
+                        finishSuccessfulTurn(generation, effectiveOptions, contextUsageRevision != usageAtStart);
+                    } else if (turnFailure != null && effectiveOptions.isContextHandoff()
+                            && isLifecycleGenerationActive(generation)) {
+                        historyManager.forceFlush(sessionId);
+                        recoverContextHandoff(State.BUSY, effectiveOptions, turnFailure);
+                    } else if (turnFailure != null) {
+                        finishFailedTurn(generation, guardedListener, turnFailure);
+                    }
+                } finally {
+                    clearContextHandoff(effectiveOptions);
+                }
             });
         } catch (RejectedExecutionException e) {
+            clearContextHandoff(effectiveOptions);
             completeScheduleExecution(effectiveOptions, false,
                     e.getClass().getName() + ": " + e.getMessage());
             acceptedPromptOptions.compareAndSet(effectiveOptions, null);
@@ -1057,6 +1249,12 @@ public class AcpClient extends AbstractAcpClient {
             return false;
         }
         return true;
+    }
+
+    private void clearContextHandoff(PromptOptions options) {
+        if (options.isContextHandoff()) {
+            synchronized (this) { contextHandoffInProgress = false; }
+        }
     }
 
     /** Emit the terminal error before reopening admission, after old turn context is released. */
@@ -1154,7 +1352,7 @@ public class AcpClient extends AbstractAcpClient {
 
     /** Coalesce concurrent Agent interrupts for the currently admitted turn. */
     public synchronized boolean requestTalkToInterrupt() throws IOException {
-        if (getState() != State.BUSY) return false;
+        if (getState() != State.BUSY || isContextHandoffInProgress()) return false;
         if (!talkToInterruptRequested) {
             cancel();
             talkToInterruptRequested = true;
@@ -1205,6 +1403,10 @@ public class AcpClient extends AbstractAcpClient {
         if (!beginClose()) {
             return;
         }
+
+        PromptOptions closingTurn = acceptedPromptOptions.get();
+        updateChannelProgress(closingTurn, ChannelTurnProgress.CANCELLED);
+        releaseChannelTurn(closingTurn);
 
         Runnable hook;while((hook=closeHooks.poll())!=null)try{hook.run();}catch(RuntimeException failure){logger.warn("Closing MCP caller binding failed",failure);}
 
@@ -1465,7 +1667,8 @@ public class AcpClient extends AbstractAcpClient {
                             Collection<String> newImagePaths, List<String> attachmentNames,
                             AcpResponseListener listener, PromptOptions options) throws IOException {
         JsonObject params = new JsonObject();
-        params.addProperty("sessionId", sessionId);
+        String promptSessionId = sessionId;
+        params.addProperty("sessionId", promptSessionId);
 
         // 首轮注入完整上下文；provider 压缩上下文后，也在下一次 prompt 完整重注入。
         // 正常后续 turn 仍只带时间+用户输入，保留 prompt prefix caching 的收益。
@@ -1542,7 +1745,7 @@ public class AcpClient extends AbstractAcpClient {
         }
 
         // 文件路径每次都带
-        if (filePaths != null && !filePaths.isEmpty()) {
+        if (!options.isContextHandoff() && filePaths != null && !filePaths.isEmpty()) {
             StringBuilder fb = new StringBuilder("[Attached Files]\n");
             Map<String, String> staged = process instanceof com.mola.starweave.agent.transport.TransportProcess
                     ? ((com.mola.starweave.agent.transport.TransportProcess) process).transport().stageFiles(filePaths)
@@ -1587,16 +1790,19 @@ public class AcpClient extends AbstractAcpClient {
 
         JsonObject request = buildRequest("session/prompt", params);
         String requestId = request.get("id").getAsString();
+        java.util.function.BiConsumer<String, String> taskSessionRecorder = options.getTaskSessionRecorder();
+        if (taskSessionRecorder != null && !options.isContextHandoff()) {
+            taskSessionRecorder.accept(promptSessionId, historyReferenceForSession(promptSessionId));
+        }
 
         // 使用后台线程写入 stdin，避免 Windows 管道死锁
         // 当请求体很大时（base64 图片 + 系统上下文），同步写入可能阻塞在 pipe buffer 满，
         // 而子进程可能同时尝试写 stdout（如 metadata 通知），形成双向死锁。
         // 将写入放到后台线程，当前线程立即开始读 stdout，保持 stdout pipe 畅通。
         AtomicReference<IOException> stdinWriteError = new AtomicReference<>();
-        sendJsonInBackground(request, stdinWriteError);
-
         historyManager.addUserMessage(userInput, historyOrigin(options), attachmentNames,
                 options.takeClientMessageId());
+        sendJsonInBackground(request, stdinWriteError);
 
         // 流式读取
         StringBuilder fullResponse = new StringBuilder();
@@ -1605,7 +1811,6 @@ public class AcpClient extends AbstractAcpClient {
         while (true) {
             String line = reader.readLine();
             if (line == null) {
-                releaseChannelTurn(options);
                 IOException writeErr = stdinWriteError.get();
                 if (writeErr != null) {
                     throw new IOException("ACP stdin 写入失败: " + writeErr.getMessage(), writeErr);
@@ -1637,22 +1842,26 @@ public class AcpClient extends AbstractAcpClient {
                 }
                 logger.info("ACP prompt turn 结束, stopReason={}, msg = {}", stopReason, trimmed);
                 if ("cancelled".equals(stopReason)) {
-                    synchronized (this) { pendingNewSession = null; }
+                    updateChannelProgress(options, ChannelTurnProgress.CANCELLED);
+                    synchronized (this) {
+                        pendingNewSession = null;
+                        newSessionCancelled = true;
+                    }
                 }
 
                 // 排空迟到 chunk（OpenCode ACP bug workaround）
                 // sleep 让管道里迟到的数据到位，然后一次抽干 reader 缓冲区
                 drainLateChunks(fullResponse, listener, toolTitleCache);
 
-                historyManager.addAssistantMessage(fullResponse.toString());
+                if (!options.isContextHandoff()) historyManager.addAssistantMessage(fullResponse.toString());
                 historyManager.flushTurn(sessionId);
                 lastMessageAt.set(System.currentTimeMillis());
 
+                if (!"cancelled".equals(stopReason)) {
+                    updateChannelProgress(options, "end_turn".equals(stopReason)
+                            ? ChannelTurnProgress.COMPLETED : ChannelTurnProgress.FAILED);
+                }
                 if (options.hasChannelTurnContext() && !hasPendingNewSession()) {
-                    if (!options.hasChannelReplyAttempt()
-                            && !hasPendingChannelReply(options.getChannelTurnContext())
-                            && deliverAutomaticChannelReply(
-                                    fullResponse.toString(), listener, options)) return;
                     releaseChannelTurn(options);
                 }
 
@@ -1673,7 +1882,7 @@ public class AcpClient extends AbstractAcpClient {
             } else {
                 double usage = agentProvider.extractContextUsage(msg);
                 if (usage >= 0) {
-                    contextUsagePercentage = usage;
+                    recordContextUsage(usage);
                 } else if (compactionSignal != AgentProvider.CompactionSignal.NONE) {
                     // Kiro 的压缩状态属于自定义 notification，不是标准 session/update。
                     // 信号已处理，无需再记录为未匹配输出。
@@ -1689,6 +1898,8 @@ public class AcpClient extends AbstractAcpClient {
         if (options == null) {
             return com.mola.cmd.proxy.app.acp.acpclient.context.ContextMessage.UserOrigin.USER;
         }
+        if (options.isContextHandoff()) return ContextMessage.UserOrigin.CONTEXT_HANDOFF;
+        if (options.isContextResume()) return ContextMessage.UserOrigin.CONTEXT_RESUME;
         if (options.isTaskTurn() || options.isTaskNotification()) {
             return com.mola.cmd.proxy.app.acp.acpclient.context.ContextMessage.UserOrigin.TASK;
         }
@@ -1759,6 +1970,9 @@ public class AcpClient extends AbstractAcpClient {
                                       AgentProvider.CompactionSignal compactionSignal) {
         JsonObject updateParams = msg.getAsJsonObject("params");
         if (updateParams == null) return;
+        JsonElement sourceSession = updateParams.get("sessionId");
+        if (sourceSession != null && sourceSession.isJsonPrimitive()
+                && !sourceSession.getAsString().equals(sessionId)) return;
         JsonObject update = updateParams.getAsJsonObject("update");
         if (update == null) return;
 
@@ -1796,7 +2010,7 @@ public class AcpClient extends AbstractAcpClient {
             // card so memory extraction and session projections see only the dedicated
             // compaction event.
             if (compactionSignal == AgentProvider.CompactionSignal.NONE
-                    && "completed".equals(status)) {
+                    && "completed".equals(status) && !isContextHandoffActive()) {
                 JsonElement rawInputEl = update.get("rawInput");
                 JsonElement rawOutputEl = update.get("rawOutput");
                 JsonObject rawInput = (rawInputEl != null && rawInputEl.isJsonObject())
@@ -1816,12 +2030,10 @@ public class AcpClient extends AbstractAcpClient {
                 listener.onToolCall(toolCallId, title, status, update);
             }
         } else if ("usage_update".equals(updateType)) {
-            if (update.has("used") && update.has("size")) {
-                double used = update.get("used").getAsDouble();
-                double size = update.get("size").getAsDouble();
-                if (size > 0) {
-                    contextUsagePercentage = (used / size) * 100;
-                }
+            JsonElement used = update.get("used");
+            JsonElement size = update.get("size");
+            if (isContextUsageNumber(used) && isContextUsageNumber(size) && size.getAsDouble() > 0) {
+                recordContextUsage((used.getAsDouble() / size.getAsDouble()) * 100);
             }
         } else if (agentProvider.supportsCompactionUpdates()
                 && ("compaction_update".equals(updateType)
@@ -1832,6 +2044,23 @@ public class AcpClient extends AbstractAcpClient {
             // 不处理思考
         } else {
             logger.warn("ACP IN session/update 输出未匹配任何处理分支, msg={}", msg);
+        }
+    }
+
+    private boolean isContextHandoffActive() {
+        PromptOptions options = activeMcpOptions.get();
+        return options != null && options.isContextHandoff();
+    }
+
+    private static boolean isContextUsageNumber(JsonElement value) {
+        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber();
+    }
+
+    private void recordContextUsage(double usage) {
+        if (Double.isFinite(usage) && usage >= 0) {
+            contextUsagePercentage = usage;
+            contextUsageValidForHandoff = true;
+            contextUsageRevision++;
         }
     }
 
@@ -1909,6 +2138,7 @@ public class AcpClient extends AbstractAcpClient {
                     agentProvider.getName(), sessionId);
             return;
         }
+        contextUsageValidForHandoff = false;
         if (listener != null) {
             listener.onCompactionEvent("COMPACTION_COMPLETED", agentProvider.getName());
         }
@@ -1958,6 +2188,8 @@ public class AcpClient extends AbstractAcpClient {
                         compactionSignal);
             } else if (msg.has("method") && "session/request_permission".equals(msg.get("method").getAsString())) {
                 autoAllowPermission(msg);
+            } else {
+                recordContextUsage(agentProvider.extractContextUsage(msg));
             }
         }
     }
@@ -2007,27 +2239,6 @@ public class AcpClient extends AbstractAcpClient {
         return result != null && result.startsWith("[TALK_TO_CIRCUIT_OPENED]");
     }
 
-    private boolean deliverAutomaticChannelReply(String content, AcpResponseListener listener,
-                                                 PromptOptions options) {
-        ChannelTurnContext context = options == null ? null : options.getChannelTurnContext();
-        if (context == null || talkToDispatcher == null || content == null
-                || content.trim().isEmpty()) {
-            return false;
-        }
-        TalkToRequest request = new TalkToRequest(context.getReplyTarget(), content, 0);
-        String senderName = talkToRoutingName();
-        String resultText = talkToDispatcher.deliver(request, senderName, extractChatterId(),
-                groupId, robotParam != null ? robotParam.getContacts() : null);
-        if (!talkToDispatcher.managesTalkToEvents()) {
-            listener.onTalkToEvent("TALK_TO_SEND", "channel:" + context.getChannelId(), content);
-        }
-        logger.info("automatic channel origin reply completed: turnId={}, channelId={}",
-                context.getTurnId(), context.getChannelId());
-        releaseChannelTurn(options);
-        listener.onComplete(resultText);
-        return true;
-    }
-
     void releaseChannelTurn(PromptOptions options) {
         if (options == null || !options.hasChannelTurnContext()
                 || !options.closeChannelTurnOnce()) return;
@@ -2043,6 +2254,20 @@ public class AcpClient extends AbstractAcpClient {
         }
         logger.info("channel turn released: turnId={}, channelId={}, replyAttempts={}",
                 context.getTurnId(), context.getChannelId(), options.getChannelReplyAttempts());
+    }
+
+    private void updateChannelProgress(PromptOptions options, ChannelTurnProgress progress) {
+        if (options == null || !options.hasChannelTurnContext() || options.isScheduleExecution()
+                || options.isRestoredChannelContinuation() || options.isContextHandoff()
+                || options.isContextResume()) return;
+        ChannelTurnContext context = options.getChannelTurnContext();
+        if (talkToDispatcher != null) talkToDispatcher.updateChannelProgress(context, progress);
+        if (progress == ChannelTurnProgress.CANCELLED) {
+            // A late internal reply must not recover the cancelled turn's WeCom route.
+            for (ConcurrentHashMap<String, PendingChannelReply> replies : pendingChannelReplies.values()) {
+                replies.remove(context.getTurnId());
+            }
+        }
     }
 
     private synchronized boolean hasPendingNewSession() {

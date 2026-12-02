@@ -47,16 +47,17 @@ document.querySelectorAll('.app-layout,.dialog-overlay:not(#confirmDialog):not(#
 }
 function installEnvironmentGuards(){
 // 在所有业务脚本加载后安装，保持既有全局入口和脚本加载顺序。
-var operations='saveRobot deleteRobot toggleRobot refreshRobot applyRobotConfig saveConfig refreshService reloadService applyGlobalProxy addChatterId toggleChannelEnabled saveChannelDialog deleteChannel refreshChannel applyChannelConfig deleteExternalTaskApi deleteAgentGateway openStarweaveAgentSession startStarweaveSession newStarweaveSession restoreStarweaveSession deleteStarweaveSession cancelStarweaveSession uploadStarweaveFiles sendStarweaveMessage retryChatMessage deliverChatMessage runTeamBatchAction createStarweaveTeam saveStarweaveTeamEdit deleteStarweaveTeam newTeamSession restoreTeamSession cancelTeamSession uploadTeamSessionFiles sendTeamSessionMessage submitAgentImport triggerAgentMemoryDream installSelectedProviderVersion saveTask deleteTask updateTaskStatus submitTaskComment retryTaskDelivery uploadTaskFiles saveScheduleTask deleteScheduleTask saveMcpPolicy configureRegistry'.split(' ');
+var operations='saveRobot deleteRobot toggleRobot refreshRobot applyRobotConfig saveConfig refreshService reloadService applyGlobalProxy addChatterId toggleChannelEnabled saveChannelDialog deleteChannel refreshChannel applyChannelConfig deleteExternalTaskApi deleteAgentGateway openStarweaveAgentSession startStarweaveSession newStarweaveSession restoreStarweaveSession deleteStarweaveSession cancelStarweaveSession uploadStarweaveFiles sendStarweaveMessage retryChatMessage deliverChatMessage runTeamBatchAction createStarweaveTeam saveStarweaveTeamEdit deleteStarweaveTeam newTeamSession restoreTeamSession cancelTeamSession uploadTeamSessionFiles sendTeamSessionMessage submitAgentImport triggerAgentMemoryDream installSelectedProviderVersion saveTask deleteTask updateTaskStatus submitTaskComment retryTaskDelivery uploadTaskFiles saveScheduleTask deleteScheduleTask saveMcpAuth configureRegistry'.split(' ');
 operations.push('createWorkDirectory','createPickerDirectory');
 operations.push('saveObservation','deleteObservation','toggleObservation','testObservationDraft','retryObservationEvent');
 operations.forEach(function(name){var original=window[name];if(typeof original!=='function')return;window[name]=async function(){if(environmentGate.switching||environmentGate.recoveryRequired){showSnackbar(environmentGate.switching?'环境正在切换，请稍候':'环境状态待确认，请重新选择环境');return false}environmentGate.operations+=1;syncEnvironmentGate();try{return await original.apply(this,arguments)}finally{environmentGate.operations-=1;syncEnvironmentGate()}}});
 var reads='loadConfig loadInstances loadChannelStatus loadItemRefreshStatus loadTeamSharingStatus loadChannelBindingTargets loadMcpAuth loadRegistrySettings loadStarweaveSessions loadStarweaveTeams loadStarweaveSnapshot loadOlderStarweaveHistory loadTeamSessionSnapshot loadOlderTeamSessionHistory refreshTeamSessionHistory refreshTeamSessionContextUsage loadTaskCount loadTasks loadScheduleCount loadSchedules loadScheduleExecutions refreshChannelStatuses pollStarweaveTeamStates refreshChannelBindingTargets loadAgentGatewayRuntime loadRobotModels loadProviderVersions browseDir loadStarweaveResources previewStarweaveResource loadTeamSessionResources previewTeamSessionResource openAgentResource reloadAgentResource loadAgentResourceContent showRemoteResourceConflicts viewRemoteResourceConflict exportAgentResources refreshChannelKnownTargets checkAgentMemoryDream openTaskEdit loadTaskTargets loadMoreTaskComments loadMoreTaskHistory openTaskHistory viewTaskHistory openFileLinkPreview'.split(' ');
 reads.push('checkWorkDir');
 reads.push('loadObservations','loadObservationCount','loadObservationEvents','openObservationEditor','openObservationDetail','openObservationEventDetail');
+reads.push('loadMcpServerCount');
 reads.forEach(function(name){var original=window[name];if(typeof original!=='function')return;window[name]=function(){if(environmentGate.switching&&!environmentGate.loading)return Promise.resolve(false);var args=arguments,owner=this;var pending=Promise.resolve().then(function(){return original.apply(owner,args)});environmentGate.reads.add(pending);return pending.finally(function(){environmentGate.reads.delete(pending)})}});
 }
-var dirty=false;
+var dirty=false,configEditRevision=0,configRefreshRequest=0;
 var activePage='sessions';
 var externalChannelTab='wecom';
 var listState={robot:{page:1,pageSize:5},channel:{page:1,pageSize:5},externalTaskApi:{page:1,pageSize:5}};
@@ -69,13 +70,16 @@ var starTeamEditDraft={teamId:'',version:0,coordinated:false,members:[],sources:
 var teamSession={teamId:'',teamMemberId:'',acpClientId:'',mode:'NORMAL',captainTeamMemberId:'',members:[],messages:[],liveItems:[],sessions:[],uploads:[],lastSeq:0,followOutput:true,loading:false,stream:null,streamKey:'',snapshotToken:0};
 var teamEventRenderFrame=0;
 var fileLinkPreview={request:0,data:null,mode:'',context:null};
-var taskStatuses=['START','IN_PROGRESS','COMPLETED','CANCELLED','SUSPENDED'];
-var taskState={items:[],stats:{},page:1,pageSize:10,total:0,totalPages:1,status:'',query:'',assignee:'',createdFrom:'',createdTo:'',loading:false,listToken:0,countToken:0,detailToken:0,filterTimer:0,historyToken:0};
+var taskStatuses=['START','IN_PROGRESS','PENDING_CONFIRMATION','COMPLETED','CANCELLED','SUSPENDED'];
+function newTaskState(){
+return {items:[],stats:{},mine:false,minePending:null,focusId:'',highlightId:'',page:1,pageSize:10,total:0,totalPages:1,status:'',query:'',assignee:'',createdFrom:'',createdTo:'',loading:false,listToken:0,countToken:0,detailToken:0,filterTimer:0,historyToken:0};
+}
+var taskState=newTaskState();
 var taskEditor={mode:'create',task:null,originalContent:'',contentAttachments:[],commentAttachments:[],targets:{agents:[],teams:[]},history:[],historyNext:null,comments:[],commentsNext:null,editorMode:'edit'};
 var scheduleState={items:[],stats:{},page:1,pageSize:10,total:0,totalPages:1,query:'',scope:'',type:'',status:'',token:0,timer:0,editing:null};
 var scheduleExecutions={ownerPath:'',taskId:'',title:'',page:1,pageSize:10,total:0,totalPages:1,token:0};
 
-function markDirty(){dirty=true}
+function markDirty(){dirty=true;configEditRevision++}
 function clearDirty(){dirty=false}
 
 var sidebarTransitionTimer=0;
@@ -106,8 +110,9 @@ try{sessionStorage.setItem('configui-page',page)}catch(e){}
 if(page==='sessions'){syncStarweaveViewport();loadStarweaveSessions(false)}else closeStarweaveStream();if(page==='teams'){loadStarweaveSessions(false);loadStarweaveTeams(false)}if(page==='tasks')loadTasks(false);if(page==='schedules')loadSchedules(false);if(page==='channels')refreshChannelBindingTargets(true);if(page==='channels'&&externalChannelTab==='gateway')loadAgentGatewayRuntime();
 window.scrollTo({top:0,behavior:page==='sessions'?'auto':'smooth'});
 if(page==='observations')loadObservations(false);
-if(page==='mcp-auth')loadMcpAuth();if(page==='basic')loadRegistrySettings(true);
+if(page==='mcp-auth')loadMcpAuth();if(page==='basic'&&!registryBusy)loadRegistrySettings(true,true);
 if(page==='acp')loadTeamSharingStatus().then(renderRobots);
+if(page==='acp'||page==='channels'||page==='basic')refreshPageConfig(page);
 }
 
 function switchExternalChannelTab(tab){
@@ -309,7 +314,7 @@ try{
 var r=await api('/api/instances',null,true);
 instances=await r.json();
 }catch(e){instances=[];showSnackbar('环境列表加载失败:'+e.message)}
-if(!instances.length){renderEnvTabs();return}
+if(!instances.length){renderEnvTabs();if(typeof syncTaskNotificationStreams==='function')syncTaskNotificationStreams();return}
 var want=(location.hash.match(/instance=([^&]+)/)||[])[1];
 try{want=want?decodeURIComponent(want):''}catch(e){want=''}
 want=curInstance?curInstance.instanceId:(want||rememberedEnvironment());
@@ -320,6 +325,7 @@ curInstance=(found&&(!found.remote||found.online!==false)?found:null)||available
 }
 else if(found)curInstance=found;
 renderEnvTabs();
+if(typeof syncTaskNotificationStreams==='function')syncTaskNotificationStreams();
 if(manual)showSnackbar('环境列表已刷新（'+instances.length+' 个）');
 }
 
@@ -383,7 +389,7 @@ document.getElementById('envTrigger').focus();
 closeStarweaveStream();closeTeamSessionStream();closeDialog('channelMessagesDialog');closeDialog('channelDialog');starSessions={items:[],selectedGroupId:'',events:[],lastSeq:0,polling:false,stream:null,streamKey:'',uploads:[],followOutput:true,transitioning:false,transitionId:0,snapshotToken:0};
 starTeams={items:[],events:[],lastSeq:0};
 teamSession={teamId:'',teamMemberId:'',acpClientId:'',members:[],messages:[],liveItems:[],sessions:[],uploads:[],lastSeq:0,followOutput:true,loading:false,stream:null,streamKey:'',snapshotToken:0};
-taskState={items:[],stats:{},page:1,pageSize:10,total:0,totalPages:1,status:'',query:'',assignee:'',createdFrom:'',createdTo:'',loading:false,listToken:0,countToken:0,detailToken:0,filterTimer:0,historyToken:0};
+taskState=newTaskState();
 taskEditor={mode:'create',task:null,originalContent:'',contentAttachments:[],commentAttachments:[],targets:{agents:[],teams:[]},history:[],historyNext:null,comments:[],commentsNext:null,editorMode:'edit'};
 channelBindingTargetRequest+=1;channelBindingTargets={instanceId:id,sessions:[],teams:[]};
 curInstance=target;
@@ -419,17 +425,47 @@ Promise.allSettled(pending.jobs.map(function(job){return Promise.resolve().then(
 },0);
 }
 
+function normalizeConfig(value){
+if(!value.robots)value.robots=[];
+value.robots.forEach(function(robot){if(robot.onlyTeamMember===undefined)robot.onlyTeamMember=false});
+if(!value.chatterIds)value.chatterIds=[];
+if(!value.channels)value.channels=[];
+value.channels.forEach(function(channel){normalizeChannelOutboundTargets(channel);if(channel.binding&&channel.binding.type==='TEAM_MEMBER'&&!channel.binding.teamMemberSelection)channel.binding.teamMemberSelection='FIXED'});
+if(!value.externalTaskApis)value.externalTaskApis=[];
+if(!value.agentGateways)value.agentGateways=[];
+if(!value.agentGatewayServer)value.agentGatewayServer={enabled:false,bindHost:'127.0.0.1',port:10529,maxConnections:100,eventRetentionDays:7};
+if(!value.configUi)value.configUi={enabled:true,port:currentPort()};
+return value;
+}
+
+async function fetchConfig(){
+var response=await api('/api/config',{cache:'no-store'});
+if(!response.ok)throw new Error('目标环境不可用（HTTP '+response.status+'）');
+var value=await response.json();
+if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('目标环境配置无效');
+return value;
+}
+
+async function refreshPageConfig(page){
+var request=++configRefreshRequest,previous=config,editRevision=configEditRevision,version=environmentGate.version;
+var instanceId=curInstance&&curInstance.instanceId;
+function canRefresh(){
+return request===configRefreshRequest&&page===activePage&&previous===config&&editRevision===configEditRevision&&
+version===environmentGate.version&&instanceId===(curInstance&&curInstance.instanceId)&&!environmentGate.switching&&
+!environmentGate.recoveryRequired&&!environmentGate.operations&&!dirty&&!configSavePending&&
+!document.querySelector('.dialog-overlay.show');
+}
+if(!canRefresh())return;
+try{
+var next=await fetchConfig();
+if(!canRefresh())return;
+config=normalizeConfig(next);
+renderConfig();
+}catch(e){if(canRefresh())showSnackbar('配置刷新失败：'+e.message)}
+}
+
 async function loadConfig(prefetched){
-try{if(prefetched)config=prefetched;else{var r=await api('/api/config');if(!r.ok)throw new Error('目标环境不可用（HTTP '+r.status+'）');config=await r.json()}
-if(!config.robots)config.robots=[];
-config.robots.forEach(function(robot){if(robot.onlyTeamMember===undefined)robot.onlyTeamMember=false});
-if(!config.chatterIds)config.chatterIds=[];
-if(!config.channels)config.channels=[];
-config.channels.forEach(function(channel){normalizeChannelOutboundTargets(channel);if(channel.binding&&channel.binding.type==='TEAM_MEMBER'&&!channel.binding.teamMemberSelection)channel.binding.teamMemberSelection='FIXED'});
-if(!config.externalTaskApis)config.externalTaskApis=[];
-if(!config.agentGateways)config.agentGateways=[];
-if(!config.agentGatewayServer)config.agentGatewayServer={enabled:false,bindHost:'127.0.0.1',port:10529,maxConnections:100,eventRetentionDays:7};
-if(!config.configUi)config.configUi={enabled:true,port:currentPort()};
+try{config=normalizeConfig(prefetched||await fetchConfig());
 }catch(e){showSnackbar('加载失败:'+e.message)}
 // 当前页面的数据并行读取；其它页面不占用切换锁。
 var foreground=[loadChannelStatus(),loadItemRefreshStatus(false),loadTeamSharingStatus()];
@@ -442,6 +478,7 @@ await Promise.all(foreground);
 clearDirty();
 render();
 var background=[loadTaskCount,loadScheduleCount,loadObservationCount];
+if(activePage!=='mcp-auth')background.push(loadMcpServerCount);
 if(activePage!=='sessions'&&activePage!=='teams')background.push(function(){return loadStarweaveSessions(false)});
 if(activePage!=='teams')background.push(function(){return loadStarweaveTeams(false)});
 var pendingCounts=['taskCount','scheduleCount','observationCount'];
@@ -502,14 +539,20 @@ return updated;
 }
 
 function render(){
+renderConfig();
+renderMcpAuth();
+}
+
+function renderConfig(){
 document.getElementById('cfgPort').value=config.configUi.port||currentPort();
 document.getElementById('cfgHttpThreadPoolSize').value=config.configUi.httpThreadPoolSize==null?32:config.configUi.httpThreadPoolSize;
 document.getElementById('cfgEnabled').checked=config.configUi.enabled!==false;
 document.getElementById('cfgTalkToBusyMode').value=config.talkTo&&config.talkTo.busyMode==='INTERRUPT'?'INTERRUPT':'QUEUE';
+var weComProgressToggle=document.getElementById('cfgWeComProgressEnabled');
+if(weComProgressToggle)weComProgressToggle.checked=config.weComProgressEnabled!==false;
 document.getElementById('globalProxy').checked=isAllConfiguredProxiesEnabled();
 document.getElementById('robotCount').textContent=config.robots.length;
 document.getElementById('channelCount').textContent=config.channels.length+config.externalTaskApis.length+config.agentGateways.length;
 renderProviderOptions();
 renderChatters();renderChannels();renderExternalTaskApis();renderAgentGateways();renderRobots();
-renderMcpAuth();
 }

@@ -1,9 +1,11 @@
 package com.mola.cmd.proxy.app.acp.action;
 
+import com.alibaba.fastjson.JSONArray;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.mola.cmd.proxy.app.acp.mcpauth.McpAuthManager;
 import com.mola.cmd.proxy.app.acp.sessionquery.ConversationQueryService;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
@@ -16,13 +18,27 @@ import java.net.InetAddress;
 import java.util.Set;
 
 /** Minimal MCP Streamable HTTP endpoint for cmd-proxy-owned action tools. */
-public final class CmdProxyMcpHttpHandler implements HttpHandler {
+public final class CmdProxyMcpHttpHandler implements HttpHandler, AutoCloseable {
 
     public static final String PATH = "/mcp";
-    public static final String SERVER_NAME = "acp-harness-runtime";
-    public static final String AUTH_SESSION_HEADER = "X-Cmd-Proxy-Auth-Session-Id";
+    public static final String SERVER_NAME = McpAuthManager.HARNESS_SERVER_ID;
+    public static final String AUTH_SESSION_HEADER = McpAuthManager.AUTH_SESSION_HEADER;
     private static final String PROTOCOL_VERSION = "2025-06-18";
     private static final int MAX_REQUEST_BYTES = 1024 * 1024;
+    private final McpAuthManager auth;
+    private final Runnable unregister;
+
+    public CmdProxyMcpHttpHandler() {
+        auth = McpAuthManager.getInstance();
+        JSONArray names = new JSONArray();
+        for (JsonElement tool : tools()) names.add(tool.getAsJsonObject().get("name").getAsString());
+        unregister = auth.registerBuiltIn(SERVER_NAME, names);
+    }
+
+    @Override
+    public void close() {
+        unregister.run();
+    }
 
     @Override
     public void handle(HttpExchange exchange) throws IOException {
@@ -117,6 +133,10 @@ public final class CmdProxyMcpHttpHandler implements HttpHandler {
         JsonObject arguments = params.has("arguments") && params.get("arguments").isJsonObject()
                 ? params.getAsJsonObject("arguments") : new JsonObject();
         String authSessionId = exchange.getRequestHeaders().getFirst(AUTH_SESSION_HEADER);
+        com.alibaba.fastjson.JSONObject decision = auth.checkBuiltIn(authSessionId, SERVER_NAME, name);
+        if (!decision.getBooleanValue("allowed")) {
+            return toolError(decision.getString("code") + ": " + decision.getString("message"));
+        }
         String result = ActionRuntimeRegistry.getInstance()
                 .execute(authSessionId, name, arguments);
         JsonObject payload = new JsonObject();

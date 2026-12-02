@@ -22,7 +22,7 @@ public class PromptOptions {
     private boolean scheduleExecution;
     /** Durable journal row correlated with this scheduled turn. */
     private String scheduleExecutionId;
-    /** Non-null only when this turn originated from an external channel message. */
+    /** Reply route carried by a channel message, bound schedule, or TalkTo continuation. */
     private ChannelTurnContext channelTurnContext;
     /** Channel-neutral identity inherited by derived work. */
     private AuthPrincipalContext authPrincipalContext;
@@ -42,9 +42,23 @@ public class PromptOptions {
     private volatile Long taskRevision;
     private volatile Long taskContentVersion;
     private volatile boolean taskControl;
+    private java.util.function.BiConsumer<String, String> taskSessionRecorder;
     /** A task notification to its publisher, without execution ownership. */
     private boolean taskNotification;
+    private enum Continuation { NONE, HANDOFF, RESUME }
+    private Continuation continuation = Continuation.NONE;
     private String clientMessageId;
+
+    PromptOptions forContextHandoff() {
+        PromptOptions handoff = forNewSession();
+        handoff.channelTurnContext = null;
+        handoff.taskSessionRecorder = taskSessionRecorder;
+        handoff.continuation = Continuation.HANDOFF;
+        return handoff;
+    }
+
+    boolean isContextHandoff() { return continuation == Continuation.HANDOFF; }
+    boolean isContextResume() { return continuation == Continuation.RESUME; }
     public PromptOptions setClientMessageId(String id) { clientMessageId = id; return this; }
     public synchronized String getClientMessageId() { return clientMessageId; }
     public synchronized String takeClientMessageId() {
@@ -63,6 +77,10 @@ public class PromptOptions {
         next.setAuthPrincipalContext(authPrincipalContext);
         next.talkToParent = talkToParent;
         next.taskNotification = taskNotification;
+        if (isContextHandoff()) {
+            next.continuation = Continuation.RESUME;
+            next.taskSessionRecorder = taskSessionRecorder;
+        }
         if (isTaskTurn()) {
             next.setTaskContext(taskId, taskEventId, taskEventSeq, taskRevision,
                     taskContentVersion, false);
@@ -120,10 +138,6 @@ public class PromptOptions {
         channelReplyAttempts.incrementAndGet();
     }
 
-    public boolean hasChannelReplyAttempt() {
-        return channelReplyAttempts.get() > 0;
-    }
-
     public int getChannelReplyAttempts() {
         return channelReplyAttempts.get();
     }
@@ -173,6 +187,10 @@ public class PromptOptions {
     public Long getTaskContentVersion() { return taskContentVersion; }
     public boolean isTaskControl() { return taskControl; }
     public boolean isTaskNotification() { return taskNotification; }
+    public java.util.function.BiConsumer<String, String> getTaskSessionRecorder() { return taskSessionRecorder; }
+    public void setTaskSessionRecorder(java.util.function.BiConsumer<String, String> recorder) {
+        taskSessionRecorder = recorder;
+    }
 
     public static PromptOptions forTaskNotification() {
         PromptOptions options = new PromptOptions();

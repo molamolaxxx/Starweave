@@ -1,12 +1,17 @@
 package com.mola.cmd.proxy.app.acp.task.dispatch;
 
+import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.JSONObject;
 import com.mola.cmd.proxy.app.acp.acpclient.AcpClientRegistry;
+import com.mola.cmd.proxy.app.acp.task.service.TaskService;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.*;
 
 public class LocalTaskPromptSinkTest {
+    @Rule public TemporaryFolder temporary = new TemporaryFolder();
     @Test
     public void opensMissingStarweaveSessionAndKeepsReceiptPendingUntilReady() {
         AtomicInteger opens = new AtomicInteger();
@@ -43,4 +48,28 @@ public class LocalTaskPromptSinkTest {
         assertEquals(1, opens.get());
     }
 
+    @Test public void firstExecutionDeliveryRecordsTheSessionWithoutChangingTheRevision() throws Exception {
+        try (TaskService service = new TaskService(temporary.newFolder().toPath(), "instance")) {
+            JSONObject task = service.create(JSON.parseObject(
+                    "{name:'Task',creatorName:'User',requestId:'task',target:{type:'AGENT',agentId:'worker'}}"))
+                    .getJSONObject("task");
+            String taskId = task.getString("id");
+            service.getRepository().assign(taskId, JSON.parseObject("{agentId:'worker',surface:'STARWEAVE'}"));
+            JSONObject assigned = service.get(taskId, new JSONObject()).getJSONObject("task");
+            LocalTaskPromptSink sink = new LocalTaskPromptSink(AcpClientRegistry.getInstance(), null,
+                    (recipient, card) -> {}, service, null);
+            JSONObject card = JSON.parseObject("{eventType:'TASK_ASSIGNED',eventId:'assignment'}");
+            card.put("taskId", taskId);
+            sink.deliveryOptions(card).getTaskSessionRecorder().accept("delivered", "delivered-ref");
+            card.put("eventType", "TASK_CONTENT_CHANGED");
+            sink.deliveryOptions(card).getTaskSessionRecorder().accept("another-session", "another-ref");
+            card.put("recipientRole", "PUBLISHER");
+            assertNull(sink.deliveryOptions(card).getTaskSessionRecorder());
+            JSONObject current = service.get(taskId, new JSONObject()).getJSONObject("task");
+            assertEquals("delivered", current.getJSONObject("targetSession").getString("session_id"));
+            assertEquals("delivered-ref", current.getJSONObject("targetSession").getString("session_ref"));
+            assertEquals(assigned.getLong("revision"), current.getLong("revision"));
+            assertEquals(assigned.getLong("contentVersion"), current.getLong("contentVersion"));
+        }
+    }
 }

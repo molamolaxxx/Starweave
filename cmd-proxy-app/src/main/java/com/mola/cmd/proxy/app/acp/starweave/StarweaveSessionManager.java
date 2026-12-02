@@ -508,8 +508,15 @@ public final class StarweaveSessionManager {
                 () -> generation(groupId), eventStore, turnTracker(groupId)));
         client.setSessionRotationListener((previousSessionId, newSessionId) ->
                 onSessionRotatedOnWake(groupId, previousSessionId, newSessionId));
-        client.setNewSessionListener((previousSessionId, newSessionId, prompt, messageId) -> {
-            onSessionReplaced(groupId, previousSessionId, newSessionId, "AGENT_TOOL");
+        client.setContextHandoffReady(() -> eventStore.append(groupId, client.getSessionId(),
+                generation(groupId), "SESSION_STATE_CHANGED", statePayload(client)));
+        client.setSessionTransitionListener((previousSessionId, newSessionId, prompt, messageId, continuation) -> {
+            onSessionReplaced(groupId, previousSessionId, newSessionId,
+                    continuation ? "CONTEXT_CONTINUATION" : "AGENT_TOOL");
+            if (continuation) {
+                turnTracker(groupId).begin();
+                return;
+            }
             JSONObject payload = new JSONObject(true);
             payload.put("content", prompt);
             payload.put("messageId", messageId);
@@ -696,7 +703,7 @@ public final class StarweaveSessionManager {
             AcpClient client = registry.getClient(groupId);
             if (client == null) return;
             List<ContextMessage> history = client.getHistoryManager()
-                    .getFullHistory(sessionId);
+                    .getFullHistory(sessionId, Objects.equals(sessionId, client.getSessionId()));
             if (history.isEmpty()) return;
             long generation = generation(groupId);
             String turnId = null;

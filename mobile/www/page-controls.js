@@ -1,11 +1,18 @@
 'use strict';
 
 // Injected by the APK after a same-origin load; desktop and server files stay untouched.
-function starweaveInstallPageControls(serverUrl) {
+function starweaveInstallPageControls(serverUrl, androidNotifications) {
   if (window.starweaveMobileControlsInstalled) return;
-  var bridge = window.cordova_iab || (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cordova_iab);
+  var bridge = window.starweaveNative || window.cordova_iab ||
+    (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.cordova_iab);
   if (!bridge || typeof bridge.postMessage !== 'function') return;
   window.starweaveMobileControlsInstalled = true;
+  if (androidNotifications && window.starweaveTaskNotificationState) {
+    window.starweaveTaskNotification = function (action, payload) {
+      bridge.postMessage(JSON.stringify({type: 'starweave-task-notification', action: action, payload: payload}));
+    };
+    window.starweaveTaskNotification('status');
+  }
   // Bytes stay in this authenticated WebView; the native picker receives no URL or cookies.
   var pendingSave = null, saveSequence = 0;
   window.starweaveCompleteSave = function (id, error, result) {

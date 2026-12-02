@@ -140,7 +140,7 @@ public abstract class AbstractAcpClient implements Closeable {
                     throw e;
                 }
             }
-            applyInitialSessionConfigOptions();
+            applyInitialSessionConfigOptions(sessionId);
             state.set(State.READY);
             logger.info("ACP Client 就绪，sessionId={}, groupId={}", sessionId, groupId);
         } catch (IOException e) {
@@ -233,7 +233,7 @@ public abstract class AbstractAcpClient implements Closeable {
      * <p>
      * 配置失败时直接中止启动，避免 robot 配置的模型与实际运行模型不一致。
      */
-    private void applyInitialSessionConfigOptions() throws IOException {
+    protected void applyInitialSessionConfigOptions(String sessionId) throws IOException {
         Map<String, String> configOptions =
                 agentProvider.getInitialSessionConfigOptions(robotParamRef);
         if (configOptions == null || configOptions.isEmpty()) {

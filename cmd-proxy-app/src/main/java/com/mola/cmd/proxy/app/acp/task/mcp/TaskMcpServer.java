@@ -5,6 +5,7 @@ import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.mola.cmd.proxy.app.acp.mcpauth.McpAuthManager;
 import com.mola.cmd.proxy.app.acp.task.model.TaskException;
 import com.mola.cmd.proxy.app.acp.task.api.TaskRestHandler;
 import com.mola.cmd.proxy.app.acp.task.service.TaskService;
@@ -39,7 +40,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * POST response to an SSE stream and are not authentication credentials.</p>
  */
 public final class TaskMcpServer implements AutoCloseable {
-    public static final String SERVER_NAME = "starweave-tasks";
+    public static final String SERVER_NAME = McpAuthManager.TASK_SERVER_ID;
     public static final String PROTOCOL_VERSION = "2024-11-05";
     public static final String HTTP_PROTOCOL_VERSION = "2025-03-26";
     public static final String HTTP_PATH = "/task-mcp";
@@ -51,6 +52,8 @@ public final class TaskMcpServer implements AutoCloseable {
     private static final String CLOSE = "__TASK_MCP_CLOSE__";
 
     private final TaskMcpOperations operations;
+    private final McpAuthManager auth;
+    private Runnable unregister;
     private final ConcurrentHashMap<String, TaskCaller> callers = new ConcurrentHashMap<>();
     private final HttpServer server;
     private final ExecutorService executor;
@@ -59,17 +62,19 @@ public final class TaskMcpServer implements AutoCloseable {
 
     public TaskMcpServer(InetSocketAddress address, TaskMcpOperations operations)
             throws IOException {
-        this(address, operations, null);
+        this(address, operations, null, null);
     }
 
     /** Production constructor: MCP tools and attachment HTTP routes share one TaskService. */
     public TaskMcpServer(InetSocketAddress address, TaskService service) throws IOException {
-        this(address, new TaskServiceMcpOperations(service), new TaskRestHandler(service));
+        this(address, new TaskServiceMcpOperations(service), new TaskRestHandler(service, true),
+                McpAuthManager.getInstance());
     }
 
     private TaskMcpServer(InetSocketAddress address, TaskMcpOperations operations,
-                          HttpHandler taskRestHandler) throws IOException {
+                          HttpHandler taskRestHandler, McpAuthManager auth) throws IOException {
         this.operations = java.util.Objects.requireNonNull(operations, "operations");
+        this.auth = auth;
         this.server = HttpServer.create(
                 java.util.Objects.requireNonNull(address, "address"), 32);
         this.executor = Executors.newCachedThreadPool(runnable -> {
@@ -86,9 +91,14 @@ public final class TaskMcpServer implements AutoCloseable {
         }
     }
 
-    public void start() {
+    public synchronized void start() {
         if (closed.get()) throw new IllegalStateException("task MCP server is closed");
         server.start();
+        if (auth != null) {
+            JSONArray names = new JSONArray();
+            for (Object tool : toolsResult().getJSONArray("tools")) names.add(((JSONObject) tool).getString("name"));
+            unregister = auth.registerBuiltIn(SERVER_NAME, names);
+        }
     }
 
     public int getPort() {
@@ -124,9 +134,10 @@ public final class TaskMcpServer implements AutoCloseable {
         return true;
     }
     @Override
-    public void close() {
+    public synchronized void close() {
         if (!closed.compareAndSet(false, true)) return;
         server.stop(0);
+        if (unregister != null) unregister.run();
         for (SseSession session : sessions.values()) session.offer(CLOSE);
         sessions.clear();
         callers.clear();
@@ -342,6 +353,13 @@ public final class TaskMcpServer implements AutoCloseable {
 
     private JSONObject callTool(JSONObject params, TaskCaller caller) {
         String name = required(params.getString("name"), "name");
+        if (auth != null) {
+            if (caller == null) throw new TaskException("CALLER_NOT_ELIGIBLE", "当前调用身份无法确认", 403);
+            JSONObject decision = auth.checkBuiltIn(caller.authSessionId(), SERVER_NAME, name);
+            if (!decision.getBooleanValue("allowed")) {
+                throw new TaskException(decision.getString("code"), decision.getString("message"), 403);
+            }
+        }
         JSONObject args = params.getJSONObject("arguments");
         if (args == null) args = new JSONObject(true);
         JSONObject data;
@@ -379,7 +397,7 @@ public final class TaskMcpServer implements AutoCloseable {
                 JSONObject request = copyFields(args, "contentMarkdown", "attachmentIds",
                         "observedContentVersion", "authorName", "requestId");
                 request.put("authorType", "AGENT");
-                data = operations.addTaskComment(taskId, request);
+                data = operations.addTaskComment(taskId, request, caller);
                 break;
             }
             default:
@@ -403,7 +421,7 @@ public final class TaskMcpServer implements AutoCloseable {
 
     private static JSONObject toolsResult() {
         JSONArray tools = new JSONArray();
-        tools.add(tool("get_task", "获取待办任务的最新详情、状态、版本、评论和历史。 Read the authoritative task snapshot, current versions, status, allowed transitions, comments and history. Call this before starting, resuming or completing work.",
+        tools.add(tool("get_task", "获取待办任务的详情、状态、版本、评论和历史。task.sourceSession 和 task.targetSession 提供来源和目标会话，字段含 session_id 和 session_ref。未记录时为空。有 session_ref 时可传给会话 MCP 的 read_session_history(session_refs)，读取仍受会话访问权限约束。 Call this before starting, resuming or completing work.",
                 schema(properties(
                         property("taskId", "string", "待办任务 UUID"),
                         property("revision", "integer", "Optional snapshot revision"),
@@ -422,7 +440,7 @@ public final class TaskMcpServer implements AutoCloseable {
                         property("reason", "string", "Optional status-change reason")),
                         "taskId", "status", "expectedRevision", "observedContentVersion",
                         "requestId", "actorName")));
-        tools.add(tool("add_task_comment", "为待办任务记录进度、阻塞或执行结果。 Append Agent progress, blockers or results to a task. A comment does not start, suspend, cancel or complete the task; use update_task_status for transitions. Markdown or at least one uploaded attachment is required.",
+        tools.add(tool("add_task_comment", "为待办任务记录进度、阻塞或执行结果。已识别身份的 Agent 提交评论成功后会通知原发布 Agent，发布者本人评论除外。 A comment does not change the task status. Markdown or at least one uploaded attachment is required.",
                 schema(properties(
                         property("taskId", "string", "待办任务 UUID"),
                         property("contentMarkdown", "string", "Markdown comment"),
@@ -433,7 +451,7 @@ public final class TaskMcpServer implements AutoCloseable {
                         "taskId", "observedContentVersion", "authorName", "requestId")));
         tools.add(tool("list_tasks", "列出当前环境所有人的待办任务，默认排除 COMPLETED 和 CANCELLED。可查询待认领待办任务或本人待办任务；用 get_task 查看明细，未认领成功不得执行。", schema(properties(
             property("q","string","待办任务名称或 ID"), arrayProperty("statuses","指定状态集合；不能与 status/includeTerminal 同传"),
-            enumProperty("status","单个状态","START","IN_PROGRESS","SUSPENDED","COMPLETED","CANCELLED"),
+            enumProperty("status","单个状态","START","IN_PROGRESS","SUSPENDED","PENDING_CONFIRMATION","COMPLETED","CANCELLED"),
             property("includeTerminal","boolean","未指定状态时是否包含终态，默认 false"),
             enumProperty("assignmentState","分配情况","UNCLAIMED","PENDING_ASSIGNMENT","ASSIGNED"),
             property("onlyMine","boolean","仅查询当前调用 Agent 的待办任务，默认 false"),property("claimableOnly","boolean","仅查可认领待办任务，默认 false"),
@@ -441,8 +459,8 @@ public final class TaskMcpServer implements AutoCloseable {
             property("assigneeTeamId","string","团队 ID"),property("assigneeTeamMemberId","string","团队成员 ID"),property("assigneeName","string","执行者名称"),
             property("createdFrom","string","起始 UTC ISO 时间"),property("createdTo","string","截止 UTC ISO 时间"),
             property("page","integer","页码，默认 1"),property("pageSize","integer","单页条数，默认 20，最多 100")))));
-        tools.add(tool("publish_task", "发布待办任务。默认进入无人认领待办任务池、不投递消息；可先调用 acp-harness.list_agents，将可分配目标的 agent_ref 原样传入 assignee_ref，指定普通 Agent 或团队成员，系统随后投递执行消息。发布者和当前来源待办任务由服务端自动记录，不能伪造；可通过 get_task 查看来源和派生待办任务。任务完成且发布者与执行者不同时，发布 Agent 会收到完成状态通知并按需唤醒。", schema(properties(
-            property("assignee_ref","string","可选：list_agents 返回且 task_assignable=true 的 agent_ref；不要填写名称或自行构造 ID"),property("name","string","待办任务名称"),property("contentMarkdown","string","待办任务要求 Markdown"),arrayProperty("attachmentIds","已上传附件 ID"),
+        tools.add(tool("publish_task", "发布待办任务。默认进入无人认领待办任务池、不投递消息；可先调用 acp-harness.list_agents，将可分配目标的 agent_ref 原样传入 assignee_ref，指定普通 Agent 或团队成员，系统随后投递执行消息。需要用户本人确认时，直接指定 assignee_ref=admin，任务进入待用户确认。发布者和当前来源待办任务由服务端自动记录，不能伪造；可通过 get_task 查看来源和派生待办任务。任务完成且发布者与执行者不同时，发布 Agent 会收到完成状态通知并按需唤醒。", schema(properties(
+            property("assignee_ref","string","可选：固定角色 admin，或 list_agents 返回且 task_assignable=true 的 agent_ref；不要填写 Agent 名称或自行构造 ID"),property("name","string","待办任务名称"),property("contentMarkdown","string","待办任务要求 Markdown"),arrayProperty("attachmentIds","已上传附件 ID"),
             property("requestId","string","持久幂等键，超时后用原键和原参数重试")),"name","requestId")));
         tools.add(tool("claim_task", "为当前调用 Agent 认领待办任务，成功后继续执行，可组织团队协作，无需等待额外通知，不重复投递执行消息。指定 taskId 时须先 get_task 并携带最新版本；省略 taskId 则原子领取最早可认领待办任务。失败不要执行；超时用原 requestId 和参数确认结果，不得换键另领。", schema(properties(
             property("taskId","string","可选；省略时自动领取下一条"),property("expectedRevision","integer","指定待办任务时必填：最新修订号"),

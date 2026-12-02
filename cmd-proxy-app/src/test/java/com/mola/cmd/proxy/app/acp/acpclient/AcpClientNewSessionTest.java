@@ -161,7 +161,7 @@ public class AcpClientNewSessionTest {
         PromptOptions next = old.forNewSession();
         assertSame(context, next.getChannelTurnContext());
         assertSame(old.getAuthPrincipalContext(), next.getAuthPrincipalContext());
-        assertFalse(next.hasChannelReplyAttempt());
+        assertEquals(0, next.getChannelReplyAttempts());
         assertTrue(next.closeChannelTurnOnce());
     }
 

@@ -99,6 +99,48 @@ public class EnvironmentHttpProxyTest {
             browser.connectionPool().evictAll(); browser.dispatcher().executorService().shutdownNow();
         }
     }
+    @Test public void notificationRelayUsesSameOriginCredentialsAndOnlyReadsAssignmentFrames() throws Exception {
+        HttpServer target = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        HttpServer gateway = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        EnvironmentHttpProxy proxy = new EnvironmentHttpProxy();
+        BlockingQueue<String> events = new LinkedBlockingQueue<>();
+        CompletableFuture<Integer> ended = new CompletableFuture<>();
+        target.createContext("/api/starweave/v1/tasks/notifications", exchange -> {
+            assertEquals("registry.example:8443", exchange.getRequestHeaders().getFirst("Host"));
+            assertEquals("https://registry.example:8443", exchange.getRequestHeaders().getFirst("Origin"));
+            assertEquals("session=test", exchange.getRequestHeaders().getFirst("Cookie"));
+            assertEquals("1", exchange.getRequestHeaders().getFirst(EnvironmentHttpProxy.PROXY_HEADER));
+            exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write((": heartbeat\n\nevent: ignored\ndata: skip\n\n"
+                        + "event: task-assigned\ndata: {\"eventId\":\"one\"}\n\n").getBytes(StandardCharsets.UTF_8));
+            }
+        });
+        gateway.createContext("/", exchange -> {
+            proxy.subscribeTaskNotifications(exchange, target.getAddress().getPort(), events::offer, ended::complete);
+            exchange.sendResponseHeaders(204, -1);
+            exchange.close();
+        });
+        target.start();
+        gateway.start();
+        okhttp3.OkHttpClient testClient = new okhttp3.OkHttpClient();
+        try (okhttp3.Response response = testClient.newCall(new okhttp3.Request.Builder()
+                .url("http://127.0.0.1:" + gateway.getAddress().getPort())
+                .header("Origin", "https://registry.example:8443").header("Host", "registry.example:8443")
+                .header("Cookie", "session=test").build()).execute()) {
+            assertEquals(204, response.code());
+            assertEquals("{\"eventId\":\"one\"}", events.poll(3, TimeUnit.SECONDS));
+            assertEquals(Integer.valueOf(200), ended.get(3, TimeUnit.SECONDS));
+            assertTrue(events.isEmpty());
+        } finally {
+            proxy.close();
+            gateway.stop(0);
+            target.stop(0);
+            testClient.connectionPool().evictAll();
+        }
+    }
+
     @Test public void flushesSseBeforeTargetFinishesAndCloseCancelsStream() throws Exception {
         HttpServer target=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0),gateway=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
         EnvironmentHttpProxy proxy=new EnvironmentHttpProxy();CountDownLatch release=new CountDownLatch(1),first=new CountDownLatch(1);

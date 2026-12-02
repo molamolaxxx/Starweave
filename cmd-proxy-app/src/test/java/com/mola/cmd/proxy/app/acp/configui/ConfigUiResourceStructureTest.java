@@ -46,6 +46,8 @@ public class ConfigUiResourceStructureTest {
                 "assets/js/channels.js",
                 "assets/js/agents.js",
                 "assets/js/tasks.js",
+                "assets/js/task-notification-claims.js",
+                "assets/js/task-notifications.js",
                 "assets/js/schedules.js",
                 "assets/js/observations.js",
                 "assets/js/ui.js",

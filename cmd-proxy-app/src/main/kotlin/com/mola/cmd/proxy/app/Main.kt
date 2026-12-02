@@ -344,6 +344,7 @@ private fun startConfigUiServer(config: JSONObject) {
             }
         )
         server.setMemoryDreamHandler(AcpProxy::memoryDreamStatus, AcpProxy::triggerMemoryDream)
+        server.setWeComProgressUpdater(AcpProxy::setWeComProgressEnabled)
         server.start()
     } catch (e: Exception) {
         log.error("ConfigUI 启动失败, port={}", actualPort, e)
