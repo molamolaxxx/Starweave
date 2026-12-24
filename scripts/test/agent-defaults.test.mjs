@@ -8,7 +8,7 @@ function harness(){
   const elements={};
   const context=vm.createContext({console,config:{robots:[]},document:{
     addEventListener(){},querySelectorAll(){return []},
-    getElementById(id){if(id.endsWith('Combobox')||id.endsWith('Menu'))return null;return elements[id]??={value:'',innerHTML:'',style:{},classList:{remove(){}}}}
+    getElementById(id){if(id.endsWith('Combobox')||id.endsWith('Menu'))return null;return elements[id]??={value:'',innerHTML:'',replaceChildren(){},removeAttribute(){},setAttribute(){},style:{},classList:{remove(){}}}}
   },esc:String,isPiProvider:()=>false,isNpmProvider:()=>false,providerVersionOptions:()=>'',dshPresetOptions:()=>'',dshBundleView:()=>'',showDialog(){}});
   vm.runInContext(source,context);
   // Rendering unrelated lists and tabs is outside this form/defaults harness.
@@ -95,4 +95,20 @@ test('late responses do not overwrite newer catalog or manual input',async()=>{
   elements.dMemModel.value='';context.filterRobotModelMenu('dMemModel');
   resolveNext(reply([live('late-mini')]));await next;
   assert.equal(elements.dMemModel.value,'');
+});
+
+test('Codex CLI and Codex ACP are separate options with separate version choices',()=>{
+  const {context,elements}=harness();
+  vm.runInContext(readFileSync(new URL('../../cmd-proxy-app/src/main/resources/configui/assets/js/providers.js',import.meta.url),'utf8'),context);
+  context.loadProviderVersions=()=>{};
+  context.loadRobotModels=()=>{};
+  for(const [provider,version] of [['CODEX','0.177.1'],['CODEX_ACP','2.14.0']]){
+    context.config.robots=[{name:'agent',workDir:'/tmp',agentProvider:provider,providerVersion:version}];
+    context.openRobotDialog(0,'edit');
+    const html=elements.dlgBody.innerHTML;
+    assert.match(html,new RegExp('value="'+provider+'" selected'));
+    assert.ok(html.includes('value="'+version+'" selected'));
+    assert.equal(html.includes('Codex CLI 版本'),provider==='CODEX');
+    assert.equal(html.includes('id="codexNativeGroup" style=""'),provider==='CODEX');
+  }
 });

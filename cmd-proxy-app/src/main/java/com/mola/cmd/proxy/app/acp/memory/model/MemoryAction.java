@@ -11,6 +11,9 @@ public class MemoryAction {
         ADD, UPDATE, DELETE, NOOP
     }
 
+    private boolean pin;
+    public boolean isPin() { return pin; }
+    public void setPin(boolean value) { pin = value; }
     private ActionType action;
     private String id;          // UPDATE/DELETE 时为已有记忆 ID
     private String type;        // user | feedback | project | reference

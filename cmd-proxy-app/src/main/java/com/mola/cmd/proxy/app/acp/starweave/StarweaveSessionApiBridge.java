@@ -28,6 +28,49 @@ public final class StarweaveSessionApiBridge {
         return requireManager().open(robotName);
     }
 
+    public static boolean isPrimaryGroup(String groupId) {
+        StarweaveSessionManager current = manager;
+        return current != null && current.isPrimaryGroup(groupId);
+    }
+
+    public static boolean hasReplicaAddress(String name) {
+        StarweaveSessionManager current = manager;
+        return current != null && current.hasReplicaAddress(name);
+    }
+
+    public static JSONObject createReplica(String robotName, String requestId) throws Exception {
+        return requireManager().createReplica(robotName, requestId);
+    }
+
+    public static JSONObject openGroup(String groupId) throws Exception {
+        return requireManager().openGroup(groupId);
+    }
+
+    public static boolean isReplicaOf(String groupId, String primaryGroup) {
+        StarweaveSessionManager current = manager;
+        return current != null && current.isReplicaOf(groupId, primaryGroup);
+    }
+
+    public static boolean ownsChannelReplica(String groupId, String primaryGroup, String channelId,
+                                             String chatType, String chatId) {
+        StarweaveSessionManager current = manager;
+        return current != null && current.ownsChannelReplica(groupId, primaryGroup, channelId, chatType, chatId);
+    }
+
+    public static JSONObject openChannelReplica(String primaryGroup, String channelId, String chatType,
+                                                String chatId, String title) throws Exception {
+        return requireManager().openChannelReplica(primaryGroup, channelId, chatType, chatId, title);
+    }
+
+    public static JSONObject openChannelPrimary(String groupId) throws Exception {
+        return requireManager().openChannelPrimary(groupId);
+    }
+
+    public static JSONArray channelAgents() {
+        StarweaveSessionManager current = manager;
+        return current == null ? new JSONArray() : current.channelAgents();
+    }
+
     public static JSONArray list() {
         StarweaveSessionManager current = manager;
         return current == null ? new JSONArray() : current.list();

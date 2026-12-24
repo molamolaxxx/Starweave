@@ -61,6 +61,11 @@ public interface AcpResponseListener {
         // 默认空实现，向后兼容
     }
 
+    /** Begins an admitted observation turn before the observation prompt is sent. */
+    default void onObservationInput(String content, String name, String summary) {
+        // Optional structured projection for transports that expose observation cards.
+    }
+
     /**
      * TalkTo 消息事件回调。
      * <p>

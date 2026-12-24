@@ -88,8 +88,13 @@ public class TeamTalkToDispatcherTest {
         TeamTalkToDispatcher dispatcher = new TeamTalkToDispatcher(
                 runtime, registry, events::add);
 
-        String result = dispatcher.deliver(new TalkToRequest(
-                "member-remote", "remote hello", 0), "member-1", "", null);
+        TalkToRequest request = new TalkToRequest("member-remote", "remote hello", 0)
+                .withDeliveryTracker((trace, responder) -> {
+                    assertEquals("team:member-remote", responder);
+                    trace.markChannelRequest();
+                    return () -> fail("accepted request must retain its channel continuation");
+                });
+        String result = dispatcher.deliver(request, "member-1", "", null);
 
         assertTrue(result.contains("跨实例消息已提交路由"));
         assertEquals(Arrays.asList(
@@ -103,6 +108,7 @@ public class TeamTalkToDispatcherTest {
         assertEquals("Remote", data(route).get("targetDisplayName"));
         assertEquals("Display member-1", data(route).get("senderDisplayName"));
         assertEquals("ROUTE_REQUESTED", data(route).get("delivery"));
+        assertEquals(Boolean.TRUE, data(route).get("channelRequest"));
         Map<String, Object> card = data(events.get(2));
         assertEquals("TEAM_TALK_TO", card.get("cardType"));
         assertEquals("SEND", card.get("direction"));
@@ -145,8 +151,8 @@ public class TeamTalkToDispatcherTest {
 
         TalkToDispatcher.InboundDeliveryResult result =
                 fixture.dispatcher.deliverRemoteInbound(
-                        "message-queued", "member-remote", "member-2",
-                        "queued remote hello", 1);
+                        "message-queued", "member-remote", "member-2", "queued remote hello", 1,
+                        "cascade-1", null, System.currentTimeMillis(), null, true, false, null);
 
         assertEquals(TalkToDispatcher.InboundDeliveryResult.Status.QUEUED,
                 result.getStatus());
@@ -157,6 +163,9 @@ public class TeamTalkToDispatcherTest {
 
         assertNotNull(drained);
         assertEquals("queued remote hello", drained.getContent());
+        assertEquals("team:member-remote", drained.channelResponderKey());
+        assertTrue(drained.getTrace().isChannelRequest());
+        assertFalse(drained.isBatchable());
         assertEquals(Arrays.asList(
                         TeamEventType.TALK_TO_QUEUED,
                         TeamEventType.TALK_TO_RECEIVE,

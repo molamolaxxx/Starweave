@@ -170,15 +170,12 @@ public class SubAgentAcpClient extends AbstractAcpClient {
             }
 
             // prompt response — turn 结束
-            if (msg.has("id") && requestId.equals(msg.get("id").getAsString())) {
+            if (!msg.has("method") && msg.has("id") && requestId.equals(msg.get("id").getAsString())) {
+                if (msg.has("error")) throw new IOException("SubAgent prompt failed: " + msg.get("error"));
                 return fullResponse.toString();
             }
 
-            // session/request_permission — 自动 allow
-            if (msg.has("method") && "session/request_permission".equals(msg.get("method").getAsString())) {
-                autoAllowPermission(msg);
-                continue;
-            }
+            if (handleAgentRequest(msg)) continue;
 
             // session/update
             if (msg.has("method") && "session/update".equals(msg.get("method").getAsString())) {

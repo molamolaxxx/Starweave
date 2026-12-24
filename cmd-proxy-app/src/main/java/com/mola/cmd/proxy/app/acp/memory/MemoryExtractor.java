@@ -6,6 +6,7 @@ import com.mola.cmd.proxy.app.acp.acpclient.context.ContextMessage;
 import com.mola.cmd.proxy.app.acp.acpclient.agent.AgentProviderRouter;
 import com.mola.cmd.proxy.app.acp.memory.model.MemoryAction;
 import com.mola.cmd.proxy.app.acp.memory.model.MemoryIndex;
+import com.mola.cmd.proxy.app.acp.memory.model.MemoryEntry;
 import com.mola.cmd.proxy.app.acp.memory.prompt.MemoryPromptTemplate;
 import com.mola.cmd.proxy.app.acp.memory.model.MemoryConfig;
 import org.slf4j.Logger;
@@ -311,15 +312,24 @@ public class MemoryExtractor {
             snapshotLock.unlock();
         }
         List<String> availableSkills = scanAvailableSkills(workspacePath);
-        String prompt = MemoryPromptTemplate.build(historyText, existingIndex, availableSkills);
+        String batchId = com.mola.starweave.sdk.sync.ResourceFiles.hash(
+                (sourceSessionId + "\n" + history.get(0).getMessageId() + "\n" + historyText)
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        if (existingIndex.getCommittedBatches().contains(batchId)) return true;
+        MemoryIndex candidates = new MemoryIndex();
+        candidates.setMemories(MemoryRetriever.candidates(existingIndex, historyText, 50));
+        String prompt = MemoryPromptTemplate.build(historyText, candidates, availableSkills);
 
         try {
             MemoryExtractionClient client = getOrCreateClient(
                     sourceSessionId, workspacePath);
-            String response = client.sendPromptSync(prompt);
-            logger.info("记忆提取子 Client 返回, 长度={}", response.length());
-
-            List<MemoryAction> actions = parseActions(response);
+            List<MemoryAction> actions;
+            try {
+                actions = parseActions(client.sendPromptSync(prompt));
+            } catch (IllegalArgumentException | JsonParseException invalid) {
+                logger.warn("记忆提取格式异常，重试一次");
+                actions = parseActions(client.sendPromptSync(prompt + "\n上次格式无效，仅返回合法 JSON 数组。"));
+            }
             if (actions.isEmpty()) {
                 logger.info("无需保存的记忆");
                 return true;
@@ -330,8 +340,26 @@ public class MemoryExtractor {
             try {
                 // LLM 调用期间存储可能已由其他 manager 更新，应用前必须重载。
                 MemoryIndex currentIndex = fileStore.loadIndex(workspacePath);
+                if (currentIndex.getCommittedBatches().contains(batchId)) return true;
+                for (MemoryAction action : actions) {
+                    if (action.getAction() == MemoryAction.ActionType.UPDATE || action.getAction() == MemoryAction.ActionType.DELETE) {
+                        MemoryEntry original = candidates.getMemories().stream().filter(e -> e.getId().equals(action.getId()))
+                                .findFirst().orElseThrow(() -> new IllegalArgumentException("Unknown memory target"));
+                        if (currentIndex.getMemories().stream().noneMatch(e -> e.getId().equals(original.getId())
+                                && e.getRevision() == original.getRevision()
+                                && java.util.Objects.equals(e.getUpdatedAt(), original.getUpdatedAt())))
+                            throw new IllegalStateException("Memory changed during extraction");
+                    }
+                    // Pin only an explicit direct-user request, never a model assertion alone.
+                    if (action.isPin()) action.setPin(action.getAction() == MemoryAction.ActionType.ADD && history.stream().anyMatch(m ->
+                            m.getRole() == ContextMessage.Role.USER && m.getUserOrigin() == ContextMessage.UserOrigin.USER
+                                    && m.getContent() != null && m.getContent().matches("(?s).*(永久记住|长期记住|固定记忆|始终记住).*")
+                                    && action.getTitle() != null && m.getContent().contains(action.getTitle())));
+                }
+                currentIndex.getCommittedBatches().add(batchId);
+                if (currentIndex.getCommittedBatches().size() > 512) currentIndex.getCommittedBatches().remove(0);
                 fileStore.applyActions(workspacePath, actions, currentIndex,
-                        config.getMaxEntriesPerProject(), sourceSessionId);
+                        config.getCapacity(), sourceSessionId);
             } finally {
                 lock.unlock();
             }
@@ -452,41 +480,22 @@ public class MemoryExtractor {
 
     List<MemoryAction> parseActions(String response) {
         List<MemoryAction> actions = new ArrayList<>();
-        if (response == null || response.trim().isEmpty()) {
-            return actions;
-        }
-
-        String json = extractJsonArray(response);
-        if (json == null) {
-            logger.warn("无法从响应中提取 JSON 数组");
-            return actions;
-        }
-
-        // 预处理：LLM 生成的 JSON 中 detail/summary 字段可能包含中文引号（\u201c \u201d），
-        // Gson 即使 lenient 模式也会将其误判为 JSON 字符串边界导致解析失败。
-        // 将中文引号替换为中文括号，保留语义且不影响 JSON 解析。
-        json = json.replace('\u201c', '「')
-                   .replace('\u201d', '」')
-                   .replace('\u2018', '「')
-                   .replace('\u2019', '」');
-
+        String json = response == null ? "" : response.trim();
+        if (json.startsWith("```") && json.endsWith("```") && json.contains("\n"))
+            json = json.substring(json.indexOf('\n') + 1, json.length() - 3).trim();
+        if (!json.startsWith("[") || !json.endsWith("]")) throw new IllegalArgumentException("Expected action array");
         try {
-            // 使用 lenient 模式解析，容忍子 Client 返回的非严格 JSON
-            // （如 detail 字段中的中文引号、未转义换行符等）
-            com.google.gson.stream.JsonReader jsonReader = new com.google.gson.stream.JsonReader(new StringReader(json));
-            jsonReader.setLenient(true);
-            JsonArray array = JsonParser.parseReader(jsonReader).getAsJsonArray();
+            com.google.gson.stream.JsonReader reader = new com.google.gson.stream.JsonReader(new StringReader(json));
+            JsonArray array = new Gson().getAdapter(JsonArray.class).read(reader);
+            if (reader.peek() != com.google.gson.stream.JsonToken.END_DOCUMENT)
+                throw new IllegalArgumentException("Trailing response data");
             for (JsonElement elem : array) {
                 JsonObject obj = elem.getAsJsonObject();
                 MemoryAction action = new MemoryAction();
 
-                String actionStr = obj.has("action") ? obj.get("action").getAsString() : "NOOP";
-                try {
-                    action.setAction(MemoryAction.ActionType.valueOf(actionStr.toUpperCase()));
-                } catch (IllegalArgumentException e) {
-                    action.setAction(MemoryAction.ActionType.NOOP);
-                }
-
+                if (!obj.has("action")) throw new IllegalArgumentException("Missing action");
+                action.setAction(MemoryAction.ActionType.valueOf(obj.get("action").getAsString().toUpperCase(java.util.Locale.ROOT)));
+                if (obj.has("pin")) action.setPin(obj.get("pin").getAsBoolean());
                 if (obj.has("id")) action.setId(obj.get("id").getAsString());
                 if (obj.has("type")) action.setType(obj.get("type").getAsString());
                 if (obj.has("title")) action.setTitle(obj.get("title").getAsString());
@@ -495,14 +504,14 @@ public class MemoryExtractor {
                 if (obj.has("detailAppend")) {
                     action.setDetailAppend(obj.get("detailAppend").getAsString());
                 }
-                if (obj.has("tags") && obj.get("tags").isJsonArray()) {
+                if (obj.has("tags")) {
                     List<String> tags = new ArrayList<>();
                     for (JsonElement tag : obj.getAsJsonArray("tags")) {
                         tags.add(tag.getAsString());
                     }
                     action.setTags(tags);
                 }
-                if (obj.has("relatedSkills") && obj.get("relatedSkills").isJsonArray()) {
+                if (obj.has("relatedSkills")) {
                     List<String> skills = new ArrayList<>();
                     for (JsonElement skill : obj.getAsJsonArray("relatedSkills")) {
                         skills.add(skill.getAsString());
@@ -510,39 +519,27 @@ public class MemoryExtractor {
                     action.setRelatedSkills(skills);
                 }
 
+                if (action.getType() != null && !action.getType().matches("project|user|reference|feedback"))
+                    throw new IllegalArgumentException("Invalid memory type");
+                if (action.getAction() == MemoryAction.ActionType.ADD) {
+                    if (blank(action.getType()) || blank(action.getTitle()) || blank(action.getSummary()) || blank(action.getDetail()))
+                        throw new IllegalArgumentException("Incomplete ADD");
+                } else if (action.getAction() != MemoryAction.ActionType.NOOP && blank(action.getId())) {
+                    throw new IllegalArgumentException("Missing memory id");
+                }
+                if (action.getAction() == MemoryAction.ActionType.UPDATE && action.getTitle() == null &&
+                        action.getSummary() == null && action.getType() == null && action.getTags() == null &&
+                        action.getRelatedSkills() == null && blank(action.getDetailAppend()) && !action.isPin())
+                    throw new IllegalArgumentException("Empty UPDATE");
                 actions.add(action);
             }
-        } catch (JsonSyntaxException e) {
-            logger.error("解析记忆提取结果失败: {}", json, e);
+        } catch (IOException | IllegalStateException | UnsupportedOperationException e) {
+            throw new IllegalArgumentException("Invalid memory extraction", e);
         }
         return actions;
     }
 
-    private String extractJsonArray(String text) {
-        int codeStart = text.indexOf("```json");
-        if (codeStart >= 0) {
-            int jsonStart = text.indexOf('\n', codeStart);
-            int codeEnd = text.indexOf("```", jsonStart);
-            if (jsonStart >= 0 && codeEnd > jsonStart) {
-                return text.substring(jsonStart, codeEnd).trim();
-            }
-        }
-        codeStart = text.indexOf("```");
-        if (codeStart >= 0) {
-            int jsonStart = text.indexOf('\n', codeStart);
-            int codeEnd = text.indexOf("```", jsonStart);
-            if (jsonStart >= 0 && codeEnd > jsonStart) {
-                String candidate = text.substring(jsonStart, codeEnd).trim();
-                if (candidate.startsWith("[")) return candidate;
-            }
-        }
-        int bracketStart = text.indexOf('[');
-        int bracketEnd = text.lastIndexOf(']');
-        if (bracketStart >= 0 && bracketEnd > bracketStart) {
-            return text.substring(bracketStart, bracketEnd + 1);
-        }
-        return null;
-    }
+    private static boolean blank(String value) { return value == null || value.trim().isEmpty(); }
 
     /**
      * 优雅关闭：不再接受新任务，等待已提交的任务执行完毕。

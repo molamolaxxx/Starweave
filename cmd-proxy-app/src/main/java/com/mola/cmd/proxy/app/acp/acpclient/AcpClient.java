@@ -9,7 +9,9 @@ import com.mola.cmd.proxy.app.acp.sessionquery.ConversationQueryService;
 import com.mola.cmd.proxy.app.acp.action.ActionToolService;
 import com.mola.cmd.proxy.app.acp.action.CmdProxyMcpHttpHandler;
 import com.mola.cmd.proxy.app.acp.acpclient.agent.AgentProvider;
+import com.mola.cmd.proxy.app.acp.acpclient.agent.CodexNativeProvider;
 import com.mola.cmd.proxy.app.acp.acpclient.agent.AgentProviderRouter;
+import com.mola.cmd.proxy.app.acp.acpclient.agent.KiroCliAgentProvider;
 import com.mola.cmd.proxy.app.acp.acpclient.context.ContextMessage;
 import com.mola.cmd.proxy.app.acp.acpclient.context.ConversationHistoryManager;
 import com.mola.cmd.proxy.app.acp.acpclient.listener.AcpResponseListener;
@@ -33,11 +35,15 @@ import com.mola.cmd.proxy.app.acp.talkto.TalkToContextInjector;
 import com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToMessage;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToRequest;
+import com.mola.cmd.proxy.app.acp.talkto.model.TalkToTrace;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.util.function.Predicate;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -52,6 +58,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * ACP 主 Client，继承 {@link AbstractAcpClient}，负责：
@@ -77,10 +84,10 @@ public class AcpClient extends AbstractAcpClient {
             });
 
     /**
-     * Pending channel origins keyed by the internal contact expected to answer this client.
+     * Pending channel origins keyed by the exact outbound TalkTo message ID.
      * The route stays local to the owning client and is never exposed to the contacted Agent.
      */
-    private final ConcurrentHashMap<String, ConcurrentHashMap<String, PendingChannelReply>>
+    private final ConcurrentHashMap<String, PendingChannelReply>
             pendingChannelReplies = new ConcurrentHashMap<>();
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
@@ -114,6 +121,7 @@ public class AcpClient extends AbstractAcpClient {
 
     /** 记忆管理器，通过 setter 注入，未启用时为 null */
     private MemoryManagerBridge memoryManager;
+    private final MemoryPromptState memoryPromptState = new MemoryPromptState();
 
     /** 子 Agent 派发器，通过 setter 注入，未配置子 Agent 时为 null */
     private volatile SubAgentDispatcher subAgentDispatcher;
@@ -152,6 +160,15 @@ public class AcpClient extends AbstractAcpClient {
 
     /** 指定恢复的目标 sessionId（用于 acpRestoreSession 场景） */
     private String targetRestoreSessionId;
+    private Predicate<String> legacyEmptySession = id -> false;
+    private String recreatedEmptySessionId;
+    private boolean reconnecting;
+
+    public void setLegacyEmptySessionCheck(Predicate<String> check) {
+        legacyEmptySession = Objects.requireNonNull(check);
+    }
+
+    public String getRecreatedEmptySessionId() { return recreatedEmptySessionId; }
 
     /** session/new 或 session/load 完成并进入 READY 后执行的非阻塞生命周期回调。 */
     private Runnable afterSessionReady;
@@ -197,12 +214,34 @@ public class AcpClient extends AbstractAcpClient {
     }
     public String historyReferenceForSession(String sessionId) { return conversationQueryService==null?null:conversationQueryService.sessionReference(sessionId); }
     public String currentHistoryReference() { return conversationQueryService==null?null:conversationQueryService.currentSessionReference(); }
+    public ChannelDeliveryContext taskPublisherChannel() {
+        PromptOptions options = activeMcpOptions.get();
+        if (options == null || options.isScheduleExecution() || options.isTaskNotification()
+                || options.isInboundTalkTo() || options.isRestoredChannelContinuation()) return null;
+        ChannelTurnContext channel = options.getChannelTurnContext();
+        return channel == null || !channelOwnerKey().equals(channel.getOwnerKey())
+                ? null : ChannelDeliveryContext.from(channel);
+    }
+
     public String getActiveTaskId() { PromptOptions options=activeMcpOptions.get();return options==null?null:options.getTaskId(); }
     public String getQueryNamespaceKey() { return historyManager.getQueryRoot().relativize(historyManager.getQueryNamespace()).toString().replace('\\','/'); }
     private String listAgents(com.google.gson.JsonObject arguments) {
         if(arguments.size()!=0)throw new IllegalArgumentException("list_agents does not accept arguments");
         java.util.function.Supplier<com.google.gson.JsonObject> directory=agentDirectory;
-        if(directory==null)throw new IllegalStateException("Agent directory is unavailable");return directory.get().toString();
+        if(directory==null)throw new IllegalStateException("Agent directory is unavailable");
+        JsonObject result = directory.get();
+        if (clientIdentity.isStarweave() && clientIdentity.getScope() == AcpClientIdentity.Scope.MAIN) {
+            try {
+                com.alibaba.fastjson.JSONObject remote = com.mola.cmd.proxy.app.acp.team.coordinator.TeamCoordinationBridge.request(
+                        extractChatterId(), "mainAgents", new com.alibaba.fastjson.JSONObject());
+                result.getAsJsonArray("agents").addAll(com.google.gson.JsonParser.parseString(
+                        remote.getJSONArray("agents").toJSONString()).getAsJsonArray());
+            } catch (RuntimeException unavailable) {
+                result.addProperty("remote_unavailable", true);
+                logger.debug("远程 Agent 目录暂不可用", unavailable);
+            }
+        }
+        return result.toString();
     }
 
     /** 当前 provider 是否已报告上下文压缩开始。 */
@@ -259,7 +298,13 @@ public class AcpClient extends AbstractAcpClient {
                 conversationQueryService == null ? null : conversationQueryService::search,
                 conversationQueryService == null ? null : conversationQueryService::readHistory, this::listAgents);
         ActionRuntimeRegistry.getInstance().register(authSessionId,
-                actionToolService::execute, this::availableActionTools);
+                (name, args) -> {
+                    if ("memory_search".equals(name) || "memory_read".equals(name)) {
+                        requireActiveMcpTurn();
+                        return memoryManager.memoryTool(this.workspacePath, name, args);
+                    }
+                    return actionToolService.execute(name, args);
+                }, this::availableActionTools);
     }
 
     /**
@@ -362,6 +407,12 @@ public class AcpClient extends AbstractAcpClient {
         void onNewSession(String previousSessionId, String newSessionId,
                           String prompt, String messageId, boolean continuation);
     }
+
+    private static final String KIRO_HARNESS_TOOL_GUIDANCE =
+            "如果当前会话提供 tool_search，且所需的 ACP harness MCP 工具尚未加载，"
+            + "先调用 tool_search，用 tool_id 指定完整工具 ID（例如 "
+            + McpAuthManager.HARNESS_SERVER_ID + "::memory_read），也可以用 query 搜索。"
+            + "加载成功后再调用对应工具。已加载的工具可直接调用。\n\n";
 
     private static final String CONTEXT_HANDOFF_PROMPT =
             "【系统内部交接】当前会话已达到上下文延续阈值。请将本会话压缩成一份约 2000 token 的交接摘要。"
@@ -603,9 +654,9 @@ public class AcpClient extends AbstractAcpClient {
             releaseProviderSession(next);
             throw failure;
         }
+        recordNewSession(next);
         resetForNewSession();
         setSessionId(next);
-        historyManager.saveLastSessionId(next);
         releaseProviderSession(previous);
         lastActivityAt.set(System.currentTimeMillis());
         notifySessionReady();
@@ -759,8 +810,16 @@ public class AcpClient extends AbstractAcpClient {
         }
     }
 
+    private void detectDisconnectedCodex() {
+        if (agentProvider instanceof CodexNativeProvider
+                && process != null && !process.isAlive()) {
+            state.compareAndSet(State.READY, State.ERROR);
+        }
+    }
+
     /** Prepare a message without silently replacing a failed session with an empty one. */
     public synchronized boolean prepareForMessage() throws IOException {
+        detectDisconnectedCodex();
         if (getState() == State.SLEEP) return wakeIfSleeping();
         if (getState() != State.ERROR) return false;
         String failedSessionId = sessionId;
@@ -775,10 +834,13 @@ public class AcpClient extends AbstractAcpClient {
         try {
             historyManager.forceFlush(failedSessionId);
             releaseRuntimeForSleep();
+            // This is an automatic reconnect. Explicit user-selected restores stay strict.
             targetRestoreSessionId = failedSessionId;
+            reconnecting = agentProvider instanceof CodexNativeProvider;
             forceNewSession = false;
             restoredSession = false;
             startRuntimeSession();
+            if (!failedSessionId.equals(sessionId)) notifySessionRotatedOnWake(failedSessionId, sessionId);
             lastActivityAt.set(System.currentTimeMillis());
             notifySessionReady();
             return true;
@@ -788,6 +850,7 @@ public class AcpClient extends AbstractAcpClient {
             state.set(State.ERROR);
             throw failure;
         } finally {
+            reconnecting = false;
             targetRestoreSessionId = null;
         }
     }
@@ -905,12 +968,17 @@ public class AcpClient extends AbstractAcpClient {
 
     @Override
     protected void createSession() throws IOException {
+        recreatedEmptySessionId = null;
         // 指定恢复目标 sessionId（acpRestoreSession 场景）
         if (targetRestoreSessionId != null) {
             if (!agentProvider.supportsSessionLoad()) {
                 throw new IOException("Provider 不支持 session/load: " + agentProvider.getName());
             }
             try {
+                if (reconnecting) {
+                    resumeLatest(targetRestoreSessionId);
+                    return;
+                }
                 loadSession(targetRestoreSessionId);
             } catch (IOException e) {
                 if (isActiveSessionConflict(e)) {
@@ -928,9 +996,12 @@ public class AcpClient extends AbstractAcpClient {
             String latestSessionId = historyManager.findLatestSessionId();
             if (latestSessionId != null) {
                 try {
-                    loadSession(latestSessionId);
+                    resumeLatest(latestSessionId);
                     return;
                 } catch (IOException e) {
+                    if (agentProvider instanceof CodexNativeProvider) {
+                        throw new IOException("Codex 会话恢复失败，已保留原会话。可重试或手动新建", e);
+                    }
                     if (agentProvider instanceof com.mola.cmd.proxy.app.acp.acpclient.agent.RemoteStarcoreAgentProvider) {
                         throw new IOException("远程原会话恢复失败，已保留会话，请重试恢复或手动新建", e);
                     }
@@ -996,11 +1067,25 @@ public class AcpClient extends AbstractAcpClient {
                 continue;
             }
 
+            if (handleAgentRequest(msg)) continue;
+
             // 匹配到 load 响应，回放结束
             if (msg.has("id") && requestId.equals(msg.get("id").getAsString())) {
                 if (msg.has("error")) {
-                    throw new IOException("session/load 返回错误: " + msg.get("error"));
+                    JsonElement error = msg.get("error");
+                    if (agentProvider instanceof CodexNativeProvider && error.isJsonObject()) {
+                        JsonObject detail = error.getAsJsonObject();
+                        if (new JsonPrimitive(-32600).equals(detail.get("code"))
+                                && new JsonPrimitive("no rollout found for thread id " + targetSessionId)
+                                        .equals(detail.get("message"))) {
+                            throw new MissingRolloutException(error);
+                        }
+                    }
+                    throw new IOException("session/load 返回错误: " + error);
                 }
+                com.mola.cmd.proxy.app.acp.acpclient.model.AgentModelCatalog.getInstance()
+                        .recordAcpResponse(robotParam, msg);
+                clearEmptyMarker(targetSessionId);
                 setSessionId(targetSessionId);
                 historyManager.restoreState(targetSessionId);
                 restoredSession = true;
@@ -1022,9 +1107,66 @@ public class AcpClient extends AbstractAcpClient {
      * 创建全新的 ACP 会话。
      */
     private void newSession() throws IOException {
-        setSessionId(requestNewSessionId());
-        historyManager.saveLastSessionId(getSessionId());
+        String next = requestNewSessionId();
+        recordNewSession(next);
+        setSessionId(next);
         logger.info("ACP session 创建成功: {}", getSessionId());
+    }
+
+    private static final class MissingRolloutException extends IOException {
+        MissingRolloutException(JsonElement error) { super("session/load 返回错误: " + error); }
+    }
+
+    // thread/start can return a path without creating a rollout. Only a positive
+    // unused marker (or a verified pre-upgrade replacement) permits recreation.
+    private Path emptyMarker(String id) {
+        if (!(agentProvider instanceof CodexNativeProvider) || id == null
+                || !id.matches("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")) return null;
+        return historyManager.getQueryNamespace().resolve(id).resolve(".codex-unused");
+    }
+
+    private void recordNewSession(String id) throws IOException {
+        Path marker = emptyMarker(id);
+        if (marker != null && Files.notExists(marker.getParent(), LinkOption.NOFOLLOW_LINKS)) {
+            Files.createDirectories(marker.getParent());
+            Files.createFile(marker);
+        }
+        historyManager.saveLastSessionId(id);
+    }
+
+    private void clearEmptyMarker(String id) throws IOException {
+        Path marker = emptyMarker(id);
+        if (marker != null) Files.deleteIfExists(marker);
+    }
+
+    private boolean unusedCodexSession(String id) throws IOException {
+        Path marker = emptyMarker(id);
+        if (marker == null || !id.equals(historyManager.findLatestSessionId())) return false;
+        Path directory = marker.getParent();
+        if (Files.notExists(directory, LinkOption.NOFOLLOW_LINKS)) return legacyEmptySession.test(id);
+        if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)
+                || !Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) return false;
+        try (java.util.stream.Stream<Path> entries = Files.list(directory)) {
+            return entries.allMatch(marker::equals);
+        }
+    }
+
+    private void resumeLatest(String id) throws IOException {
+        try {
+            loadSession(id);
+        } catch (MissingRolloutException missing) {
+            if (!unusedCodexSession(id)) throw missing;
+            String next = requestNewSessionId();
+            if (id.equals(next)) throw new IOException("Codex 返回了原会话 ID", missing);
+            recordNewSession(next);
+            historyManager.reset();
+            restoredSession = false;
+            initialTurnCount = 0;
+            lastMessageAt.set(0L);
+            setSessionId(next);
+            recreatedEmptySessionId = id;
+            logger.info("已重建未发送消息的 Codex 会话, previous={}, current={}", id, next);
+        }
     }
 
     private String requestNewSessionId() throws IOException {
@@ -1114,8 +1256,19 @@ public class AcpClient extends AbstractAcpClient {
         return sendInternal(prompt, null, Collections.emptyList(), PromptOptions.defaults());
     }
 
+    public boolean trySendObservation(String prompt, String name, String summary) {
+        return sendInternal(prompt, null, Collections.emptyList(), PromptOptions.defaults(),
+                listener -> listener.onObservationInput(prompt, name, summary));
+    }
+
     private boolean sendInternal(String userInput, List<Map<String, String>> files,
                               Collection<String> localFiles, PromptOptions options) {
+        return sendInternal(userInput, files, localFiles, options, null);
+    }
+
+    private boolean sendInternal(String userInput, List<Map<String, String>> files,
+                                 Collection<String> localFiles, PromptOptions options,
+                                 Consumer<AcpResponseListener> onDispatch) {
         final PromptOptions effectiveOptions = options == null ? PromptOptions.defaults() : options;
         AcpResponseListener outputListener = effectiveOptions.isContextHandoff()
                 ? CONTEXT_HANDOFF_OUTPUT : executionListener();
@@ -1127,6 +1280,7 @@ public class AcpClient extends AbstractAcpClient {
                 && !effectiveOptions.isContextResume()) consecutiveInboxTurns.set(0);
         final long generation;
         synchronized (this) {
+            detectDisconnectedCodex();
             if (getState() == State.SLEEP || getState() == State.ERROR) {
                 try {
                     prepareForMessage();
@@ -1151,12 +1305,8 @@ public class AcpClient extends AbstractAcpClient {
         lastMessageAt.set(System.currentTimeMillis());
 
         // 直接使用本轮真实保存或注册的路径，避免同名附件被集合差值吞掉。
-        List<String> currentFilePaths = new ArrayList<>(historyManager.saveFiles(sessionId, files));
+        Set<String> currentFilePaths = new LinkedHashSet<>(historyManager.saveFiles(sessionId, files));
         currentFilePaths.addAll(historyManager.registerLocalFiles(localFiles));
-        Set<String> newImagePaths = new LinkedHashSet<>();
-        for (String path : currentFilePaths) {
-            if (isImageFile(path)) newImagePaths.add(path);
-        }
         List<String> attachmentNames = new ArrayList<>();
         if (files != null) {
             for (Map<String, String> file : files) {
@@ -1189,6 +1339,7 @@ public class AcpClient extends AbstractAcpClient {
                 long usageAtStart = contextUsageRevision;
                 Exception turnFailure = null;
                 try {
+                    String promptInput = restoreTaskPublisherChannel(userInput, effectiveOptions);
                     activeMcpListener.set(guardedListener);
                     activeMcpOptions.set(effectiveOptions);
                     com.mola.cmd.proxy.app.acp.mcpauth.AuthPrincipalContext authContext =
@@ -1200,7 +1351,8 @@ public class AcpClient extends AbstractAcpClient {
                                 authSessionId, authContext, effectiveOptions.getAuthTurnId());
                     }
                     updateChannelProgress(effectiveOptions, ChannelTurnProgress.RUNNING);
-                    sendPrompt(userInput, historyManager.getFileAbsolutePaths(), newImagePaths,
+                    if (onDispatch != null) onDispatch.accept(guardedListener);
+                    sendPrompt(promptInput, historyManager.getFileAbsolutePaths(), currentFilePaths,
                             attachmentNames, guardedListener, effectiveOptions);
                     completeScheduleExecution(effectiveOptions, true, null);
                     releaseMcpAuthBinding(effectiveOptions);
@@ -1456,7 +1608,7 @@ public class AcpClient extends AbstractAcpClient {
                 subAgentDispatcher.close();
             }
 
-            releaseAllPendingChannelReplies();
+            pendingChannelReplies.clear();
             ActionRuntimeRegistry.getInstance().unregister(authSessionId);
             if (conversationQueryService != null) conversationQueryService.close();
             if (observationManager != null && observationOwner != null)
@@ -1535,6 +1687,10 @@ public class AcpClient extends AbstractAcpClient {
 
     Set<String> availableActionTools() {
         LinkedHashSet<String> tools = new LinkedHashSet<>();
+        if (memoryManager != null && memoryManager.canReadMemory()) {
+            tools.add("memory_search");
+            tools.add("memory_read");
+        }
         if(agentDirectory!=null&&(clientIdentity.getScope()==AcpClientIdentity.Scope.MAIN||clientIdentity.isTeam()))tools.add("list_agents");
         if (conversationQueryService != null) {
             tools.add("search_sessions");
@@ -1613,6 +1769,21 @@ public class AcpClient extends AbstractAcpClient {
                 requiredString(arguments, "content"),
                 arguments.has("_depth") ? arguments.get("_depth").getAsInt() : 0);
         request = request.withParentTrace(options.talkToParentFor(displayTarget));
+        if (options.hasChannelTurnContext() && !options.isTaskNotification()) {
+            ChannelDeliveryContext origin = ChannelDeliveryContext.from(options.getChannelTurnContext());
+            request = request.withDeliveryTracker((trace, responder) ->
+                    recordPendingChannelReply(trace, responder, origin));
+        }
+        String environment = arguments.has("environment") && !arguments.get("environment").isJsonNull()
+                ? arguments.get("environment").getAsString().trim() : "";
+        if (!environment.isEmpty() && !"本地".equals(environment)) {
+            if (!clientIdentity.isStarweave() || clientIdentity.getScope() != AcpClientIdentity.Scope.MAIN)
+                throw new IllegalArgumentException("仅 Starweave Main 支持指定远程环境");
+            String result = talkToDispatcher.sendRemote(environment, request, talkToRoutingName(),
+                    extractChatterId(), groupId, options.getAuthPrincipalContext());
+            publishOrdinaryTalkToResult(listener, environment + " / " + displayTarget, request.getContent(), result);
+            return result;
+        }
         request = resolveChannelReplyTarget(request, options);
         if (CHANNEL_REPLY_TARGET.equals(request.getTarget())) {
             return unresolvedChannelReplyResult();
@@ -1621,7 +1792,6 @@ public class AcpClient extends AbstractAcpClient {
                 robotParam != null ? robotParam.getContacts() : null;
         String result = talkToDispatcher.deliver(request, talkToRoutingName(),
                 extractChatterId(), groupId, contacts, options.getAuthPrincipalContext());
-        recordPendingChannelReply(request, options, result);
         publishOrdinaryTalkToResult(listener, displayTarget, request.getContent(), result);
         return result;
     }
@@ -1637,12 +1807,26 @@ public class AcpClient extends AbstractAcpClient {
     public PromptOptions promptOptionsForScheduleExecution(
             com.mola.cmd.proxy.app.acp.mcpauth.AuthPrincipalContext authContext,
             ChannelDeliveryContext deliveryContext) {
-        String channelOwnerKey = clientIdentity.isTeam()
+        ChannelTurnContext restored = talkToDispatcher == null ? null
+                : talkToDispatcher.restoreChannelTurn(deliveryContext, channelOwnerKey());
+        return PromptOptions.forScheduleExecution(authContext, restored);
+    }
+
+    private String channelOwnerKey() {
+        return clientIdentity.isTeam()
                 ? "team:" + clientIdentity.getTeamId() + ":" + clientIdentity.getTeamMemberId()
                 : groupId;
-        ChannelTurnContext restored = talkToDispatcher == null ? null
-                : talkToDispatcher.restoreChannelTurn(deliveryContext, channelOwnerKey);
-        return PromptOptions.forScheduleExecution(authContext, restored);
+    }
+
+    String restoreTaskPublisherChannel(String prompt, PromptOptions options) {
+        ChannelDeliveryContext channel = options.getTaskPublisherChannel();
+        if (!options.isTaskNotification() || channel == null || talkToDispatcher == null
+                || !channelOwnerKey().equals(channel.getOwnerKey())) return prompt;
+        ChannelTurnContext restored = talkToDispatcher.restoreChannelTurn(channel, channelOwnerKey());
+        if (restored == null) return prompt;
+        options.setChannelTurnContext(restored);
+        return prompt + "\n此待办发布时的企微会话已绑定为「回复」。需要发送结果时，"
+                + "调用 talk_to 并将 target 设为“回复”。";
     }
 
     private void releaseMcpAuthBinding(PromptOptions options) {
@@ -1664,14 +1848,14 @@ public class AcpClient extends AbstractAcpClient {
     }
 
     private void sendPrompt(String userInput, Collection<String> filePaths,
-                            Collection<String> newImagePaths, List<String> attachmentNames,
+                            Collection<String> currentFilePaths, List<String> attachmentNames,
                             AcpResponseListener listener, PromptOptions options) throws IOException {
         JsonObject params = new JsonObject();
         String promptSessionId = sessionId;
         params.addProperty("sessionId", promptSessionId);
 
         // 首轮注入完整上下文；provider 压缩上下文后，也在下一次 prompt 完整重注入。
-        // 正常后续 turn 仍只带时间+用户输入，保留 prompt prefix caching 的收益。
+        // 后续 turn 只补充尚未注入的相关记忆。
         boolean isFirstTurn = (historyManager.getTurnCount() == initialTurnCount);
         boolean reInjectAfterCompaction = acpHarnessReinjectionPending.getAndSet(false);
         boolean shouldInjectFullAcpHarness = isFirstTurn || reInjectAfterCompaction;
@@ -1689,8 +1873,10 @@ public class AcpClient extends AbstractAcpClient {
                     .append("</workspace>\n\n");
             fullTextBuilder.append("以下内容由 ACP harness 注入，包含当前会话的运行环境以及已启用能力的相关信息。\n\n");
             if (!availableActionTools().isEmpty()) {
-                fullTextBuilder.append("ACP harness 通过 MCP 提供当前会话已启用的系统工具。\n");
-                fullTextBuilder.append("需要执行这些系统操作时，请直接调用对应 MCP 工具。\n\n");
+                fullTextBuilder.append("ACP harness 通过 MCP 提供当前会话已启用的系统工具。\n\n");
+                if (agentProvider instanceof KiroCliAgentProvider) {
+                    fullTextBuilder.append(KIRO_HARNESS_TOOL_GUIDANCE);
+                }
             }
 
             // 注入子 Agent 上下文
@@ -1731,17 +1917,26 @@ public class AcpClient extends AbstractAcpClient {
             if (observationManager != null && robotParam != null && robotParam.isObservationEnabled())
                 fullTextBuilder.append(ObservationManager.CONTEXT).append("\n");
 
-            // 注入记忆上下文
-            if (memoryManager != null) {
-                try {
-                    String memoryContext = memoryManager.buildMemoryPrompt(workspacePath);
-                    if (!memoryContext.isEmpty()) fullTextBuilder.append(memoryContext).append("\n");
-                } catch (Exception e) {
-                    logger.warn("构建记忆上下文失败，跳过", e);
-                }
+        }
+        if (memoryManager != null && (shouldInjectFullAcpHarness || !options.isContextHandoff())) {
+            try {
+                MemoryPromptState.Mode mode = reInjectAfterCompaction ? MemoryPromptState.Mode.COMPACT
+                        : !isFirstTurn ? MemoryPromptState.Mode.INCREMENTAL
+                        : restoredSession || initialTurnCount > 0 || options.isContextHandoff()
+                        ? MemoryPromptState.Mode.RESTORE : MemoryPromptState.Mode.NEW;
+                String query = memoryPromptState.query(promptSessionId, userInput, mode);
+                memoryPromptState.setSource(historyReferenceForSession(promptSessionId),
+                        !reInjectAfterCompaction && !(isFirstTurn && initialTurnCount > 0));
+                String memoryContext = memoryManager.buildMemoryPrompt(workspacePath, query, memoryPromptState, shouldInjectFullAcpHarness);
+                if (!memoryContext.isEmpty()) fullTextBuilder.append(memoryContext).append("\n");
+            } catch (Exception e) {
+                logger.warn("构建记忆上下文失败，跳过", e);
             }
-
-            fullTextBuilder.append("</acp-harness>\n");
+        }
+        if (shouldInjectFullAcpHarness) fullTextBuilder.append("</acp-harness>\n");
+        if (!shouldInjectFullAcpHarness && options.isContextHandoff()
+                && agentProvider instanceof KiroCliAgentProvider) {
+            fullTextBuilder.append(KIRO_HARNESS_TOOL_GUIDANCE);
         }
 
         // 文件路径每次都带
@@ -1769,8 +1964,19 @@ public class AcpClient extends AbstractAcpClient {
         prompt.add(textBlock);
 
         // 按 provider 和执行平台决定是否内嵌本轮新图片。
-        if (agentProvider.needsInlineImages(robotParam) && newImagePaths != null && !newImagePaths.isEmpty()) {
-            for (String imgPath : newImagePaths) {
+        if (agentProvider.acceptsLocalMedia() && currentFilePaths != null && !options.isContextHandoff()) {
+            // Private in-JVM blocks. Only attach files explicitly supplied for this turn.
+            for (String path : currentFilePaths) {
+                boolean image = isImageFile(path);
+                if (!image && AudioPrompt.mimeType(path) == null) continue;
+                JsonObject local = new JsonObject();
+                local.addProperty("type", image ? "localImage" : "localAudio");
+                local.addProperty("path", path);
+                prompt.add(local);
+            }
+        } else if (agentProvider.needsInlineImages(robotParam) && currentFilePaths != null && !currentFilePaths.isEmpty()) {
+            for (String imgPath : currentFilePaths) {
+                if (!isImageFile(imgPath)) continue;
                 try {
                     byte[] imgBytes = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(imgPath));
                     String base64Data = Base64.getEncoder().encodeToString(imgBytes);
@@ -1786,8 +1992,14 @@ public class AcpClient extends AbstractAcpClient {
             }
         }
 
+        if (!agentProvider.acceptsLocalMedia() && audioPromptSupported && !options.isContextHandoff()) {
+            AudioPrompt.append(prompt, currentFilePaths);
+        }
+
         params.add("prompt", prompt);
 
+        // Invalidate before dispatch, even if the process exits before the first flush.
+        clearEmptyMarker(promptSessionId);
         JsonObject request = buildRequest("session/prompt", params);
         String requestId = request.get("id").getAsString();
         java.util.function.BiConsumer<String, String> taskSessionRecorder = options.getTaskSessionRecorder();
@@ -1869,11 +2081,7 @@ public class AcpClient extends AbstractAcpClient {
                 return;
             }
 
-            // session/request_permission — 自动回复 allow_always
-            if (msg.has("method") && "session/request_permission".equals(msg.get("method").getAsString())) {
-                autoAllowPermission(msg);
-                continue;
-            }
+            if (handleAgentRequest(msg)) continue;
 
             // session/update
             if (msg.has("method") && "session/update".equals(msg.get("method").getAsString())) {
@@ -1886,7 +2094,7 @@ public class AcpClient extends AbstractAcpClient {
                 } else if (compactionSignal != AgentProvider.CompactionSignal.NONE) {
                     // Kiro 的压缩状态属于自定义 notification，不是标准 session/update。
                     // 信号已处理，无需再记录为未匹配输出。
-                } else {
+                } else if (!agentProvider.isInformationalNotification(msg)) {
                     logger.warn("ACP 输出未匹配任何处理分支, msg={}", msg);
                 }
             }
@@ -2004,6 +2212,7 @@ public class AcpClient extends AbstractAcpClient {
             updateLog.remove("rawInput");
             updateLog.remove("rawOutput");
             updateLog.remove("_meta");
+            updateLog.remove("content");
             logger.info("工具调用: {}", updateLog);
             // Context compaction is a provider lifecycle event, not a business tool
             // result. Keep it out of persisted tool history as well as the generic UI
@@ -2040,8 +2249,13 @@ public class AcpClient extends AbstractAcpClient {
                 || "compaction_summary_chunk".equals(updateType))) {
             // Lifecycle was handled by observeCompactionSignal. The provider's
             // summary is internal context, not an assistant reply or tool card.
-        } else if ("agent_thought_chunk".equals(updateType)) {
-            // 不处理思考
+        } else if ("config_option_update".equals(updateType)) {
+            recordSessionConfigUpdate(sessionId, update);
+        } else if ("session_info_update".equals(updateType)) {
+            recordContextUsage(agentProvider.extractContextUsage(msg));
+        } else if ("agent_thought_chunk".equals(updateType)
+                || "available_commands_update".equals(updateType)) {
+            // Informational updates do not contribute to the turn output.
         } else {
             logger.warn("ACP IN session/update 输出未匹配任何处理分支, msg={}", msg);
         }
@@ -2089,6 +2303,14 @@ public class AcpClient extends AbstractAcpClient {
      * 消费 provider 专用的上下文压缩事件，并在完成时安排下一次 prompt 的完整 Harness 重注入。
      */
     private AgentProvider.CompactionSignal observeCompactionSignal(JsonObject msg, AcpResponseListener listener) {
+        if (msg.has("id")) return AgentProvider.CompactionSignal.NONE;
+        if (msg.has("method") && "session/update".equals(msg.get("method").getAsString())) {
+            JsonObject params = msg.getAsJsonObject("params");
+            JsonElement source = params != null ? params.get("sessionId") : null;
+            if (source != null && source.isJsonPrimitive() && !source.getAsString().equals(sessionId)) {
+                return AgentProvider.CompactionSignal.NONE;
+            }
+        }
         if (msg.has("method")
                 && "_kiro.dev/compaction/status".equals(msg.get("method").getAsString())) {
             // Kiro 的扩展文档未固定公开 payload schema。保留完整报文日志，既便于
@@ -2183,11 +2405,10 @@ public class AcpClient extends AbstractAcpClient {
             AgentProvider.CompactionSignal compactionSignal =
                     observeCompactionSignal(msg, listener);
 
+            if (handleAgentRequest(msg)) continue;
             if (msg.has("method") && "session/update".equals(msg.get("method").getAsString())) {
                 processSessionUpdate(msg, fullResponse, listener, toolTitleCache,
                         compactionSignal);
-            } else if (msg.has("method") && "session/request_permission".equals(msg.get("method").getAsString())) {
-                autoAllowPermission(msg);
             } else {
                 recordContextUsage(agentProvider.extractContextUsage(msg));
             }
@@ -2243,12 +2464,6 @@ public class AcpClient extends AbstractAcpClient {
         if (options == null || !options.hasChannelTurnContext()
                 || !options.closeChannelTurnOnce()) return;
         ChannelTurnContext context = options.getChannelTurnContext();
-        cleanupExpiredPendingChannelReplies();
-        if (hasPendingChannelReply(context)) {
-            logger.info("channel turn suspended for pending TalkTo return: turnId={}, channelId={}",
-                    context.getTurnId(), context.getChannelId());
-            return;
-        }
         if (talkToDispatcher != null) {
             talkToDispatcher.releaseExternalTarget(context.getReplyTarget());
         }
@@ -2258,16 +2473,10 @@ public class AcpClient extends AbstractAcpClient {
 
     private void updateChannelProgress(PromptOptions options, ChannelTurnProgress progress) {
         if (options == null || !options.hasChannelTurnContext() || options.isScheduleExecution()
-                || options.isRestoredChannelContinuation() || options.isContextHandoff()
+                || options.isTaskNotification() || options.isRestoredChannelContinuation() || options.isContextHandoff()
                 || options.isContextResume()) return;
         ChannelTurnContext context = options.getChannelTurnContext();
         if (talkToDispatcher != null) talkToDispatcher.updateChannelProgress(context, progress);
-        if (progress == ChannelTurnProgress.CANCELLED) {
-            // A late internal reply must not recover the cancelled turn's WeCom route.
-            for (ConcurrentHashMap<String, PendingChannelReply> replies : pendingChannelReplies.values()) {
-                replies.remove(context.getTurnId());
-            }
-        }
     }
 
     private synchronized boolean hasPendingNewSession() {
@@ -2317,80 +2526,39 @@ public class AcpClient extends AbstractAcpClient {
         }, INBOX_FAIRNESS_DELAY_MS, TimeUnit.MILLISECONDS);
     }
 
-    /**
-     * Records only successfully admitted internal TalkTo deliveries originating from a channel
-     * turn. Stable/precise channel targets are outbound sends, not delegations.
-     */
-    void recordPendingChannelReply(TalkToRequest request, PromptOptions options,
-                                   String deliveryResult) {
-        ChannelTurnContext context = options == null ? null : options.getChannelTurnContext();
-        if (context == null || request == null || request.getTarget() == null
-                || request.getTarget().startsWith("channel:")
-                || deliveryResult == null || deliveryResult.contains("发送失败")) {
-            return;
-        }
-        cleanupExpiredPendingChannelReplies();
-        String responder = request.getTarget().trim();
-        if (responder.isEmpty()) return;
-        long expiresAt = System.currentTimeMillis() + CHANNEL_REPLY_CONTINUATION_TTL_MS;
-        PendingChannelReply pending = new PendingChannelReply(
-                sessionId, responder, context, expiresAt);
-        pendingChannelReplies.computeIfAbsent(responder, ignored -> new ConcurrentHashMap<>())
-                .put(context.getTurnId(), pending);
-        logger.info("channel TalkTo continuation registered: turnId={}, responder={}, expiresAt={}",
-                context.getTurnId(), responder, expiresAt);
+    Runnable recordPendingChannelReply(TalkToTrace trace, String responderKey, ChannelDeliveryContext origin) {
+        long now = System.currentTimeMillis();
+        pendingChannelReplies.values().removeIf(reply -> reply.expiresAt <= now);
+        PendingChannelReply pending = new PendingChannelReply(trace.getCascadeId(), responderKey,
+                origin, now + CHANNEL_REPLY_CONTINUATION_TTL_MS);
+        pendingChannelReplies.put(trace.getMessageId(), pending);
+        trace.markChannelRequest();
+        logger.info("channel TalkTo continuation registered: messageId={}, responder={}",
+                trace.getMessageId(), responderKey);
+        return () -> pendingChannelReplies.remove(trace.getMessageId(), pending);
     }
 
-    /** Returns channel options only when the verified sender maps to one unique live origin. */
     public PromptOptions promptOptionsForInboundTalkTo(TalkToMessage message) {
         if (message instanceof com.mola.cmd.proxy.app.acp.channel.ChannelTalkToMessage) {
             return withTalkToParent(PromptOptions.forChannelReply(
-                    ((com.mola.cmd.proxy.app.acp.channel.ChannelTalkToMessage) message)
-                            .getTurnContext()), message);
+                    ((com.mola.cmd.proxy.app.acp.channel.ChannelTalkToMessage) message).getTurnContext()), message);
         }
-        cleanupExpiredPendingChannelReplies();
-        if (message == null || message.getSender() == null) return PromptOptions.defaults();
-        String responder = message.getSender().trim();
-        LinkedHashSet<String> responderKeys = new LinkedHashSet<>();
-        responderKeys.add(responder);
-        int colon = responder.indexOf(':');
-        if (colon >= 0 && colon + 1 < responder.length()) {
-            responderKeys.add(responder.substring(colon + 1).trim());
-        }
-
-        Map<String, PendingChannelReply> liveByTurn = new LinkedHashMap<>();
-        long now = System.currentTimeMillis();
-        for (String responderKey : responderKeys) {
-            ConcurrentHashMap<String, PendingChannelReply> candidates =
-                    pendingChannelReplies.get(responderKey);
-            if (candidates == null) continue;
-            for (PendingChannelReply candidate : candidates.values()) {
-                if (candidate.expiresAt > now && Objects.equals(sessionId, candidate.sessionId)) {
-                    liveByTurn.put(candidate.context.getTurnId(), candidate);
-                }
-            }
-        }
-        if (liveByTurn.isEmpty()) return withTalkToParent(PromptOptions.defaults(), message);
-        if (liveByTurn.size() != 1) {
-            logger.warn("channel TalkTo continuation is ambiguous: responder={}, candidates={}",
-                    responder, liveByTurn.size());
+        if (message == null || talkToDispatcher == null || message.channelResponderKey() == null) {
             return withTalkToParent(PromptOptions.defaults(), message);
         }
-
-        PendingChannelReply resolved = liveByTurn.values().iterator().next();
-        ConcurrentHashMap<String, PendingChannelReply> candidates =
-                pendingChannelReplies.get(resolved.responderKey);
-        if (candidates == null) return withTalkToParent(PromptOptions.defaults(), message);
-        if (!candidates.remove(resolved.context.getTurnId(), resolved)) {
+        TalkToTrace trace = message.getTrace();
+        String parentId = trace.getParentMessageId();
+        PendingChannelReply pending = parentId == null ? null : pendingChannelReplies.get(parentId);
+        if (pending == null || pending.expiresAt <= System.currentTimeMillis()
+                || !pending.responderKey.equals(message.channelResponderKey())
+                || !pending.cascadeId.equals(trace.getCascadeId())
+                || !pendingChannelReplies.remove(parentId, pending)) {
             return withTalkToParent(PromptOptions.defaults(), message);
         }
-        if (candidates.isEmpty()) {
-            pendingChannelReplies.remove(resolved.responderKey, candidates);
-        }
-        logger.info("channel TalkTo continuation restored: turnId={}, responder={}",
-                resolved.context.getTurnId(), responder);
-        return withTalkToParent(
-                PromptOptions.forRestoredChannelReply(resolved.context), message);
+        ChannelTurnContext restored = talkToDispatcher.restoreChannelTurn(pending.origin, channelOwnerKey());
+        if (restored == null) return withTalkToParent(PromptOptions.defaults(), message);
+        logger.info("channel TalkTo continuation restored: messageId={}, responder={}", parentId, pending.responderKey);
+        return withTalkToParent(PromptOptions.forRestoredChannelReply(restored), message);
     }
 
     private static PromptOptions withTalkToParent(PromptOptions options,
@@ -2404,67 +2572,17 @@ public class AcpClient extends AbstractAcpClient {
         return options;
     }
 
-    private boolean hasPendingChannelReply(ChannelTurnContext context) {
-        if (context == null) return false;
-        String turnId = context.getTurnId();
-        for (ConcurrentHashMap<String, PendingChannelReply> replies
-                : pendingChannelReplies.values()) {
-            if (replies.containsKey(turnId)) return true;
-        }
-        return false;
-    }
-
-    private void cleanupExpiredPendingChannelReplies() {
-        long now = System.currentTimeMillis();
-        Map<String, ChannelTurnContext> expiredContexts = new LinkedHashMap<>();
-        for (Map.Entry<String, ConcurrentHashMap<String, PendingChannelReply>> byResponder
-                : pendingChannelReplies.entrySet()) {
-            ConcurrentHashMap<String, PendingChannelReply> replies = byResponder.getValue();
-            for (PendingChannelReply pending : replies.values()) {
-                if (pending.expiresAt <= now && replies.remove(
-                        pending.context.getTurnId(), pending)) {
-                    expiredContexts.put(pending.context.getTurnId(), pending.context);
-                }
-            }
-            if (replies.isEmpty()) pendingChannelReplies.remove(byResponder.getKey(), replies);
-        }
-        releaseOrphanedChannelContexts(expiredContexts.values());
-    }
-
-    private void releaseAllPendingChannelReplies() {
-        Map<String, ChannelTurnContext> contexts = new LinkedHashMap<>();
-        for (ConcurrentHashMap<String, PendingChannelReply> replies
-                : pendingChannelReplies.values()) {
-            for (PendingChannelReply pending : replies.values()) {
-                contexts.put(pending.context.getTurnId(), pending.context);
-            }
-        }
-        pendingChannelReplies.clear();
-        releaseOrphanedChannelContexts(contexts.values());
-    }
-
-    private void releaseOrphanedChannelContexts(Collection<ChannelTurnContext> contexts) {
-        if (talkToDispatcher == null) return;
-        for (ChannelTurnContext context : contexts) {
-            if (!hasPendingChannelReply(context)) {
-                talkToDispatcher.releaseExternalTarget(context.getReplyTarget());
-                logger.info("expired channel TalkTo continuation released: turnId={}",
-                        context.getTurnId());
-            }
-        }
-    }
-
     private static final class PendingChannelReply {
-        private final String sessionId;
+        private final String cascadeId;
         private final String responderKey;
-        private final ChannelTurnContext context;
+        private final ChannelDeliveryContext origin;
         private final long expiresAt;
 
-        private PendingChannelReply(String sessionId, String responderKey,
-                                    ChannelTurnContext context, long expiresAt) {
-            this.sessionId = sessionId;
+        private PendingChannelReply(String cascadeId, String responderKey, ChannelDeliveryContext origin,
+                                    long expiresAt) {
+            this.cascadeId = cascadeId;
             this.responderKey = responderKey;
-            this.context = context;
+            this.origin = origin;
             this.expiresAt = expiresAt;
         }
     }

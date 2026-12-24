@@ -33,6 +33,7 @@ html[data-theme="dark"] :is(input:not([type="checkbox"]):not([type="radio"]),sel
 html[data-theme="dark"] :is(input:not([type="checkbox"]):not([type="radio"]),select,textarea):focus{background:var(--sw-inset);border-color:var(--sw-primary);box-shadow:0 0 0 3px #8f84c91c}
 html[data-theme="dark"] :is(input,textarea)::placeholder{color:#748198}
 html[data-theme="dark"] :is(input,select,textarea):disabled{background:#182236;color:#77859b;border-color:var(--sw-border)}
+html[data-theme="dark"] #teamSessionInput:disabled{background:#182236;color:#77859b;border-color:var(--sw-border)}
 html[data-theme="dark"] .field-invalid{background:var(--sw-inset)!important}
 html[data-theme="dark"] :is(.toolbar,.page-btn,.agent-resource-btn,.external-channel-tabs){background:var(--sw-surface);color:var(--sw-muted);border-color:var(--sw-border)}
 html[data-theme="dark"] :is(.btn-secondary,.agent-resource-btn){color:var(--sw-interactive)}

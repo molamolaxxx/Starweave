@@ -1,3 +1,5 @@
+> 历史方案，已停用。当前实现见 [Starweave Main 跨环境通信](starweave-main-talkto.md)。
+
 # 跨 Chatter TalkTo 通讯录调用设计方案（cmd-proxy 侧）
 
 ## 1. 背景与目标

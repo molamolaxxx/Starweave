@@ -307,6 +307,23 @@ public class MemoryExtractorSessionReuseTest {
         }
     }
 
+    @Test public void invalidResponsesRetryWithoutConsumingHistory() throws Exception {
+        RecordingFactory factory = new RecordingFactory(false);
+        factory.invalidFirst = true;
+        MemoryExtractor extractor = extractor(factory);
+        String workspace = temporaryFolder.newFolder("invalid").getAbsolutePath();
+        List<ContextMessage> history = messages("preserve-this-input","answer");
+        CountDownLatch done = new CountDownLatch(1);
+        try {
+            extractor.submitExtract("retry",workspace,history);
+            extractor.submitExtractFull("retry",workspace,history,done::countDown,error -> org.junit.Assert.fail(error.toString()));
+            assertTrue(done.await(5,TimeUnit.SECONDS));
+            assertEquals(2,factory.clients.size());
+            assertEquals(2,factory.clients.get(0).prompts.size());
+            assertTrue(factory.clients.get(1).prompts.get(0).contains("preserve-this-input"));
+        } finally { extractor.shutdown(); }
+    }
+
     private MemoryExtractor extractor(RecordingFactory factory) throws Exception {
         MemoryConfig config = new MemoryConfig();
         config.setBaseDir(temporaryFolder.newFolder("memory").getAbsolutePath());
@@ -334,6 +351,7 @@ public class MemoryExtractorSessionReuseTest {
             implements MemoryExtractor.MemoryClientFactory {
         private final boolean failFirstClient;
         private boolean blockFirst;
+        private boolean invalidFirst;
         private final CountDownLatch promptEntered = new CountDownLatch(1);
         private final CountDownLatch releasePrompt = new CountDownLatch(1);
         private final AtomicInteger created = new AtomicInteger();
@@ -353,6 +371,7 @@ public class MemoryExtractorSessionReuseTest {
             this.robotParam.set(robotParam);
             int index = created.getAndIncrement();
             RecordingClient client = new RecordingClient(failFirstClient && index == 0);
+            client.invalid = invalidFirst && index == 0;
             if (blockFirst && index == 0) {
                 client.promptEntered = promptEntered;
                 client.releasePrompt = releasePrompt;
@@ -365,6 +384,7 @@ public class MemoryExtractorSessionReuseTest {
     private static final class RecordingClient
             implements MemoryExtractor.MemoryExtractionClient {
         private final boolean fail;
+        private boolean invalid;
         private boolean failRestoreNext;
         private final List<String> prompts = new ArrayList<>();
         private final AtomicInteger closed = new AtomicInteger();
@@ -394,7 +414,7 @@ public class MemoryExtractorSessionReuseTest {
                 }
             }
             if (fail) throw new IOException("simulated memory client failure");
-            return "[]";
+            return invalid ? "invalid" : "[]";
         }
 
         @Override

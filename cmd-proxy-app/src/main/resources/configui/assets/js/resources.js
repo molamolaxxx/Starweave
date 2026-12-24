@@ -1,8 +1,8 @@
 async function pollStarweaveTeamStates(){if(activePage!=='teams'||starTeams.polling)return;starTeams.polling=true;var instanceId=curInstance&&curInstance.instanceId,openTeamId=teamSession.teamId;try{var response=await api('/api/starweave/v1/teams'),result=await response.json();if(instanceId!==(curInstance&&curInstance.instanceId)||activePage!=='teams')return;if(!response.ok||result.accepted===false)throw new Error(result.message||'团队状态加载失败');var nextItems=(((result.data||{}).data||{}).teams)||[],changed=JSON.stringify(starTeams.items)!==JSON.stringify(nextItems);starTeams.items=nextItems;document.getElementById('teamCount').textContent=starTeams.items.length;if(changed)renderStarweaveTeams();if(openTeamId&&openTeamId===teamSession.teamId&&document.getElementById('teamSessionDialog').classList.contains('show')){var team=nextItems.filter(function(item){return item.teamId===openTeamId})[0];if(team){var previous=selectedTeamSessionMember(),previousSessionId=previous&&previous.sessionId;teamSession.members=mergeTeamSessionMembers(teamSession.members,team.members||[]);var selected=selectedTeamSessionMember();if(selected)teamSession.acpClientId=selected.acpClientId;renderTeamSessionMembers();renderTeamSessionDetail(false);if(selected&&selected.sessionId&&previousSessionId!==selected.sessionId){closeTeamSessionStream();teamSession.messages=[];teamSession.liveItems=[];teamSession.lastSeq=0;loadTeamSessionSnapshot()}else connectTeamSessionStream()}}if(changed)refreshChannelBindingTargets(false)}catch(e){}finally{starTeams.polling=false}}
 function starResourceUrl(action,resourceId){var s=selectedStarSession(),url='/api/starweave/v1/sessions/resources'+(action?'/'+action:'')+'?groupId='+encodeURIComponent(s.groupId)+'&sessionId='+encodeURIComponent(s.sessionId)+'&generation='+encodeURIComponent(s.generation);if(resourceId)url+='&resourceId='+encodeURIComponent(resourceId);if(curInstance&&curInstance.instanceId)url+='&instance='+encodeURIComponent(curInstance.instanceId);return url}
-function openStarweaveResources(){var s=selectedStarSession();if(!s){showSnackbar('请先选择会话');return}if(starSessionOperationPending())return;if(!s.sessionId){showSnackbar('当前会话尚未创建 session，暂无会话文件');return}document.getElementById('starFileSubtitle').textContent=s.robotName+' · '+s.sessionId;showDialog('starFileDialog');loadStarweaveResources()}
+function openStarweaveResources(){var s=selectedStarSession();if(!s){showSnackbar('请先选择会话');return}if(starSessionOperationPending())return;if(!s.sessionId){showSnackbar('暂无会话文件');return}document.getElementById('starFileSubtitle').textContent=s.robotName+' · '+s.sessionId;showDialog('starFileDialog');loadStarweaveResources()}
 async function loadStarweaveResources(){var list=document.getElementById('starFileList');list.innerHTML='<div class="resource-spinner"></div>';try{var response=await api(starResourceUrl('')),result=await response.json();if(!response.ok||result.accepted===false)throw new Error(result.message||'读取失败');var files=(result.data&&result.data.resources)||[];list.innerHTML=files.length?files.map(function(file){return '<button class="resource-node file" onclick="previewStarweaveResource(\''+esc(file.resourceId)+'\')"><span class="material-icons">description</span><span>'+esc(file.fileName)+'</span><small>'+formatBytes(file.size||0)+'</small></button>'}).join(''):'<div class="resource-empty"><span class="material-icons">folder_off</span><strong>暂无会话文件</strong></div>'}catch(e){list.innerHTML='<div class="resource-empty"><span class="material-icons">error_outline</span><strong>'+esc(e.message)+'</strong></div>'}}
-async function previewStarweaveResource(resourceId){var viewer=document.getElementById('starFilePreview');viewer.innerHTML='<div class="resource-spinner"></div>';try{var response=await api(starResourceUrl('preview',resourceId)),result=await response.json();if(!response.ok||result.accepted===false)throw new Error(result.message||'预览失败');var file=result.data.resource;document.getElementById('starFileName').textContent=file.fileName;var download=document.getElementById('starFileDownload');download.href=starResourceUrl('download',resourceId);download.style.display='inline-flex';if(file.kind==='image')renderSessionResourceImage(viewer,file);else if(file.kind==='text')viewer.innerHTML=renderResourceTextPreview(file.content||'',file.fileName)+(file.truncated?'<div class="resource-truncated">预览已截断，可下载完整文件</div>':'');else viewer.innerHTML='<div class="resource-empty"><span class="material-icons">draft</span><strong>此文件不支持在线预览</strong><small>可使用右上角下载</small></div>'}catch(e){viewer.innerHTML='<div class="resource-empty"><span class="material-icons">error_outline</span><strong>'+esc(e.message)+'</strong></div>'}}
+async function previewStarweaveResource(resourceId){var viewer=document.getElementById('starFilePreview');viewer.innerHTML='<div class="resource-spinner"></div>';try{var response=await api(starResourceUrl('preview',resourceId)),result=await response.json();if(!response.ok||result.accepted===false)throw new Error(result.message||'预览失败');var file=result.data.resource;document.getElementById('starFileName').textContent=file.fileName;var download=document.getElementById('starFileDownload');download.href=starResourceUrl('download',resourceId);download.style.display='inline-flex';if(file.kind==='image')renderSessionResourceImage(viewer,file);else if(file.kind==='text')viewer.innerHTML=renderSessionResourceText(file,true);else viewer.innerHTML='<div class="resource-empty"><span class="material-icons">draft</span><strong>此文件不支持在线预览</strong><small>可使用右上角下载</small></div>'}catch(e){viewer.innerHTML='<div class="resource-empty"><span class="material-icons">error_outline</span><strong>'+esc(e.message)+'</strong></div>'}}
 var agentImportState=null;
 async function exportAgentResources(index){
 var robot=config.robots[index];if(!robot)return;
@@ -45,10 +45,13 @@ finally{state.busy=false;document.getElementById('agentImportFile').disabled=fal
 }
 async function openAgentResource(index,kind){
 var robot=config.robots[index];if(!robot)return;
+closeAgentMemoryRecall(false);
 if(resourceDream.timer)clearTimeout(resourceDream.timer);
 resourceDream={robot:kind==='memory'?(robot.name||''): '',available:false,running:false,pending:kind==='memory',pendingText:'正在检查…',timer:null};
 resourceState={robotIndex:index,kind:kind,selectedId:'',nodes:[]};
 var conflictButton=document.getElementById('resourceConflictButton');if(conflictButton)conflictButton.style.display=robot.agentProvider==='REMOTE_STARCORE_ACP'&&robot.remotePlatform!=='BROWSER'&&(kind==='skill'||kind==='memory')?'inline-flex':'none';
+document.getElementById('resourceDialog').classList.toggle('memory-resource-view',kind==='memory');
+document.getElementById('resourceRecallButton').hidden=kind!=='memory';
 var meta=resourceMeta(kind);
 document.getElementById('resourceDialogTitle').textContent=meta.title;
 document.getElementById('resourceDialogIcon').textContent=meta.icon;
@@ -59,10 +62,296 @@ document.getElementById('resourceFileMeta').textContent='';
 updateAgentMemoryDreamButton();
 showDialog('resourceDialog');
 document.body.classList.add('resource-modal-open');
+document.getElementById('resourceMemoryHealth').hidden=true;
 if(kind==='memory')checkAgentMemoryDream();
 await reloadAgentResource();
 }
 function closeAgentResource(){if(resourceDream.timer)clearTimeout(resourceDream.timer);resourceDream.robot='';closeDialog('resourceDialog');document.body.classList.remove('resource-modal-open');resourceState.selectedId=''}
+var memoryRecallState=null;
+var memoryEmbeddingTest=null;
+var memoryEmbeddingEnvironment=-1;
+var memoryEmbeddingDraft=null;
+var memoryEmbeddingIndexRequest=null;
+function renderMemoryEmbedding(){
+    var url=document.getElementById('cfgEmbeddingUrl');
+    if(!url)return;
+    var changedEnvironment=memoryEmbeddingEnvironment!==environmentGate.version;
+    if(changedEnvironment){
+        if(memoryEmbeddingIndexRequest)clearTimeout(memoryEmbeddingIndexRequest.timer);
+        memoryEmbeddingIndexRequest=null;
+        memoryEmbeddingEnvironment=environmentGate.version;
+        document.getElementById('cfgEmbeddingStatus').textContent='';
+        document.getElementById('cfgEmbeddingIndexStatus').hidden=true;
+    }
+    var embedding=config.memoryEmbedding||{};
+    url.value=embedding.url||'';
+    document.getElementById('cfgEmbeddingKey').value=embedding.apiKey||'';
+    document.getElementById('cfgEmbeddingModel').value=embedding.model||'';
+    document.getElementById('cfgEmbeddingDimensions').value=embedding.dimensions==null?'':embedding.dimensions;
+    renderMemoryEmbeddingControls(embedding);
+    if(changedEnvironment&&embedding.url&&embedding.model&&embedding.apiKey)restoreMemoryEmbeddingProgress();
+}
+
+function renderMemoryEmbeddingControls(embedding){
+    var complete=Boolean(embedding.url&&embedding.apiKey&&embedding.model);
+    var slider=document.getElementById('cfgMemoryVectorPercent');
+    slider.disabled=!complete;
+    slider.value=complete?(embedding.vectorPercent??50):0;
+    document.getElementById('cfgMemoryVectorValue').textContent=slider.value+'%';
+    var test=document.getElementById('cfgEmbeddingTest');
+    test.disabled=!complete||Boolean(memoryEmbeddingTest&&memoryEmbeddingTest.draft===embedding
+        &&memoryEmbeddingTest.version===environmentGate.version);
+    var index=document.getElementById('cfgEmbeddingIndex');
+    var unsaved=embedding===memoryEmbeddingDraft;
+    var updating=Boolean(memoryEmbeddingIndexRequest&&memoryEmbeddingIndexRequest.version===environmentGate.version);
+    index.disabled=!complete||Number(slider.value)===0||unsaved||updating;
+    index.setAttribute('aria-busy',String(updating));
+    document.getElementById('cfgEmbeddingIndexSpinner').hidden=!updating;
+    document.getElementById('cfgEmbeddingIndexLabel').textContent=updating?'更新中…':'更新向量索引';
+    index.title=unsaved?'保存 Embedding 设置后可更新向量索引':'补算当前环境缺失或需要更新的记忆向量';
+}
+
+function updateMemoryEmbeddingDraft(){
+    var slider=document.getElementById('cfgMemoryVectorPercent');
+    var dimensions=document.getElementById('cfgEmbeddingDimensions');
+    var embedding={
+        url:document.getElementById('cfgEmbeddingUrl').value.trim(),
+        apiKey:document.getElementById('cfgEmbeddingKey').value.trim(),
+        model:document.getElementById('cfgEmbeddingModel').value.trim(),
+        dimensions:dimensions.value===''?null:Number(dimensions.value)
+    };
+    var previous=config.memoryEmbedding;
+    if(!slider.disabled)embedding.vectorPercent=Number(slider.value);
+    else if(previous&&previous.vectorPercent!=null)embedding.vectorPercent=previous.vectorPercent;
+    config.memoryEmbedding=embedding;
+    memoryEmbeddingDraft=embedding;
+    var status=document.getElementById('cfgEmbeddingStatus');
+    status.textContent='';
+    renderMemoryEmbeddingControls(embedding);
+    markDirty();
+}
+
+async function updateMemoryEmbeddingIndex(){
+    if(document.getElementById('cfgEmbeddingIndex').disabled)return;
+    var request={version:environmentGate.version,errors:0};
+    memoryEmbeddingIndexRequest=request;
+    showMemoryEmbeddingProgress('正在提交索引更新…');
+    renderMemoryEmbeddingControls(config.memoryEmbedding||{});
+    await pollMemoryEmbeddingProgress(request,'POST');
+}
+
+async function restoreMemoryEmbeddingProgress(){
+    var version=environmentGate.version;
+    try{
+        var response=await api('/api/memory-embedding/index');
+        var data=await response.json();
+        if(!response.ok||!data.ok||!data.scopes||version!==environmentGate.version||memoryEmbeddingIndexRequest)return;
+        var request={version:version,errors:0};
+        memoryEmbeddingIndexRequest=request;
+        renderMemoryEmbeddingProgress(request,data);
+    }catch(ignore){}
+}
+
+function showMemoryEmbeddingProgress(message,error){
+    var status=document.getElementById('cfgEmbeddingIndexStatus');
+    status.hidden=false;
+    status.classList.toggle('error',Boolean(error));
+    status.textContent=message;
+}
+
+function renderMemoryEmbeddingProgress(request,data){
+    if(!Number.isInteger(data.pending)){
+        memoryEmbeddingIndexRequest=null;
+        showMemoryEmbeddingProgress(data.scopes?'该环境已提交索引更新，升级后可查看处理进度':'当前环境暂无记忆库');
+        renderMemoryEmbeddingControls(config.memoryEmbedding||{});
+        return;
+    }
+    var settled=data.scopes-data.pending;
+    if(data.pending>0){
+        showMemoryEmbeddingProgress('正在更新向量索引 · '+settled+' / '+data.scopes+' 个记忆库已处理'
+            +(data.retrying?' · '+data.retrying+' 个出错，后台将重试':''));
+        request.timer=setTimeout(function(){pollMemoryEmbeddingProgress(request,'GET')},data.retrying?2000:900);
+    }else{
+        memoryEmbeddingIndexRequest=null;
+        var message=!data.scopes?'当前环境暂无记忆库':
+            (data.cancelled?'本次处理结束 · '+data.completed+' / '+data.scopes+' 个记忆库完成':
+                '向量索引更新完成 · '+data.completed+' 个记忆库');
+        if(data.cancelled)message+=' · '+data.cancelled+' 个已停止';
+        showMemoryEmbeddingProgress(message,data.cancelled);
+    }
+    renderMemoryEmbeddingControls(config.memoryEmbedding||{});
+}
+
+async function pollMemoryEmbeddingProgress(request,method){
+    try{
+        var response=await api('/api/memory-embedding/index',{method:method});
+        var data=await response.json();
+        if(memoryEmbeddingIndexRequest!==request||request.version!==environmentGate.version)return;
+        if(!response.ok||!data.ok)throw new Error(data.message||'无法获取索引更新状态');
+        request.errors=0;
+        renderMemoryEmbeddingProgress(request,data);
+    }catch(error){
+        if(memoryEmbeddingIndexRequest!==request||request.version!==environmentGate.version)return;
+        if(method==='GET'&&++request.errors<3){
+            showMemoryEmbeddingProgress('暂时无法获取进度，正在重试');
+            request.timer=setTimeout(function(){pollMemoryEmbeddingProgress(request,'GET')},2000);
+        }else{
+            memoryEmbeddingIndexRequest=null;
+            showMemoryEmbeddingProgress(method==='GET'?'无法确认更新结果，请刷新页面查看状态':error.message,true);
+            renderMemoryEmbeddingControls(config.memoryEmbedding||{});
+        }
+    }
+}
+
+async function testMemoryEmbedding(){
+    var draft=config.memoryEmbedding, version=environmentGate.version;
+    var button=document.getElementById('cfgEmbeddingTest');
+    var status=document.getElementById('cfgEmbeddingStatus');
+    if(!draft||button.disabled)return;
+    status.classList.remove('error');
+    status.textContent='正在连接…';
+    var pending={draft:draft,version:version};
+    memoryEmbeddingTest=pending;
+    button.disabled=true;
+    try{
+        var response=await api('/api/memory-embedding/test',{
+            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(draft)
+        });
+        var data=await response.json();
+        if(version!==environmentGate.version||draft!==config.memoryEmbedding)return;
+        if(!response.ok||!data.ok)throw new Error(data.message||'连接失败');
+        status.textContent='连接成功 · '+data.dimensions+' 维';
+    }catch(error){
+        if(version!==environmentGate.version||draft!==config.memoryEmbedding)return;
+        status.classList.add('error');
+        status.textContent=error.message;
+    }finally{
+        if(memoryEmbeddingTest===pending)memoryEmbeddingTest=null;
+        if(version===environmentGate.version)renderMemoryEmbeddingControls(config.memoryEmbedding||{});
+    }
+}
+
+function openAgentMemoryRecall(){
+    var robot=config.robots[resourceState.robotIndex];
+    if(!robot||resourceState.kind!=='memory'||memoryRecallState)return;
+    memoryRecallState={robot:robot.name,request:null};
+    var question=document.getElementById('memoryRecallQuestion');
+    question.value='';
+    question.readOnly=false;
+    document.getElementById('memoryRecallSubmit').disabled=false;
+    document.getElementById('memoryRecallResults').hidden=true;
+    document.getElementById('memoryRecallCompare').hidden=true;
+    document.getElementById('memoryRecallVectorStatus').hidden=true;
+    document.getElementById('memoryRecallMode').value='hybrid';
+    document.getElementById('memoryRecallList').replaceChildren();
+    showDialog('memoryRecallDialog');
+    question.focus();
+}
+
+function closeAgentMemoryRecall(restoreFocus=true){
+    if(!memoryRecallState)return;
+    if(memoryRecallState.request)memoryRecallState.request.abort();
+    memoryRecallState=null;
+    closeDialog('memoryRecallDialog');
+    if(restoreFocus)document.getElementById('resourceRecallButton').focus();
+}
+
+function handleMemoryRecallKeydown(event){
+    if(event.key==='Escape'){
+        event.preventDefault();
+        closeAgentMemoryRecall();
+    }else if(event.key==='Tab'){
+        var controls=Array.from(event.currentTarget.querySelectorAll(
+            'button:not(:disabled),textarea,.memory-recall-compare:not([hidden]) select'));
+        if(event.shiftKey&&document.activeElement===controls[0]){
+            event.preventDefault();
+            controls[controls.length-1].focus();
+        }else if(!event.shiftKey&&document.activeElement===controls[controls.length-1]){
+            event.preventDefault();
+            controls[0].focus();
+        }
+    }
+}
+
+async function simulateAgentMemoryRecall(event){
+    event.preventDefault();
+    var state=memoryRecallState;
+    if(!state||state.request)return;
+    var input=document.getElementById('memoryRecallQuestion');
+    var question=input.value.trim();
+    var submit=document.getElementById('memoryRecallSubmit');
+    var status=document.getElementById('memoryRecallStatus');
+    var results=document.getElementById('memoryRecallResults');
+    var list=document.getElementById('memoryRecallList');
+    results.hidden=false;
+    list.replaceChildren();
+    state.results=null;
+    document.getElementById('memoryRecallCompare').hidden=true;
+    document.getElementById('memoryRecallVectorStatus').hidden=true;
+    status.classList.remove('error');
+    if(!question){
+        status.textContent='请输入问题';
+        input.focus();
+        return;
+    }
+    state.request=new AbortController();
+    input.readOnly=true;
+    if(document.activeElement===submit)input.focus();
+    submit.disabled=true;
+    status.textContent='正在召回…';
+    try{
+        var response=await api('/api/agent-resources/memory-recall?robot='+encodeURIComponent(state.robot),{
+            method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:question}),
+            signal:state.request.signal
+        });
+        var data=await response.json();
+        if(memoryRecallState!==state)return;
+        if(!response.ok||!data.ok)throw new Error(data.message||'召回失败，请重试');
+        state.results=data;
+        document.getElementById('memoryRecallMode').value='hybrid';
+        document.getElementById('memoryRecallCompare').hidden=!['ready','partial'].includes(data.vectorStatus)||!data.vectorPercent||!data.textResults;
+        var vectorStatus=document.getElementById('memoryRecallVectorStatus');
+        vectorStatus.textContent=data.vectorStatus==='building'
+            ?'向量索引构建中 '+data.indexed+' / '+data.total+' · 当前使用文本检索'
+            :(data.vectorStatus==='partial'?'向量索引更新中 '+data.indexed+' / '+data.total
+                :(data.vectorStatus==='missing'?'尚无向量索引 · 可在系统设置中更新向量索引':(data.vectorStatus==='unavailable'?'向量暂不可用 · 当前使用文本检索':'')));
+        vectorStatus.hidden=!vectorStatus.textContent;
+        renderMemoryRecallResults();
+    }catch(error){
+        if(memoryRecallState!==state)return;
+        status.classList.add('error');
+        status.textContent=error.message||'召回失败，请重试';
+    }finally{
+        if(memoryRecallState===state){
+            state.request=null;
+            input.readOnly=false;
+            submit.disabled=false;
+        }
+    }
+}
+
+function renderMemoryRecallResults(){
+    var data=memoryRecallState&&memoryRecallState.results;
+    if(!data)return;
+    var hybrid=document.getElementById('memoryRecallMode').value==='hybrid';
+    var rows=hybrid?data.results:(data.textResults||data.results);
+    var pinned=rows.filter(function(row){return row.pinned}).length;
+    document.getElementById('memoryRecallStatus').textContent=rows.length
+        ?'普通 '+(rows.length-pinned)+' / '+data.limit+(pinned?' · 固定 '+pinned:''):'暂无可召回的记忆';
+    document.getElementById('memoryRecallList').innerHTML=rows.map(function(row){
+        var source='';
+        if(hybrid&&['ready','partial'].includes(data.vectorStatus)&&!row.pinned){
+            var label=row.vectorHit?(row.textHit?'文本 + 向量':'向量'):(row.textHit?'文本':'首轮补位');
+            source='<span class="memory-tag">'+label+'</span>';
+            if(typeof row.similarity==='number')source+='<span class="memory-tag">相似度 '+row.similarity.toFixed(3)+'</span>';
+        }
+        return '<li><div class="memory-recall-row"><strong>'+esc(row.title||'未命名记忆')+'</strong>'+
+            '<span class="memory-type">'+esc(memoryTypeName(row.type))+'</span>'+
+            (row.pinned?'<span class="memory-tag">固定</span>':'')+source+'</div>'+
+            (row.summary?'<div class="memory-index-summary">'+esc(row.summary)+'</div>':'')+'</li>';
+    }).join('');
+}
+
 function updateAgentMemoryDreamButton(){
 var button=document.getElementById('resourceDreamButton'),label=document.getElementById('resourceDreamLabel');
 button.style.display=resourceState.kind==='memory'?'inline-flex':'none';
@@ -81,6 +370,11 @@ var response=await api('/api/agent-resources/dream?robot='+encodeURIComponent(ro
 if(resourceDream.robot!==robot)return;
 if(!response.ok||data.ok===false)throw new Error(data.message||'状态读取失败');
 var completed=resourceDream.running&&!data.running;
+var health=data.health,healthLabel=document.getElementById('resourceMemoryHealth');
+if(healthLabel){
+healthLabel.hidden=!(health&&(health.error||typeof health.total==='number'));
+if(!healthLabel.hidden)healthLabel.textContent=health.error?'记忆索引异常':'共 '+health.total+' 条 · 固定 '+health.pinned+(health.missing?' · 缺失 '+health.missing:'');
+}
 resourceDream.available=!!data.available;resourceDream.running=!!data.running;resourceDream.pending=false;
 updateAgentMemoryDreamButton();
 if(completed){showSnackbar('记忆整理已结束');reloadAgentResource()}
@@ -102,7 +396,7 @@ async function reloadAgentResource(){
 var robot=config.robots[resourceState.robotIndex],kind=resourceState.kind;if(!robot||!kind)return;
 var expectedRobot=resourceState.robotIndex,expectedKind=kind;
 document.getElementById('resourceTree').innerHTML='<div class="resource-empty"><span class="resource-spinner"></span><small>正在读取目录…</small></div>';
-document.getElementById('resourceViewer').innerHTML='<div class="resource-empty"><span class="material-icons">description</span><strong>从左侧选择一个文件</strong><small>文件内容将在这里以适合的方式展示</small></div>';
+document.getElementById('resourceViewer').innerHTML='<div class="resource-empty"><span class="material-icons">description</span><strong>请选择文件</strong></div>';
 try{
 var response=await api('/api/agent-resources/tree?robot='+encodeURIComponent(robot.name||'')+'&kind='+encodeURIComponent(kind));
 var data=await response.json();
@@ -159,6 +453,12 @@ var viewer=document.getElementById('resourceViewer'),content=String(data.content
 if(data.renderMode==='markdown')viewer.innerHTML='<article class="markdown-body">'+renderMarkdownDocument(content)+'</article>';
 else if(data.renderMode==='structured')viewer.innerHTML=renderStructuredMemory(content,data.displayName||data.fileName,data.fileName);
 else viewer.innerHTML='<pre class="resource-code"><code>'+highlightResourceCode(content,data.language&&data.language!=='text'?data.language:fileLinkLanguage(data.fileName))+'</code></pre>';
+}
+function renderSessionResourceText(file,format){
+var content=String(file.content||''),limit=128*1024,truncated=file.truncated||content.length>limit;
+if(content.length>limit){var end=limit,last=content.charCodeAt(end-1);if(last>=0xd800&&last<=0xdbff)end--;content=content.slice(0,end)}
+var preview=format&&content.length<=32*1024?renderResourceTextPreview(content,file.fileName):'<pre class="resource-code">'+esc(content)+'</pre>';
+return preview+(truncated?'<div class="resource-truncated">预览已截断，可下载完整文件</div>':'');
 }
 function renderResourceTextPreview(content,fileName){
 if(/\.(md|markdown)$/i.test(fileName||''))return '<article class="markdown-body">'+renderMarkdownDocument(content)+'</article>';
@@ -267,7 +567,7 @@ var paragraph=[];while(i<lines.length&&!isBlockStart(i)){paragraph.push(lines[i+
 return html.join('');
 }
 function renderStructuredMemory(content,title,fileName){
-try{var value=JSON.parse(content);if(String(fileName||'').toUpperCase()==='MEMORY_INDEX.JSON')return renderMemoryIndex(value,title);var entries=Object.keys(value||{}).map(function(key){var item=value[key],complex=item!==null&&typeof item==='object';return '<div class="structured-item"><div class="structured-key">'+esc(key)+'</div><div class="structured-value'+(complex?' complex':'')+'">'+esc(complex?JSON.stringify(item,null,2):String(item===null?'null':item))+'</div></div>'}).join('');return '<section class="structured-view"><div class="structured-hero"><h3>'+esc(title||'记忆状态')+'</h3><p>以结构化视图展示当前生效数据</p></div><div class="structured-grid">'+entries+'</div></section>'}catch(error){return '<pre class="resource-code"><code>'+highlightResourceCode(content,'json')+'</code></pre>'}
+try{var value=JSON.parse(content);if(String(fileName||'').toUpperCase()==='MEMORY_INDEX.JSON')return renderMemoryIndex(value,title);var entries=Object.keys(value||{}).map(function(key){var item=value[key],complex=item!==null&&typeof item==='object';return '<div class="structured-item"><div class="structured-key">'+esc(key)+'</div><div class="structured-value'+(complex?' complex':'')+'">'+esc(complex?JSON.stringify(item,null,2):String(item===null?'null':item))+'</div></div>'}).join('');return '<section class="structured-view"><div class="structured-hero"><h3>'+esc(title||'记忆状态')+'</h3></div><div class="structured-grid">'+entries+'</div></section>'}catch(error){return '<pre class="resource-code"><code>'+highlightResourceCode(content,'json')+'</code></pre>'}
 }
 function renderMemoryIndex(index,title){
 var memories=Array.isArray(index&&index.memories)?index.memories:[];

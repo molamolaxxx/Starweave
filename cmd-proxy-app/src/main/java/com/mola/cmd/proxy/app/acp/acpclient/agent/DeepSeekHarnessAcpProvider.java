@@ -197,8 +197,9 @@ public class DeepSeekHarnessAcpProvider implements AgentProvider {
         if (robotParam != null && !isBlank(robotParam.getDshHome())) {
             return expandUserHome(robotParam.getDshHome().trim());
         }
-        String robotName = robotParam != null && !isBlank(robotParam.getName())
-                ? robotParam.getName().trim() : "default";
+        AcpRobotParam source = robotParam == null ? null : robotParam.runtimeSource();
+        String robotName = source != null && !isBlank(source.getName())
+                ? source.getName().trim() : "default";
         return CmdProxyHome.resolve("dsh", PathUtils.sanitizePath(robotName))
                 .toAbsolutePath().normalize();
     }

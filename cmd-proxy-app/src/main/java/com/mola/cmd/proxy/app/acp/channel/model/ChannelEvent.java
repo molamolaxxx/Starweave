@@ -13,6 +13,7 @@ public final class ChannelEvent {
     private final String senderDisplayName;
     private final String content;
     private final String messageType;
+    private final String conversationName;
     private final ChannelQuotedMessage quotedMessage;
     private final List<ChannelAttachment> attachments;
     private final ChannelReplyRoute replyRoute;
@@ -26,6 +27,7 @@ public final class ChannelEvent {
         this.senderDisplayName = requireText(senderDisplayName, "senderDisplayName");
         this.content = requireText(content, "content");
         this.messageType = "text";
+        this.conversationName = null;
         this.quotedMessage = null;
         this.attachments = Collections.emptyList();
         this.replyRoute = Objects.requireNonNull(replyRoute, "replyRoute");
@@ -36,11 +38,20 @@ public final class ChannelEvent {
                         ChannelQuotedMessage quotedMessage,
                         List<ChannelAttachment> attachments,
                         ChannelReplyRoute replyRoute) {
+        this(channelId, eventId, senderId, senderDisplayName, messageType, content, quotedMessage,
+                attachments, replyRoute, null);
+    }
+
+    public ChannelEvent(String channelId, String eventId, String senderId,
+                        String senderDisplayName, String messageType, String content,
+                        ChannelQuotedMessage quotedMessage, List<ChannelAttachment> attachments,
+                        ChannelReplyRoute replyRoute, String conversationName) {
         this.channelId = requireText(channelId, "channelId");
         this.eventId = requireText(eventId, "eventId");
         this.senderId = requireText(senderId, "senderId");
         this.senderDisplayName = requireText(senderDisplayName, "senderDisplayName");
         this.messageType = requireText(messageType, "messageType");
+        this.conversationName = conversationName;
         this.content = content == null ? "" : content.trim();
         this.quotedMessage = quotedMessage;
         this.attachments = attachments == null ? Collections.emptyList()
@@ -62,6 +73,7 @@ public final class ChannelEvent {
     public String getEventId() { return eventId; }
     public String getSenderId() { return senderId; }
     public String getSenderDisplayName() { return senderDisplayName; }
+    public String getConversationName() { return conversationName; }
     public String getContent() { return content; }
     public String getMessageType() { return messageType; }
     public ChannelQuotedMessage getQuotedMessage() { return quotedMessage; }

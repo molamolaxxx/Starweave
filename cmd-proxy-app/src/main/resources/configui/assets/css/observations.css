@@ -9,3 +9,7 @@
 @media(max-width:700px){.observation-editor-body>.observation-workspace[data-observation-panel].active{overflow:hidden;gap:16px}}
 
 .observation-execution{display:block;font-size:11px;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+@media(max-width:520px){
+    #page-observations .task-page-actions .btn{padding-inline:6px;gap:4px;white-space:nowrap}
+}

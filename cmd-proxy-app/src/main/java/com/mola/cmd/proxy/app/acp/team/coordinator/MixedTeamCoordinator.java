@@ -1,5 +1,6 @@
 package com.mola.cmd.proxy.app.acp.team.coordinator;
 
+import com.mola.cmd.proxy.app.acp.starweave.StarweaveIdentity;
 import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
@@ -12,6 +13,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class MixedTeamCoordinator {
     public interface Transport {
         Map<String, JSONObject> describeParticipants();
+        default JSONObject describeParticipant(String instance) { return describeParticipants().get(instance); }
         JSONObject command(String instanceId, String operation, JSONObject payload);
         void project(String homeInstanceId, String owner, JSONObject event);
     }
@@ -51,8 +53,18 @@ public final class MixedTeamCoordinator {
     }
 
     public JSONObject sources(String owner, String home) {
+        return sources(owner, home, transport.describeParticipants());
+    }
+
+    JSONArray sourcesFrom(String home, String instance) {
+        JSONObject descriptor = transport.describeParticipant(instance);
+        if (descriptor == null || !instance.equals(descriptor.getString("cmdProxyInstanceId"))) return new JSONArray();
+        return sources(StarweaveIdentity.ownerId(home), home, Collections.singletonMap(instance, descriptor))
+                .getJSONArray("sources");
+    }
+
+    private JSONObject sources(String owner, String home, Map<String, JSONObject> descriptors) {
         JSONArray result = new JSONArray();
-        Map<String, JSONObject> descriptors = transport.describeParticipants();
         for (Map.Entry<String, JSONObject> entry : descriptors.entrySet()) {
             JSONObject descriptor = entry.getValue();
             if (home.equals(entry.getKey())) {
@@ -64,7 +76,8 @@ public final class MixedTeamCoordinator {
             }
             for (Object value : array(descriptor, "remoteTeamMemberSources")) {
                 JSONObject source = (JSONObject) value;
-                if (owner.equals(source.getString("granteeOwnerChatterId"))
+                if (!home.equals(entry.getKey()) && home.equals(source.getString("granteeInstanceId"))
+                        && StarweaveIdentity.ownerId(home).equals(owner)
                         && entry.getKey().equals(source.getString("participantInstanceId")))
                     result.add(sourceView(source, entry.getKey(), descriptor, home, owner));
             }
@@ -191,6 +204,8 @@ public final class MixedTeamCoordinator {
     private JSONObject member(String owner, String home, JSONObject payload) {
         JSONObject record = owned(payload.getString("teamId"), owner, home);
         String action = required(payload.getString("action"), "action");
+        if (MainAgentRouter.RECEIVE.equals(action) || MainAgentRouter.handles(action))
+            throw new CoordinationException("UNAUTHORIZED", "团队命令不能转发 Main 消息");
         if (!"READY".equals(record.getString("state")) && !"cancel".equals(action))
             throw new CoordinationException("TEAM_NOT_READY", "队伍当前不可操作");
         JSONObject target = findMember(record, payload.getString("teamMemberId"));

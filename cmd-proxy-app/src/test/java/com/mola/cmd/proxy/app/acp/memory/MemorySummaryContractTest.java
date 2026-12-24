@@ -59,8 +59,7 @@ public class MemorySummaryContractTest {
         store.saveIndex(workspace, index);
 
         MemoryConfig config = new MemoryConfig();
-        config.setIndexMaxLines(100);
-        String context = new MemoryLoader(store, config).buildMemoryPrompt(workspace);
+        String context = new MemoryLoader(store, config).buildMemoryPrompt(workspace, "记忆模块");
 
         assertTrue(context.contains("普通判断可直接依据概要"));
         assertTrue(context.contains("涉及代码修改、实现边界、证据核验、冲突信息或高风险操作时，必须读取明细文件"));

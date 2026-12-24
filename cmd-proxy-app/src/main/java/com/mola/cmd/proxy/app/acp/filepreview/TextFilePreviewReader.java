@@ -7,6 +7,8 @@ import java.nio.ByteBuffer;
 import java.nio.CharBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
+import java.nio.charset.CharsetDecoder;
+import java.nio.charset.CoderResult;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -160,7 +162,16 @@ public final class TextFilePreviewReader {
         }
     }
 
+    static String decodeSessionText(byte[] bytes, boolean truncated) throws CharacterCodingException {
+        return decode(bytes, null, truncated).content;
+    }
+
     private static Decoded decode(byte[] bytes, String requestedCharset) throws CharacterCodingException {
+        return decode(bytes, requestedCharset, false);
+    }
+
+    private static Decoded decode(byte[] bytes, String requestedCharset, boolean truncated)
+            throws CharacterCodingException {
         Charset charset;
         int offset = 0;
         if (bytes.length >= 3 && bytes[0] == (byte) 0xef && bytes[1] == (byte) 0xbb && bytes[2] == (byte) 0xbf) {
@@ -173,10 +184,16 @@ public final class TextFilePreviewReader {
             charset = requestedCharset(requestedCharset);
         }
         if (looksBinary(bytes, offset, charset)) throw new BinaryFileException();
-        CharBuffer content = charset.newDecoder()
+        CharsetDecoder decoder = charset.newDecoder()
                 .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes, offset, bytes.length - offset));
+                .onUnmappableCharacter(CodingErrorAction.REPORT);
+        ByteBuffer input = ByteBuffer.wrap(bytes, offset, bytes.length - offset);
+        if (!truncated) return new Decoded(decoder.decode(input).toString(), charset.name());
+        // A truncated preview can end in the middle of a multibyte character.
+        CharBuffer content = CharBuffer.allocate(input.remaining());
+        CoderResult result = decoder.decode(input, content, false);
+        if (result.isError()) result.throwException();
+        content.flip();
         return new Decoded(content.toString(), charset.name());
     }
 

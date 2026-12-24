@@ -10,7 +10,7 @@ import com.mola.starweave.sdk.*;
 import com.mola.starweave.agent.transport.AcpTransport;
 import com.mola.starweave.agent.HostedToolSession;
 import com.mola.starweave.agent.AgentConfig;
-import com.mola.cmd.proxy.app.acp.acpclient.agent.EmbeddedPiAgentProvider;
+import com.mola.cmd.proxy.app.acp.acpclient.agent.StarcoreAgentProvider;
 import com.sun.net.httpserver.HttpExchange;
 import java.io.*;
 import java.net.*;
@@ -348,7 +348,7 @@ public final class RemoteAcpManager implements AutoCloseable {
     }
     public AcpTransport open(AcpRobotParam robot) throws IOException { return open(robot, Collections.emptyMap()); }
     public AcpTransport open(AcpRobotParam robot, Map<String, String> environment) throws IOException {
-        Peer peer = peers.get(robot.getName()); if (peer == null || !peer.alive()) throw new IOException("远程星核已失效");
+        Peer peer = peers.get(robot.runtimeSource().getName()); if (peer == null || !peer.alive()) throw new IOException("远程星核已失效");
         ensureResources(peer);
         String id = UUID.randomUUID().toString();
         StreamAcpTransport transport = new StreamAcpTransport(id, peer.link, message -> {
@@ -370,14 +370,14 @@ public final class RemoteAcpManager implements AutoCloseable {
                     Map<String, String> hostEnv = new HashMap<>(environment);
                     for (Map.Entry<String, JsonElement> e : hostConfig.getAsJsonObject("environment").entrySet()) hostEnv.putIfAbsent(e.getKey(), e.getValue().getAsString());
                     EmbeddedPiConfig pi = robot.getEmbeddedPi();
-                    AgentConfig config = new AgentConfig(pi.getBaseUrl(), pi.getApiKey(), robot.getModel(), EmbeddedPiAgentProvider.agentHome(robot), pi.getContextWindow(), pi.getMaxTokens(), hostEnv);
+                    AgentConfig config = new AgentConfig(pi.getBaseUrl(), pi.getApiKey(), robot.getModel(), StarcoreAgentProvider.agentHome(robot), pi.getContextWindow(), pi.getMaxTokens(), hostEnv);
                     JsonArray servers = params.has("mcpServers") ? params.getAsJsonArray("mcpServers").deepCopy() : new JsonArray();
                     peer.hostTools.put(key, new BrowserHostTools(id, config, Paths.get(robot.getWorkDir()).toAbsolutePath().normalize(), servers, role.equals("memory")));
                     params.addProperty("_starweaveToolSession", key);
                     params.add("mcpServers", new JsonArray());
                 }
             }
-            if (peer.resourceSync) rewriteMemoryPaths(message, new RemoteResources(robot).memorySource(), peer.managedRoot);
+            if (peer.resourceSync) rewriteMemoryPaths(message, new RemoteResources(robot.runtimeSource()).memorySource(), peer.managedRoot);
             return message;
         });
         java.util.Map<String, String> staged = new ConcurrentHashMap<>();
@@ -455,7 +455,19 @@ public final class RemoteAcpManager implements AutoCloseable {
                 String text = entry.getValue().getAsString();
                 text = text.replace(source + "/memories/", managed + "/memory/").replace(source + "\\memories\\", managed + "/memory/")
                         .replace(source + "/MEMORY_INDEX.json", managed + "/memory/index.json").replace(source + "/index.json", managed + "/memory/index.json").replace(source + "\\MEMORY_INDEX.json", managed + "/memory/index.json").replace(source + "\\index.json", managed + "/memory/index.json");
-                if (text.contains("<memory-context>")) text = text.replace("⚠️ 记忆文件由记忆系统自动管理，你只能读取，严禁写入、修改或删除。", "仅当记忆写入权限和宿主写入权限均开启时，托管记忆 Markdown 正文可按用户要求修改，并由双向同步服务保存到 Starweave；index.json 为生成文件，只读。未收到同步确认的修改可能随容器销毁丢失。");
+                int start = text.indexOf("<memory-context>");
+                int end = text.indexOf("</memory-context>", start);
+                if (start >= 0 && end > start) {
+                    String block = text.substring(start, end);
+                    String directory = "明细目录 " + java.nio.file.Paths.get(source, "memories").toAbsolutePath().normalize() + "\n";
+                    if (block.contains(directory)) {
+                        block = block.replace(directory, "")
+                                .replace("明细文件名相对于下方目录", "明细使用当前环境的绝对路径")
+                                .replace("\n   📄 ", "\n   📄 " + managed + "/memory/");
+                    }
+                    block = block.replace("⚠️ 记忆文件由记忆系统自动管理，你只能读取，严禁写入、修改或删除。", "仅当记忆写入权限和宿主写入权限均开启时，托管记忆 Markdown 正文可按用户要求修改，并由双向同步服务保存到 Starweave；index.json 为生成文件，只读。未收到同步确认的修改可能随容器销毁丢失。");
+                    text = text.substring(0, start) + block + text.substring(end);
+                }
                 entry.setValue(new JsonPrimitive(text));
             } else rewriteMemoryPaths(entry.getValue(), source, managed);
         } else if (value.isJsonArray()) for (JsonElement child : value.getAsJsonArray()) rewriteMemoryPaths(child, source, managed);

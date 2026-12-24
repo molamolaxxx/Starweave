@@ -32,7 +32,7 @@ var r=await api('/api/update-jar/status');var d=await r.json();
 if(d.status==='checking')setUpdateButtonState(true,'正在检查最新版本');
 else if(d.status==='downloading'){
 setUpdateButtonState(true,'正在下载最新版本');
-if(d.automatic&&lastUpdateStatus!=='downloading')showSnackbar('检测到新版本，正在自动下载最新版本');
+if(d.automatic&&lastUpdateStatus!=='downloading')showSnackbar('正在下载新版本');
 }else setUpdateButtonState(false,d.restartRequired?'检查更新（重启后生效）':'检查更新');
 lastUpdateStatus=d.status||'idle';
 }catch(e){}

@@ -115,9 +115,9 @@ private fun startAcp() {
         log.info("首次启动，已生成默认配置文件: {}", file.absolutePath)
     }
 
-    if (ChannelConfigFileStore.ensureArchiveIds()) {
-        content = file.readText(Charset.forName("UTF-8"))
-    }
+    ChannelConfigFileStore.ensureArchiveIds()
+    com.mola.cmd.proxy.app.acp.memory.MemoryConfigMigration.upgrade(file.toPath())
+    content = file.readText(Charsets.UTF_8)
     val config: JSONObject = JSON.parseObject(content)
 
     // 端口自动分配：跳过其它存活实例已登记的端口，再实测 bind

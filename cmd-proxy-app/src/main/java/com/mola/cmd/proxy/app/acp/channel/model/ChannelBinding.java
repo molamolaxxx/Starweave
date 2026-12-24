@@ -11,6 +11,10 @@ public class ChannelBinding {
     private String type;
     private String instanceId;
     private String groupId;
+    private boolean createConversationReplica = true;
+
+    public boolean isCreateConversationReplica() { return createConversationReplica; }
+    public void setCreateConversationReplica(boolean enabled) { createConversationReplica = enabled; }
     private String teamId;
     private String teamMemberId;
     private String teamMemberSelection;

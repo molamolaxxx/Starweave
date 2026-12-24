@@ -6,6 +6,9 @@ import com.mola.cmd.proxy.app.acp.registry.model.RegistryConfig;
 import org.junit.Test;
 import org.junit.Rule;
 import org.junit.rules.TemporaryFolder;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.Assert.*;
 
@@ -48,6 +51,98 @@ public class RemoteEnvironmentRegistryTest {
         assertFalse(registry.tunnelAllowed(entry.id, entry.lease, entry.port, null));
         assertFalse(registry.list().get(0).online);
     }
+
+    @Test public void replacesOfflineNamesAndPersistsOnlyTheNewNode() throws Exception {
+        RegistryConfigStore store = new RegistryConfigStore(temporary.newFolder().toPath());
+        AtomicLong clock = new AtomicLong(100_000);
+        RemoteEnvironmentRegistry registry = new RemoteEnvironmentRegistry(store, clock::get);
+        RemoteEnvironmentRegistry.Entry old = registry.register("old-node", "old-source", "共享环境");
+        registry.verified(old.id, old.lease, true);
+        clock.addAndGet(RemoteEnvironmentRegistry.LEASE_MILLIS);
+
+        RemoteEnvironmentRegistry.Entry replacement = registry.register("new-node", "new-source", " 共享环境 ");
+        assertEquals("new-node", replacement.nodeId);
+        assertEquals("共享环境", replacement.name);
+        assertNotEquals(old.id, replacement.id);
+        assertFalse(registry.tunnelAllowed(old.id, old.lease, old.port, null));
+        registry.verified(old.id, old.lease, true);
+        assertEquals(1, registry.list().size());
+        assertEquals("new-source", registry.list().get(0).sourceInstanceId);
+
+        RemoteEnvironmentRegistry recovered = new RemoteEnvironmentRegistry(store, clock::get);
+        assertEquals(1, recovered.list().size());
+        assertEquals(replacement.id, recovered.register("new-node", "new-source", "共享环境").id);
+    }
+
+    @Test public void rejectsAnotherNodesOnlineNameOnRegistrationAndRename() throws Exception {
+        RemoteEnvironmentRegistry registry = new RemoteEnvironmentRegistry(new RegistryConfigStore(temporary.newFolder().toPath()));
+        RemoteEnvironmentRegistry.Entry live = registry.register("live-node", "live-source", "在线环境");
+        registry.verified(live.id, live.lease, true);
+        RemoteEnvironmentRegistry.Entry other = registry.register("other-node", "other-source", "其他环境");
+        for (String node : new String[]{"new-node", "other-node"}) {
+            try {
+                registry.register(node, "other-source", " 在线环境 ");
+                fail("Accepted a name owned by another online node");
+            } catch (RemoteEnvironmentRegistry.NameConflict expected) { }
+        }
+        assertEquals(2, registry.list().size());
+        assertEquals(live.port, registry.resolve(live.id));
+        assertEquals(other.id, registry.register("other-node", "other-source", "其他环境").id);
+    }
+
+    @Test public void collapsesLegacyOfflineDuplicatesWhenTheNameRegistersAgain() throws Exception {
+        RegistryConfigStore store = new RegistryConfigStore(temporary.newFolder().toPath());
+        RemoteEnvironmentRegistry legacy = new RemoteEnvironmentRegistry(store);
+        RemoteEnvironmentRegistry.Entry first = legacy.register("old-a", "source", "共享环境");
+        RemoteEnvironmentRegistry.Entry second = legacy.register("old-b", "source", "临时环境");
+        second.name = first.name;
+        store.write("environments.json", JSON.toJSONString(java.util.Arrays.asList(first, second)));
+
+        RemoteEnvironmentRegistry recovered = new RemoteEnvironmentRegistry(store);
+        assertEquals(2, recovered.list().size());
+        RemoteEnvironmentRegistry.Entry replacement = recovered.register("new-node", "source", "共享环境");
+        assertEquals(1, recovered.list().size());
+        assertEquals(replacement.id, recovered.list().get(0).instanceId);
+    }
+    @Test public void removesOnlyOfflineEnvironmentsAndAllowsFreshRegistration() throws Exception {
+        AtomicLong clock = new AtomicLong(100_000);
+        RegistryConfigStore store = new RegistryConfigStore(temporary.newFolder().toPath());
+        RemoteEnvironmentRegistry registry = new RemoteEnvironmentRegistry(store, clock::get);
+        RemoteEnvironmentRegistry.Entry offline = registry.register("old-node", "old-source", "旧环境");
+        RemoteEnvironmentRegistry.Entry online = registry.register("live-node", "live-source", "在线环境");
+        registry.verified(offline.id, offline.lease, true);
+        clock.addAndGet(RemoteEnvironmentRegistry.LEASE_MILLIS - 1);
+        registry.heartbeat(online.id, online.lease);
+        registry.verified(online.id, online.lease, true);
+        clock.incrementAndGet();
+        try { registry.removeOffline(online.id); fail("Removed an online environment"); }
+        catch (IllegalStateException expected) { }
+        registry.removeOffline(offline.id);
+        registry.removeOffline(offline.id);
+        registry.verified(offline.id, offline.lease, true);
+        assertEquals(0, registry.resolve(offline.id));
+        assertFalse(registry.tunnelAllowed(offline.id, offline.lease, offline.port, null));
+        RemoteEnvironmentRegistry recovered = new RemoteEnvironmentRegistry(store, clock::get);
+        assertEquals(1, recovered.list().size());
+        assertEquals(online.id, recovered.list().get(0).instanceId);
+        RemoteEnvironmentRegistry.Entry fresh = registry.register("old-node", "old-source", "重新连接");
+        assertNotEquals(offline.id, fresh.id);
+        assertEquals(2, registry.list().size());
+    }
+
+    @Test public void failedRemovalPreservesTheInMemoryEntry() throws Exception {
+        Path directory = temporary.newFolder().toPath();
+        RegistryConfigStore store = new RegistryConfigStore(directory);
+        RemoteEnvironmentRegistry registry = new RemoteEnvironmentRegistry(store);
+        RemoteEnvironmentRegistry.Entry entry = registry.register("old-node", "old-source", "旧环境");
+        Path metadata = directory.resolve("environments.json");
+        Files.move(metadata, directory.resolve("saved-environments.json"));
+        Files.createDirectory(metadata);
+        try { registry.removeOffline(entry.id); fail("Removal should fail when persistence fails"); }
+        catch (IOException expected) { }
+        assertEquals(entry.id, registry.list().get(0).instanceId);
+    }
+
     @Test public void teamCallerIdentityRequiresOnlineCurrentLeaseAndExpires() throws Exception {
         AtomicLong clock = new AtomicLong(100_000);
         RemoteEnvironmentRegistry registry = new RemoteEnvironmentRegistry(new RegistryConfigStore(temporary.newFolder().toPath()), clock::get);

@@ -9,10 +9,10 @@ public final class TaskMigrationRunner {
         try (Statement s = c.createStatement()) {
             s.execute("CREATE TABLE IF NOT EXISTS schema_migration(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
             try (ResultSet r = s.executeQuery("SELECT COALESCE(MAX(version),0) FROM schema_migration")) {
-                if (r.next() && r.getInt(1) > 3) throw new SQLException("Task database schema is newer than this application");
+                if (r.next() && r.getInt(1) > 4) throw new SQLException("Task database schema is newer than this application");
             }
             try (ResultSet r = s.executeQuery("SELECT 1 FROM schema_migration WHERE version=1")) {
-                if (r.next()) { migrateReceipts(c); migrateOutboxPayload(c); return; }
+                if (r.next()) { migrateReceipts(c); migrateOutboxPayload(c); migratePublisherChannel(c); return; }
             }
         }
         c.setAutoCommit(false);
@@ -35,6 +35,7 @@ public final class TaskMigrationRunner {
         finally { c.setAutoCommit(true); }
         migrateReceipts(c);
         migrateOutboxPayload(c);
+        migratePublisherChannel(c);
     }
     private static void migrateReceipts(Connection c) throws SQLException {
         try(Statement s=c.createStatement();ResultSet r=s.executeQuery("SELECT 1 FROM schema_migration WHERE version=2")){if(r.next())return;}
@@ -46,6 +47,24 @@ public final class TaskMigrationRunner {
             s.execute("INSERT INTO schema_migration VALUES(2,strftime('%Y-%m-%dT%H:%M:%fZ','now'))");
             c.commit();
         }catch(SQLException e){c.rollback();throw e;}finally{c.setAutoCommit(true);}
+    }
+
+    private static void migratePublisherChannel(Connection c) throws SQLException {
+        try (Statement s = c.createStatement(); ResultSet r = s.executeQuery(
+                "SELECT 1 FROM schema_migration WHERE version=4")) {
+            if (r.next()) return;
+        }
+        c.setAutoCommit(false);
+        try (Statement s = c.createStatement()) {
+            s.execute("ALTER TABLE task ADD COLUMN publisher_channel_context TEXT");
+            s.execute("INSERT INTO schema_migration VALUES(4,strftime('%Y-%m-%dT%H:%M:%fZ','now'))");
+            c.commit();
+        } catch (SQLException e) {
+            c.rollback();
+            throw e;
+        } finally {
+            c.setAutoCommit(true);
+        }
     }
 
     private static void migrateOutboxPayload(Connection c) throws SQLException {

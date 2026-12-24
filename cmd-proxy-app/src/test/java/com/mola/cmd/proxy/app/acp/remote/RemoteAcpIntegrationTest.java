@@ -302,7 +302,7 @@ public class RemoteAcpIntegrationTest {
             assertTrue(Files.exists(workspace.resolve(".agents/skills/demo/SKILL.md"))); assertTrue(Files.exists(localMemory));
             JsonObject localIndex = JsonParser.parseString(new String(Files.readAllBytes(data.resolve("managed/memory/index.json")), StandardCharsets.UTF_8)).getAsJsonObject();
             String actualPath = localIndex.getAsJsonArray("memories").get(0).getAsJsonObject().get("file").getAsString(); assertEquals(localMemory.toString(), actualPath); assertTrue(Files.isRegularFile(Paths.get(actualPath)));
-            String prompt = new com.mola.cmd.proxy.app.acp.memory.MemoryLoader(store, owner.getMemory()).buildMemoryPrompt(owner.getWorkDir());
+            String prompt = new com.mola.cmd.proxy.app.acp.memory.MemoryLoader(store, owner.getMemory()).buildMemoryPrompt(owner.getWorkDir(), "example");
             client.prompt(prompt); String sent = lastModelRequest.get().toString(); assertTrue(sent.contains(localMemory.toString())); assertFalse(sent.contains(entry.getFile()));
         }
         String edited = new String(Files.readAllBytes(localMemory), StandardCharsets.UTF_8).replace("saved body", "container edited body"); Files.write(localMemory, edited.getBytes(StandardCharsets.UTF_8));

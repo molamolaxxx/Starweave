@@ -24,6 +24,7 @@ public class TeamHistoryTalkToProjectionTest {
 
         assertEquals("member-2-25993099", projection.senderTeamMemberId);
         assertEquals("请检查刚才的构建结果。", projection.content);
+        assertNull(TeamManager.teamInputPreview(new ContextMessage(ContextMessage.Role.USER, prompt)));
     }
 
     @Test
@@ -62,6 +63,8 @@ public class TeamHistoryTalkToProjectionTest {
 
         assertEquals("channel:企业微信 / 小王", projection.label);
         assertEquals("请确认报价\n\n第二段说明", projection.content);
+        assertEquals("请确认报价 第二段说明",
+                TeamManager.teamInputPreview(new ContextMessage(ContextMessage.Role.USER, prompt)));
     }
 
     @Test

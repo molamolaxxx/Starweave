@@ -97,10 +97,13 @@ public final class StarweaveIdentity {
         }
     }
 
+    public static boolean isValidInstanceId(String id) {
+        return id != null && id.matches(INSTANCE_PATTERN) && !".".equals(id) && !"..".equals(id);
+    }
+
     private static String requireInstanceId(String value) {
         String instanceId = requireText(value, "instanceId");
-        if (!instanceId.matches(INSTANCE_PATTERN)
-                || ".".equals(instanceId) || "..".equals(instanceId)) {
+        if (!isValidInstanceId(instanceId)) {
             throw new IllegalArgumentException("instanceId is not transport-safe");
         }
         return instanceId;

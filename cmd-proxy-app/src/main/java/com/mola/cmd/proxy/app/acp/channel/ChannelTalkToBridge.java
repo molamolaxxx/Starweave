@@ -114,6 +114,7 @@ public final class ChannelTalkToBridge {
                         "attachment staging failed: " + e.getMessage());
             }
             if (!event.shouldInvokeAcp()) {
+                publishStarweaveInbound(config, event, target, client, localAttachments);
                 return TalkToDispatcher.InboundDeliveryResult.saved();
             }
 
@@ -128,34 +129,8 @@ public final class ChannelTalkToBridge {
                     localAttachments, ownerKey);
             TalkToDispatcher.InboundDeliveryResult result = deliverInbound(
                     config, target, client, message);
-            if (result.getStatus() != TalkToDispatcher.InboundDeliveryResult.Status.REJECTED
-                    && client.getClientIdentity().isStarweave()) {
-                try {
-                    com.alibaba.fastjson.JSONObject metadata =
-                            new com.alibaba.fastjson.JSONObject(true);
-                    metadata.put("channelId", message.getChannelDisplayName());
-                    metadata.put("senderDisplayName", message.getSenderDisplayName());
-                    metadata.put("senderId", message.getSenderId());
-                    metadata.put("chatType", message.getChatType());
-                    metadata.put("chatId", message.getChatId());
-                    metadata.put("messageType", message.getMessageType());
-                    com.alibaba.fastjson.JSONArray attachments =
-                            new com.alibaba.fastjson.JSONArray();
-                    for (String path : message.getLocalAttachments()) {
-                        com.alibaba.fastjson.JSONObject attachment =
-                                new com.alibaba.fastjson.JSONObject(true);
-                        attachment.put("fileName", java.nio.file.Paths.get(path)
-                                .getFileName().toString());
-                        attachments.add(attachment);
-                    }
-                    metadata.put("attachments", attachments);
-                    com.mola.cmd.proxy.app.acp.starweave.StarweaveSessionApiBridge
-                            .publishInbound(target.getRoutingKey(), client.getSessionId(),
-                                    message.getContent(), "CHANNEL", metadata);
-                } catch (RuntimeException projectionError) {
-                    logger.warn("Starweave channel event projection failed: groupId={}",
-                            target.getRoutingKey(), projectionError);
-                }
+            if (result.getStatus() != TalkToDispatcher.InboundDeliveryResult.Status.REJECTED) {
+                publishStarweaveInbound(config, event, target, client, localAttachments);
             }
             if (result.getStatus() == TalkToDispatcher.InboundDeliveryResult.Status.REJECTED) {
                 replyFailureAsync(replyTarget, "inbox full".equals(result.getReason())
@@ -165,6 +140,34 @@ public final class ChannelTalkToBridge {
             return result;
         } finally {
             inboundGate.readLock().unlock();
+        }
+    }
+
+    private void publishStarweaveInbound(ChannelConfig config, ChannelEvent event,
+                                         ChannelBoundTarget target, AcpClient client,
+                                         List<String> localAttachments) {
+        if (!client.getClientIdentity().isStarweave()) return;
+        try {
+            com.alibaba.fastjson.JSONObject metadata = new com.alibaba.fastjson.JSONObject(true);
+            metadata.put("channelId", config.getId());
+            metadata.put("senderDisplayName", event.getSenderDisplayName());
+            metadata.put("senderId", event.getSenderId());
+            metadata.put("chatType", event.getReplyRoute().getChatType());
+            metadata.put("chatId", event.getReplyRoute().getChatId());
+            metadata.put("messageType", event.getMessageType());
+            com.alibaba.fastjson.JSONArray attachments = new com.alibaba.fastjson.JSONArray();
+            for (String path : localAttachments) {
+                com.alibaba.fastjson.JSONObject attachment = new com.alibaba.fastjson.JSONObject(true);
+                attachment.put("fileName", java.nio.file.Paths.get(path).getFileName().toString());
+                attachments.add(attachment);
+            }
+            metadata.put("attachments", attachments);
+            com.mola.cmd.proxy.app.acp.starweave.StarweaveSessionApiBridge
+                    .publishInbound(target.getRoutingKey(), client.getSessionId(),
+                            event.getContent(), "CHANNEL", metadata);
+        } catch (RuntimeException projectionError) {
+            logger.warn("Starweave channel event projection failed: groupId={}",
+                    target.getRoutingKey(), projectionError);
         }
     }
 

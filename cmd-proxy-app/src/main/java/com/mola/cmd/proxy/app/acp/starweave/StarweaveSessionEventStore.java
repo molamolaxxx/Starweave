@@ -44,6 +44,8 @@ public final class StarweaveSessionEventStore {
     private final Map<String, Deque<StarweaveSessionEvent>> events = new ConcurrentHashMap<>();
     private final Map<String, Object> groupLocks = new ConcurrentHashMap<>();
     private final Map<String, Boolean> loadedGroups = new ConcurrentHashMap<>();
+    private final Map<String, String> latestInputs = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastActivityTimes = new ConcurrentHashMap<>();
     private final Map<String, ChatHistoryPages> pages = new ConcurrentHashMap<>();
 
     public StarweaveSessionEventStore() {
@@ -89,10 +91,43 @@ public final class StarweaveSessionEventStore {
         }
     }
 
+    String latestInput(String groupId) {
+        synchronized (groupLocks.computeIfAbsent(groupId, ignored -> new Object())) {
+            ensureLoaded(groupId);
+            return latestInputs.get(groupId);
+        }
+    }
+
+    long lastActivityAt(String groupId) {
+        synchronized (groupLocks.computeIfAbsent(groupId, ignored -> new Object())) {
+            ensureLoaded(groupId);
+            return lastActivityTimes.getOrDefault(groupId, 0L);
+        }
+    }
+
     public List<StarweaveSessionEvent> snapshot(String groupId,
                                                 String sessionId,
                                                 long afterSeq) {
         return read(groupId, sessionId, afterSeq, null).getEvents();
+    }
+
+    // Legacy empty sessions have no local marker. Require exactly one intact
+    // journal entry, without snapshot truncation or skipped malformed records.
+    boolean isUnusedManualSession(String groupId, String sessionId, long generation) {
+        if (root == null) return false;
+        Path journal = journalPath(groupId, sessionId);
+        try (BufferedReader reader = Files.newBufferedReader(journal, StandardCharsets.UTF_8)) {
+            String line = reader.readLine();
+            if (line == null || reader.readLine() != null) return false;
+            StarweaveSessionEvent event = StarweaveSessionEvent.fromJson(JSON.parseObject(line));
+            return groupId.equals(event.getGroupId()) && sessionId.equals(event.getSessionId())
+                    && generation == event.getGeneration() && event.getTurnId() == null
+                    && "SESSION_REPLACED".equals(event.getType())
+                    && "MANUAL".equals(event.getPayload().getString("reason"))
+                    && sessionId.equals(event.getPayload().getString("newSessionId"));
+        } catch (IOException | RuntimeException invalid) {
+            return false;
+        }
     }
 
     /** Reads a bounded durable history for initial session rendering. */
@@ -175,7 +210,8 @@ public final class StarweaveSessionEventStore {
             if (type == null) continue;
             if (turn == null) turn = "seq-" + event.getLongValue("eventSeq");
             JSONObject payload = event.getJSONObject("payload"); if (payload == null) payload = new JSONObject();
-            if ("TURN_COMPLETED".equals(type) || "SESSION_STATE_CHANGED".equals(type)) continue;
+            if ("TURN_COMPLETED".equals(type) || "SESSION_STATE_CHANGED".equals(type)
+                    || "OBSERVATION_INPUT".equals(type)) continue;
             if ("USER_MESSAGE_ACCEPTED".equals(type) && "HISTORY".equals(payload.getString("source")) && String.valueOf(payload.getString("content")).trim().startsWith("[Starweave Task]\n")) continue;
             if ((type.startsWith("TASK_") || "STARWEAVE_TASK".equals(payload.getString("cardType")) || String.valueOf(payload.getString("eventType")).startsWith("TASK_")) && payload.getString("eventId") != null && !taskIds.add(payload.getString("eventId"))) continue;
             if ("ASSISTANT_MESSAGE_DELTA".equals(type)) {
@@ -337,6 +373,19 @@ public final class StarweaveSessionEventStore {
 
 
     private void addToRing(String groupId, StarweaveSessionEvent event) {
+        if ("SESSION_DELETED".equals(event.getType())) {
+            latestInputs.remove(groupId);
+            lastActivityTimes.remove(groupId);
+        } else {
+            String preview = StarweaveLatestInput.fromEvent(event);
+            if (preview != null) latestInputs.put(groupId, preview);
+            String type = event.getType();
+            if (preview != null || (("USER_MESSAGE_ACCEPTED".equals(type)
+                    || "TURN_COMPLETED".equals(type) || "TURN_ERROR".equals(type))
+                    && !"HISTORY".equals(event.getPayload().getString("source")))) {
+                lastActivityTimes.merge(groupId, event.getTimestamp(), Math::max);
+            }
+        }
         Deque<StarweaveSessionEvent> ring = events.computeIfAbsent(
                 groupId, ignored -> new ArrayDeque<>());
         ring.addLast(event);

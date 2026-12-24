@@ -6,6 +6,7 @@ usage() {
     echo "中心地址支持 host:port 或 http(s)://host:port。"
     echo "namespace 支持字母、数字、点、下划线和连字符，须以字母或数字开头。"
     echo "首次安装会配置星核 Agent。请通过 CMD_PROXY_API_KEY 提供密钥，或在终端按提示输入。"
+    echo "默认从 Gitee 下载应用，可用 CMD_PROXY_DOWNLOAD_URL 指定其他 HTTP/HTTPS 下载目录。"
     echo "可用 CMD_PROXY_API_BASE_URL 和 CMD_PROXY_MODEL 覆盖默认 API 地址和模型。"
 }
 
@@ -57,11 +58,14 @@ jar_tmp=
 acp_tmp=
 registry_tmp=
 trap 'rm -f -- "$jar_tmp" "$acp_tmp" "$registry_tmp"' EXIT
-download_dir=${CMD_PROXY_DOWNLOAD_URL:-http://106.54.193.10/download}
+download_dir=${CMD_PROXY_DOWNLOAD_URL:-https://gitee.com/molamolaxxx/cmd-proxy-releases/releases/download/latest}
 download_dir=${download_dir%/}
 jar_tmp=$(mktemp .cmd-proxy.jar.XXXXXXXX)
 curl_args=(--fail --silent --show-error --location --proto '=http,https'
     --connect-timeout 15 --retry 3)
+if [[ ${download_dir,,} == https://* ]]; then
+    curl_args+=(--proto-redir '=https')
+fi
 printf '下载 cmd-proxy.jar 到 %s\n' "$install_dir"
 expected_md5=$(curl "${curl_args[@]}" --max-time 60 "$download_dir/cmd-proxy.jar.md5")
 [[ $expected_md5 =~ ^[[:xdigit:]]{32}$ ]] || fail "下载站返回的 JAR MD5 格式无效。"
@@ -164,8 +168,9 @@ try {
 }
 GROOVY
 )
+# Groovy 3.0.6 的 ASM 无法读取 Java 17 字节码，安装配置脚本改用类加载器解析。
 CMD_PROXY_API_KEY=$installer_api_key java -Dfile.encoding=UTF-8 -cp "$jar_tmp" groovy.ui.GroovyMain \
-    -e "$installer_config" "$center_url" "$namespace" "$acp_tmp" "$registry_tmp"
+    --disableopt=asmResolving -e "$installer_config" "$center_url" "$namespace" "$acp_tmp" "$registry_tmp"
 unset installer_api_key
 
 if [[ -s $acp_tmp ]]; then

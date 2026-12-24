@@ -2,6 +2,10 @@ package com.mola.cmd.proxy.app.acp.talkto;
 
 import com.mola.cmd.proxy.app.acp.acpclient.AcpClientIdentity;
 import org.junit.Test;
+import com.mola.cmd.proxy.app.acp.AcpRobotParam;
+import com.mola.cmd.proxy.app.acp.talkto.model.RemoteMainMessage;
+import com.mola.cmd.proxy.app.acp.talkto.model.TalkToTrace;
+import java.util.Collections;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -10,6 +14,19 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 
 public class TalkToDispatcherRouteKeyTest {
+
+    @Test
+    public void revokedRemoteGrantDropsQueuedMessageBeforeConsumption() {
+        AcpRobotParam robot = new AcpRobotParam();
+        robot.setSharedWithInstanceIds(Collections.singletonList("peer"));
+        TalkToDispatcher dispatcher = new TalkToDispatcher(Collections.singletonMap("Agent",robot),
+                null, Collections.emptyMap());
+        RemoteMainMessage message = new RemoteMainMessage("乙", "Sender", "Agent", "peer",
+                "queued", null, TalkToTrace.root());
+        org.junit.Assert.assertTrue(dispatcher.offerToInbox("main-group",message));
+        robot.setSharedWithInstanceIds(Collections.emptyList());
+        assertNull(dispatcher.pollInbox("main-group"));
+    }
 
     @Test
     public void molaChatLocalRouteIncludesExactChatterId() {

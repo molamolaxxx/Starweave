@@ -44,7 +44,7 @@ public class MemoryPromptTemplate {
         sb.append("## 对话内容\n");
         sb.append(historyText).append("\n\n");
 
-        sb.append("## 已有记忆索引（当前 ").append(existingCount).append(" 条，上限 50 条）\n");
+        sb.append("## 相关记忆候选（").append(existingCount).append(" 条）\n");
         if (existingIndex != null && !existingIndex.getMemories().isEmpty()) {
             for (MemoryEntry entry : existingIndex.getMemories()) {
                 sb.append(String.format("- [%s] %s (id=%s): %s\n",
@@ -60,7 +60,7 @@ public class MemoryPromptTemplate {
         sb.append("- 如果新信息与某条已有记忆的主题高度重叠 → 使用 UPDATE（携带该条的 id），将新信息合并进去\n");
         sb.append("- 如果新信息与已有记忆矛盾 → 使用 UPDATE 更新 summary，并在 detailAppend 中明确旧结论已被取代，避免新增矛盾记忆\n");
         sb.append("- 只有当信息确实是全新主题时才使用 ADD\n");
-        sb.append("- 当已有记忆接近上限（≥25 条）时，提高 ADD 门槛，只保存高价值信息\n\n");
+        sb.append("- 仅当用户直接明确要求永久记住、长期记住或固定记忆时，ADD 可附加 pin=true，标题须直接摘自该要求\n\n");
 
         sb.append("## UPDATE 安全规则\n");
         sb.append("UPDATE 是部分更新：只返回本次确实需要修改的字段，未返回的字段由系统保留旧值。\n");

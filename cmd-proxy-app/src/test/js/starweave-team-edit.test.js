@@ -77,14 +77,40 @@ test('edit dialog offers every local source even when coordinator marks discover
         ['group-1', 'group-2'])
 })
 
-test('non READY member prevents opening edit and gives a reason on the disabled looking control', async () => {
-    const {context, boxes, messages, dialogs} = fixture('BUSY')
+test('a busy member prevents opening edit and gives a reason on the disabled control', async () => {
+    const {context, boxes, messages, dialogs, team} = fixture('BUSY')
+    team.rosterEditable = false
     context.renderStarweaveTeams()
     assert.match(boxes.starTeamList.innerHTML, /team-edit-unavailable/)
     assert.match(boxes.starTeamList.innerHTML, /aria-disabled="true"/)
     await context.openStarweaveTeamEditDialog('team-1')
     assert.deepEqual(dialogs, [])
-    assert.match(messages[0], /READY/)
+    assert.match(messages[0], /运行中的成员就绪/)
+})
+
+test('an editable roster can remove a failed member whose source is no longer listed', async () => {
+    const {context, boxes, dialogs, team} = fixture('SLEEP')
+    team.rosterEditable = true
+    team.members.push({teamMemberId: 'failed-member', sourceGroupId: 'old-group',
+        sourceRobotId: 'old-robot', displayName: '采购专家-3', state: 'ERROR'})
+    context.api = async () => ({ok: true, json: async () => ({accepted: true,
+        data: {localSources: [{sourceGroupId: 'group-1', sourceRobotId: 'robot-1'}]}})})
+
+    context.renderStarweaveTeams()
+    assert.doesNotMatch(boxes.starTeamList.innerHTML, /team-edit-unavailable/)
+    await context.openStarweaveTeamEditDialog('team-1')
+    assert.deepEqual(dialogs, ['open:starTeamEditDialog'])
+    assert.match(boxes.starTeamEditSources.innerHTML, /采购专家-3.*>ERROR</)
+    context.toggleStarTeamEditMember({value: 'failed-member', checked: false})
+
+    let submitted
+    context.api = async (url, options) => {
+        assert.equal(url, '/api/starweave/v1/teams/update')
+        submitted = JSON.parse(options.body)
+        return {ok: true, json: async () => ({accepted: true, data: {accepted: true}})}
+    }
+    await context.saveStarweaveTeamEdit()
+    assert.deepEqual(submitted.members.map(member => member.teamMemberId), ['member-1'])
 })
 
 test('batch additions keep distinct member IDs without crypto, even with identical time and random values', async () => {

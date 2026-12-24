@@ -112,6 +112,10 @@ public final class LocalTaskPromptSink implements TaskPromptSink {
     PromptOptions deliveryOptions(JSONObject card) {
         PromptOptions options = taskOptions(card);
         String eventType = card.getString("eventType");
+        if (tasks != null && options.isTaskNotification()
+                && "TASK_STATUS_CHANGED".equals(eventType) && "COMPLETED".equals(card.getString("status"))) {
+            options.setTaskPublisherChannel(tasks.publisherCompletionChannel(card.getString("eventId")));
+        }
         if (tasks != null && options.isTaskTurn()
                 && ("TASK_ASSIGNED".equals(eventType) || "TASK_CONTENT_CHANGED".equals(eventType))) {
             String taskId = options.getTaskId();

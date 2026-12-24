@@ -15,6 +15,17 @@ import static org.junit.Assert.*;
 public class TeamSourceRobotSnapshotTest {
 
     @Test
+    public void oldChatterGrantsAreIgnoredEvenForStarweaveOwnerNames() {
+        AcpRobotParam robot = com.alibaba.fastjson.JSON.parseObject(
+                "{'teamSharedWithChatterIds':['a','starweave-a']}", AcpRobotParam.class);
+        assertTrue(robot.getSharedWithInstanceIds().isEmpty());
+        assertFalse(robot.isTeamSharedWith("starweave-a"));
+        robot.setSharedWithInstanceIds(Collections.singletonList("a"));
+        assertTrue(robot.isTeamSharedWith("starweave-a"));
+        assertFalse(robot.isTeamSharedWith("a"));
+    }
+
+    @Test
     public void resolverTrimsTransportIdentityFields() throws Exception {
         AcpRobotParam robot = robot();
         Map<String, AcpRobotParam> robots = new HashMap<>();
@@ -128,7 +139,7 @@ public class TeamSourceRobotSnapshotTest {
     @Test
     public void sharedSourceRequiresExplicitOwnerGrant() throws Exception {
         AcpRobotParam shared = robot();
-        shared.setTeamSharedWithChatterIds(Collections.singletonList("owner-a"));
+        shared.setSharedWithInstanceIds(Collections.singletonList("a"));
         String group = TeamSharedSourceIds.groupId("instance-b", "acp-Robot_One");
         Map<String, AcpRobotParam> robots = new HashMap<>();
         robots.put(group, shared);
@@ -136,8 +147,9 @@ public class TeamSourceRobotSnapshotTest {
         TeamMemberCreateSpec spec = new TeamMemberCreateSpec(
                 "member-1", "acp-Robot_One", group, 0);
 
-        assertNotNull(resolver.snapshot(spec, "owner-a", true));
-        assertFalse(resolver.isGrantActive(group, "owner-b"));
+        assertNotNull(resolver.snapshot(spec, "starweave-a", true));
+        assertFalse(resolver.isGrantActive(group, "a"));
+        assertFalse(resolver.isGrantActive(group, "starweave-b"));
         try {
             resolver.snapshot(spec, "owner-b", true);
             fail("expected grant rejection");

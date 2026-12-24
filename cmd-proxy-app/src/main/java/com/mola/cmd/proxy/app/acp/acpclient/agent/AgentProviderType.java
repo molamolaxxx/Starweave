@@ -1,12 +1,13 @@
 package com.mola.cmd.proxy.app.acp.acpclient.agent;
 
+import java.util.Locale;
+
 /**
  * Agent 提供者类型枚举。
  * 每种类型对应一个 {@link AgentProvider} 实现。
  */
 public enum AgentProviderType {
 
-    EMBEDDED_PI_ACP,
     JAVA_PI_ACP,
     REMOTE_STARCORE_ACP,
 
@@ -14,10 +15,20 @@ public enum AgentProviderType {
     OPENCODE,
     CLAUDE_AGENT_ACP,
     CODEX_ACP,
+    CODEX,
     DEEPSEEK_HARNESS_ACP;
 
     public static boolean isPi(String value) {
-        return "EMBEDDED_PI_ACP".equalsIgnoreCase(value) || "JAVA_PI_ACP".equalsIgnoreCase(value) || "REMOTE_STARCORE_ACP".equalsIgnoreCase(value);
+        AgentProviderType type = fromString(value);
+        return type == JAVA_PI_ACP || type == REMOTE_STARCORE_ACP;
+    }
+
+    public static String migrateLegacyProvider(String value) {
+        return isLegacyPi(value) ? JAVA_PI_ACP.name() : value;
+    }
+
+    static boolean isLegacyPi(String value) {
+        return value != null && "EMBEDDED_PI_ACP".equalsIgnoreCase(value.trim());
     }
 
     /**
@@ -28,7 +39,7 @@ public enum AgentProviderType {
             return KIRO_CLI;
         }
         try {
-            return valueOf(value.trim().toUpperCase());
+            return valueOf(migrateLegacyProvider(value).trim().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             return KIRO_CLI;
         }

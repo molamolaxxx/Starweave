@@ -169,7 +169,7 @@ public class TeamTransportProtocolTest {
         assertTrue(discovery.getAsJsonObject("capabilities")
                 .get("mixedTeamTalkToDeliver").getAsBoolean());
         assertEquals("owner-a", discovery.getAsJsonArray("remoteTeamMemberSources")
-                .get(0).getAsJsonObject().get("granteeOwnerChatterId").getAsString());
+                .get(0).getAsJsonObject().get("granteeInstanceId").getAsString());
         assertEquals(0, discovery.getAsJsonArray("teamMemberSources").size());
     }
 

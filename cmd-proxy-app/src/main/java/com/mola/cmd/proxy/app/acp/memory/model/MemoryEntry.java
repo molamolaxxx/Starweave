@@ -22,6 +22,32 @@ public class MemoryEntry {
     private int accessCount;
     private List<String> relatedSkills = new ArrayList<>();
 
+    private String sourceType = "LEGACY";
+    public String getSourceType() { return sourceType; }
+    public void setSourceType(String value) { sourceType = value; }
+
+    private long revision = 1;
+    public long getRevision() { return revision; }
+    public void setRevision(long value) { revision = value; }
+
+
+    private String retention = null;
+    public String getRetention() { return retention; }
+    public void setRetention(String value) { retention = value; }
+
+    private int importance = 0;
+    public boolean isPinned() { return "PINNED".equals(retention); }
+    public int getImportance() {
+        if (importance > 0) return importance;
+        if ("user".equals(type) || "feedback".equals(type)) return 85;
+        return "reference".equals(type) ? 65 : 50;
+    }
+    public void initializePolicy() {
+        importance = getImportance();
+        if (retention == null) retention = importance >= 65 ? "PERSISTENT" : "NORMAL";
+    }
+    public void setImportance(int value) { importance = value; }
+
     public String getId() { return id; }
     public void setId(String id) { this.id = id; }
 

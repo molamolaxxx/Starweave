@@ -80,11 +80,31 @@ public class TeamMembersUpdateTest {
                 spec("member-a", "group-a", 0)));
         assertEquals("VERSION_CONFLICT", stale.getCode());
         ((ReadyClient) fixture.registry.get("team-1", "member-a").get()).setBusy();
+        assertFalse(fixture.manager.canUpdateLocalRoster("team-1"));
         TeamCommandResult busy = fixture.manager.updateMembers(update("change-4", 2L,
                 spec("member-a", "group-a", 0)));
         assertEquals("MEMBER_BUSY", busy.getCode());
         assertEquals(2L, fixture.store.loadTeam("team-1").get().getVersion());
         fixture.close();
+    }
+
+    @Test
+    public void removedSourceDoesNotBlockRemovingItsFailedMember() throws Exception {
+        Fixture fixture = fixture(false);
+        try {
+            fixture.manager.disableSourceRobot("acp-Robot_b");
+            TeamDefinition team = fixture.manager.getRuntime("team-1").get().getDefinition();
+            assertEquals(TeamMemberState.ERROR, team.getMembers().get(1).getState());
+            assertFalse(fixture.registry.get("team-1", "member-b").isPresent());
+            assertTrue(fixture.manager.canUpdateLocalRoster("team-1"));
+
+            TeamCommandResult result = fixture.manager.updateMembers(update(
+                    "drop-failed-source", team.getVersion(), spec("member-a", "group-a", 0)));
+            assertEquals("UPDATED", result.getCode());
+            assertEquals(1, fixture.store.loadTeam("team-1").get().getMembers().size());
+        } finally {
+            fixture.close();
+        }
     }
 
     @Test

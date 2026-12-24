@@ -93,9 +93,27 @@ public class AbstractAcpClientShutdownTest {
         assertFalse(process.destroyCalled);
     }
 
+    @Test
+    public void kiroClosesBusySessionThroughStdin() throws Exception {
+        FakeProcess process = FakeProcess.graceful();
+        TestClient client = new TestClient(new KiroCliAgentProvider());
+        StringWriter output = client.attach(process, "kiro-session", AbstractAcpClient.State.BUSY);
+        BufferedWriter input = client.writer;
+
+        client.close();
+
+        assertEquals("", output.toString());
+        assertThrows(IOException.class, () -> input.write("closed"));
+        assertFalse(process.destroyCalled);
+        assertFalse(process.forceCalled);
+    }
+
     private static final class TestClient extends AbstractAcpClient {
         private TestClient() {
-            this(new KiroCliAgentProvider());
+            this(new KiroCliAgentProvider() {
+                @Override public String getSessionCloseMethod() { return "session/end"; }
+                @Override public boolean closeInputAfterSessionClose() { return false; }
+            });
         }
 
         private TestClient(AgentProvider provider) {

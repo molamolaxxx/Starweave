@@ -5,10 +5,19 @@ import com.mola.cmd.proxy.app.acp.AcpRobotParam;
 import com.mola.cmd.proxy.app.acp.acpclient.agent.AgentProvider;
 import com.mola.cmd.proxy.app.acp.acpclient.listener.AcpResponseListener;
 import com.mola.cmd.proxy.app.acp.channel.ChannelTalkToMessage;
+import com.mola.cmd.proxy.app.acp.channel.ChannelAdapter;
+import com.mola.cmd.proxy.app.acp.channel.ChannelTalkToGateway;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelBinding;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelConfig;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelDeliveryContext;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelReplyRoute;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelSendResult;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelStatus;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnContext;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnProgress;
 import com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher;
 import com.mola.cmd.proxy.app.acp.talkto.model.ContactRef;
+import com.mola.cmd.proxy.app.acp.talkto.model.RemoteMainMessage;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToMessage;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToRequest;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToTrace;
@@ -18,6 +27,7 @@ import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.StringReader;
 import java.io.StringWriter;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.Collection;
@@ -25,6 +35,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Arrays;
+import java.util.ArrayList;
 
 import static org.junit.Assert.*;
 
@@ -35,7 +46,7 @@ public class ChannelInboundDeliveryTest {
         assertChannelOutputStaysInTheSession(new FakeClient("scheduled-group"),
                 PromptOptions.forScheduleExecution(null, message("schedule-route").getTurnContext()),
                 PromptOptions.forScheduleExecution(null, message("schedule-delegated-route").getTurnContext()),
-                "channel:wecom:schedule-delegated-route");
+                "channel:wecom:restored-chat-1");
     }
 
     @Test
@@ -44,27 +55,95 @@ public class ChannelInboundDeliveryTest {
         assertChannelOutputStaysInTheSession(client,
                 client.promptOptionsForInboundTalkTo(message("ordinary-route")),
                 client.promptOptionsForInboundTalkTo(message("ordinary-delegated-route")),
-                "channel:wecom:ordinary-delegated-route");
+                "channel:wecom:restored-chat-1");
     }
 
     @Test
-    public void providerCancellationClosesOnlyTheOriginAndDiscardsItsPendingCollaboration() throws Exception {
-        FakeClient client = new FakeClient("cancelled-group");
-        CountingDispatcher dispatcher = new CountingDispatcher();
-        client.setTalkToSupport(dispatcher, null, Collections.emptyMap());
-        PromptOptions first = client.promptOptionsForInboundTalkTo(message("a"));
-        PromptOptions second = client.promptOptionsForInboundTalkTo(message("b"));
-        client.recordPendingChannelReply(new TalkToRequest("reviewer", "inspect", 0), first, "已发送");
+    public void taskCompletionRepliesOnlyWhenExplicitAndUsesTheSavedConversation() throws Exception {
+        try (FakeClient client = new FakeClient("bound-group")) {
+            ChannelConfig config = new ChannelConfig();
+            config.setId("wecom");
+            config.setEnabled(true);
+            config.setDefaultChatId("different-default");
+            ChannelBinding binding = new ChannelBinding();
+            binding.setGroupId("bound-group");
+            config.setBinding(binding);
+            List<String> sentTo = new ArrayList<>();
+            ChannelAdapter adapter = new ChannelAdapter() {
+                public String getChannelId() { return config.getId(); }
+                public ChannelStatus getStatus() { return null; }
+                public void start() { }
+                public void stop() { }
+                public ChannelSendResult send(ChannelReplyRoute route, String text) {
+                    throw new AssertionError("Task completion must not replay the original request");
+                }
+                public ChannelSendResult sendProactive(String chatId, String text) {
+                    sentTo.add(chatId);
+                    return ChannelSendResult.success("proactive");
+                }
+            };
+            Constructor<ChannelTalkToGateway> constructor =
+                    ChannelTalkToGateway.class.getDeclaredConstructor(Map.class, Map.class);
+            constructor.setAccessible(true);
+            ChannelTalkToGateway gateway = constructor.newInstance(
+                    Collections.singletonMap("wecom", adapter), Collections.singletonMap("wecom", config));
+            TalkToDispatcher dispatcher = dispatcher();
+            dispatcher.registerExternalGateway(gateway);
+            client.setTalkToSupport(dispatcher, null, Collections.emptyMap());
 
-        completeTurn(client, first, "cancelled");
-        assertEquals(Collections.singletonList("channel:wecom:a:CANCELLED"), dispatcher.progress);
-        assertEquals("channel:wecom:a", dispatcher.lastReleasedTarget);
-        assertFalse(client.promptOptionsForInboundTalkTo(
-                new TalkToMessage("reviewer", "late", 1)).hasChannelTurnContext());
+            for (String type : Arrays.asList("single", "group")) {
+                String address = "original-" + type;
+                PromptOptions completion = PromptOptions.forTaskNotification();
+                completion.setTaskPublisherChannel(new ChannelDeliveryContext(
+                        "wecom", type, address, "original-user", "User", "bound-group"));
+                assertTrue(client.restoreTaskPublisherChannel("completed", completion).contains("talk_to"));
+                assertEquals("original-user", completion.getAuthPrincipalContext().getPrincipalId());
+                TalkToRequest reply = client.resolveChannelReplyTarget(
+                        new TalkToRequest("回复", "result", 0), completion);
+                assertFalse(dispatcher.deliver(reply, "agent", null, client.getGroupId(), null).contains("发送失败"));
+                assertEquals("巡检正常", completeTurn(client, completion));
+            }
+            assertEquals(Arrays.asList("original-single", "original-group"), sentTo);
 
-        completeTurn(client, second, "end_turn");
-        assertEquals(Arrays.asList("channel:wecom:a:CANCELLED", "channel:wecom:b:COMPLETED"),
-                dispatcher.progress);
+            config.setInboundAllowlistEnabled(true);
+            PromptOptions blocked = PromptOptions.forTaskNotification();
+            blocked.setTaskPublisherChannel(new ChannelDeliveryContext(
+                    "wecom", "group", "original-group", "original-user", "User", "bound-group"));
+            assertEquals("completed", client.restoreTaskPublisherChannel("completed", blocked));
+            assertFalse(blocked.hasChannelTurnContext());
+            assertEquals("巡检正常", completeTurn(client, blocked));
+            assertEquals(Arrays.asList("original-single", "original-group"), sentTo);
+        }
+    }
+
+    @Test
+    public void collaborationSurvivesCancellationWithOrWithoutAnInterveningUser() throws Exception {
+        for (String nextUser : Arrays.asList(null, "original-user", "different-user")) {
+            try (FakeClient client = new FakeClient("cancelled-group")) {
+                CountingDispatcher dispatcher = new CountingDispatcher();
+                client.setTalkToSupport(dispatcher, null, Collections.emptyMap());
+                PromptOptions original = channelOptions("original-user", "original-chat");
+                TalkToTrace request = register(client, original);
+
+                completeTurn(client, original, "cancelled");
+                assertEquals(Collections.singletonList("channel:wecom:original-chat:CANCELLED"), dispatcher.progress);
+                assertEquals("channel:wecom:original-chat", dispatcher.lastReleasedTarget);
+
+                if (nextUser != null) {
+                    PromptOptions intervening = channelOptions(nextUser, "next-chat");
+                    assertEquals("channel:wecom:next-chat", client.resolveChannelReplyTarget(
+                            new TalkToRequest("回复", "new task", 0), intervening).getTarget());
+                    completeTurn(client, intervening, "cancelled");
+                }
+
+                PromptOptions reply = client.promptOptionsForInboundTalkTo(localReply(request, "reviewer-group"));
+                assertTrue(reply.isRestoredChannelContinuation());
+                assertEquals("original-chat", reply.getChannelTurnContext().getConversationAddress());
+                assertEquals("original-user", reply.getAuthPrincipalContext().getPrincipalId());
+                assertEquals("channel:wecom:restored-original-chat", client.resolveChannelReplyTarget(
+                        new TalkToRequest("回复", "old task", 0), reply).getTarget());
+            }
+        }
     }
 
     private static void assertChannelOutputStaysInTheSession(
@@ -75,11 +154,9 @@ public class ChannelInboundDeliveryTest {
         assertEquals("巡检正常", completeTurn(client, direct));
         assertEquals(0, dispatcher.sendCount);
 
-        client.recordPendingChannelReply(new TalkToRequest("reviewer", "inspect", 0),
-                delegated, "已发送");
+        TalkToTrace request = register(client, delegated);
         client.releaseChannelTurn(delegated);
-        TalkToDispatcher.sendInboundMessage(client,
-                new TalkToMessage("reviewer", "inspection complete", 1));
+        TalkToDispatcher.sendInboundMessage(client, localReply(request, "reviewer-group"));
         PromptOptions continuation = client.lastOptions;
         assertTrue(continuation.isRestoredChannelContinuation());
         assertTrue(client.lastPrompt.contains("最终输出不会自动发送到该会话"));
@@ -89,7 +166,7 @@ public class ChannelInboundDeliveryTest {
 
         assertEquals("巡检正常", completeTurn(client, continuation));
         assertEquals(0, dispatcher.sendCount);
-        assertEquals(2, dispatcher.releaseCount);
+        assertEquals(3, dispatcher.releaseCount);
     }
 
     private static String completeTurn(FakeClient client, PromptOptions options) throws Exception {
@@ -230,105 +307,131 @@ public class ChannelInboundDeliveryTest {
     }
 
     @Test
-    public void uniqueTalkToReturnRestoresOriginalChannelReplyContext() {
+    public void realLocalDispatcherQueuesReplyAndRestoresItAfterCancellation() throws Exception {
+        AcpClientRegistry registry = new AcpClientRegistry(new AcpClientRegistry.ClientFactory() {
+            @Override
+            public AcpClient create(String workspace, String group, AcpRobotParam robot) {
+                FakeClient client = new FakeClient(group);
+                client.getRobotParam().setName(robot.getName());
+                return client;
+            }
+
+            @Override
+            public AcpClient create(String workspace, AcpClientIdentity identity, AcpRobotParam robot) {
+                throw new UnsupportedOperationException();
+            }
+        });
+        Map<String, AcpRobotParam> robots = new java.util.HashMap<>();
+        Map<String, String> routes = new java.util.HashMap<>();
+        for (String agent : Arrays.asList("origin", "reviewer")) {
+            AcpRobotParam robot = new AcpRobotParam();
+            robot.setName(agent);
+            robots.put(agent, robot);
+            routes.put("MOLACHAT:owner:" + agent, agent);
+        }
+        CountingDispatcher dispatcher = new CountingDispatcher(robots, registry, routes);
+        try {
+            FakeClient origin = (FakeClient) registry.createSession("origin", ".", robots.get("origin"), null);
+            FakeClient reviewer = (FakeClient) registry.createSession("reviewer", ".", robots.get("reviewer"), null);
+            origin.setTalkToSupport(dispatcher, null, Collections.emptyMap());
+            PromptOptions incoming = channelOptions("original-user", "original-chat");
+            origin.setBusy();
+
+            TalkToRequest request = new TalkToRequest("reviewer", "inspect", 0)
+                    .withDeliveryTracker((trace, responder) -> origin.recordPendingChannelReply(
+                            trace, responder, ChannelDeliveryContext.from(incoming.getChannelTurnContext())));
+            assertTrue(dispatcher.deliver(request, "origin", "owner", "origin", null, null).contains("已成功"));
+            TalkToRequest reply = new TalkToRequest("origin", "done", 0,
+                    reviewer.lastOptions.talkToParentFor("origin"));
+            assertTrue(dispatcher.deliver(reply, "reviewer", "owner", "reviewer", null, null).contains("队列"));
+
+            completeTurn(origin, incoming, "cancelled");
+            TalkToMessage queuedReply = dispatcher.pollInbox("origin");
+            assertNotNull(queuedReply);
+            assertFalse(queuedReply.isBatchable());
+            TalkToDispatcher.sendInboundMessage(origin, queuedReply);
+            assertTrue(origin.lastOptions.isRestoredChannelContinuation());
+            assertEquals("original-chat", origin.lastOptions.getChannelTurnContext().getConversationAddress());
+        } finally {
+            registry.closeAll();
+        }
+    }
+
+    @Test
+    public void exactReplyRestoresOnlyOnceAndUnrelatedMessageCannotConsumeIt() {
         FakeClient client = new FakeClient("bound-group");
-        PromptOptions origin = PromptOptions.forChannelReply(
-                message("reply-token").getTurnContext());
-        client.recordPendingChannelReply(
-                new TalkToRequest("reviewer", "please inspect", 0), origin,
-                "[talkTo 结果]\n已成功将消息发送给 reviewer。");
+        client.setTalkToSupport(new CountingDispatcher(), null, Collections.emptyMap());
+        TalkToTrace request = register(client, channelOptions("sender", "chat"));
 
-        TalkToDispatcher.sendInboundMessage(client,
-                new TalkToMessage("reviewer", "inspection complete", 1));
+        TalkToDispatcher.sendInboundMessage(client, new TalkToMessage("reviewer", "unrelated", 1));
+        assertFalse(client.lastOptions.hasChannelTurnContext());
+        assertTrue(client.lastPrompt.contains("不可用"));
+        assertFalse(client.promptOptionsForInboundTalkTo(localReply(request, "other-group")).hasChannelTurnContext());
 
-        assertNotNull(client.lastOptions);
+        TalkToMessage reply = localReply(request, "reviewer-group");
+        TalkToDispatcher.sendInboundMessage(client, reply);
         assertTrue(client.lastOptions.isRestoredChannelContinuation());
-        assertEquals("channel:wecom:reply-token",
-                client.lastOptions.getChannelTurnContext().getReplyTarget());
         assertTrue(client.lastPrompt.contains("[信道续接]"));
-        assertTrue(client.lastPrompt.contains("原始会话仍绑定为“回复”"));
-        assertTrue(client.lastPrompt.contains("ACP harness 的 <external-channel> 规则"));
-        TalkToRequest resolved = client.resolveChannelReplyTarget(
-                new TalkToRequest("回复", "final", 0), client.lastOptions);
-        assertEquals("channel:wecom:reply-token", resolved.getTarget());
+        assertFalse(client.promptOptionsForInboundTalkTo(reply).hasChannelTurnContext());
+
+        TalkToTrace rejected = TalkToTrace.root();
+        client.recordPendingChannelReply(rejected, "local:reviewer-group", ChannelDeliveryContext.from(
+                channelOptions("sender", "chat").getChannelTurnContext())).run();
+        assertFalse(client.promptOptionsForInboundTalkTo(localReply(rejected, "reviewer-group")).hasChannelTurnContext());
     }
 
     @Test
-    public void unrelatedOrFailedTalkToDoesNotRestoreChannelContext() {
+    public void remoteReplyMustHaveValidatedReturnRoute() {
         FakeClient client = new FakeClient("bound-group");
-        PromptOptions origin = PromptOptions.forChannelReply(
-                message("reply-token").getTurnContext());
-        client.recordPendingChannelReply(
-                new TalkToRequest("reviewer", "please inspect", 0), origin,
-                "[talkTo 结果]\n发送失败：reviewer 不可用。");
-
-        assertFalse(client.promptOptionsForInboundTalkTo(
-                new TalkToMessage("reviewer", "unexpected", 1))
-                .hasChannelTurnContext());
-
-        client.recordPendingChannelReply(
-                new TalkToRequest("reviewer", "please inspect", 0), origin,
-                "[talkTo 结果]\n已成功将消息发送给 reviewer。");
-        assertFalse(client.promptOptionsForInboundTalkTo(
-                new TalkToMessage("other", "not the expected sender", 1))
-                .hasChannelTurnContext());
+        client.setTalkToSupport(new CountingDispatcher(), null, Collections.emptyMap());
+        TalkToTrace request = TalkToTrace.root();
+        client.recordPendingChannelReply(request, "remote:Remote / reviewer", ChannelDeliveryContext.from(
+                channelOptions("sender", "chat").getChannelTurnContext()));
+        RemoteMainMessage unsolicited = new RemoteMainMessage("Remote", "reviewer", "target", "grant",
+                "reply", null, request.next());
+        assertFalse(client.promptOptionsForInboundTalkTo(unsolicited).hasChannelTurnContext());
+        RemoteMainMessage validated = new RemoteMainMessage("Remote", "reviewer", "target", null,
+                "reply", null, request.next());
+        assertEquals("chat", client.promptOptionsForInboundTalkTo(validated)
+                .getChannelTurnContext().getConversationAddress());
     }
 
     @Test
-    public void crossChatterSenderPrefixRestoresOnlyUniqueDisplayNameOrigin() {
+    public void sameResponderCanReplyToTwoDistinctOriginsOutOfOrder() {
         FakeClient client = new FakeClient("bound-group");
-        PromptOptions origin = PromptOptions.forChannelReply(
-                message("reply-token").getTurnContext());
-        client.recordPendingChannelReply(
-                new TalkToRequest("reviewer", "please inspect", 0), origin,
-                "[talkTo 结果]\n已成功将消息发送给 reviewer（跨服务器）。");
+        client.setTalkToSupport(new CountingDispatcher(), null, Collections.emptyMap());
+        TalkToTrace first = register(client, channelOptions("first-user", "first-chat"));
+        TalkToTrace second = register(client, channelOptions("second-user", "second-chat"));
 
-        PromptOptions restored = client.promptOptionsForInboundTalkTo(
-                new TalkToMessage("remote-chatter:reviewer", "done", 1));
-
-        assertTrue(restored.isRestoredChannelContinuation());
-        assertEquals("channel:wecom:reply-token",
-                restored.getChannelTurnContext().getReplyTarget());
+        PromptOptions secondReply = client.promptOptionsForInboundTalkTo(localReply(second, "reviewer-group"));
+        PromptOptions firstReply = client.promptOptionsForInboundTalkTo(localReply(first, "reviewer-group"));
+        assertEquals("second-chat", secondReply.getChannelTurnContext().getConversationAddress());
+        assertEquals("first-chat", firstReply.getChannelTurnContext().getConversationAddress());
     }
 
     @Test
-    public void multipleOriginsForSameResponderFailClosedAsAmbiguous() {
+    public void unavailableChannelBindingDoesNotRestoreChannel() {
         FakeClient client = new FakeClient("bound-group");
-        PromptOptions first = PromptOptions.forChannelReply(
-                message("first-route").getTurnContext());
-        PromptOptions second = PromptOptions.forChannelReply(
-                message("second-route").getTurnContext());
-        TalkToRequest delegation = new TalkToRequest("reviewer", "inspect", 0);
-        String accepted = "[talkTo 结果]\n已成功将消息发送给 reviewer。";
-        client.recordPendingChannelReply(delegation, first, accepted);
-        client.recordPendingChannelReply(delegation, second, accepted);
-
-        PromptOptions restored = client.promptOptionsForInboundTalkTo(
-                new TalkToMessage("reviewer", "which request?", 1));
-
-        assertFalse(restored.hasChannelTurnContext());
+        client.setTalkToSupport(dispatcher(), null, Collections.emptyMap());
+        TalkToTrace request = register(client, channelOptions("sender", "chat"));
+        assertFalse(client.promptOptionsForInboundTalkTo(localReply(request, "reviewer-group")).hasChannelTurnContext());
     }
 
-    @Test
-    public void channelRouteIsSuspendedUntilExpectedReturnTurnCompletes() {
-        FakeClient client = new FakeClient("bound-group");
-        CountingDispatcher dispatcher = new CountingDispatcher();
-        client.setTalkToSupport(dispatcher, null, Collections.emptyMap());
-        PromptOptions origin = PromptOptions.forChannelReply(
-                message("reply-token").getTurnContext());
-        client.recordPendingChannelReply(
-                new TalkToRequest("reviewer", "inspect", 0), origin,
-                "[talkTo 结果]\n已成功将消息发送给 reviewer。");
+    private static TalkToTrace register(FakeClient client, PromptOptions origin) {
+        TalkToTrace trace = TalkToTrace.root();
+        client.recordPendingChannelReply(trace, "local:reviewer-group",
+                ChannelDeliveryContext.from(origin.getChannelTurnContext()));
+        return trace;
+    }
 
-        client.releaseChannelTurn(origin);
-        assertEquals(0, dispatcher.releaseCount);
+    private static TalkToMessage localReply(TalkToTrace request, String group) {
+        return new TalkToMessage("reviewer", "inspection complete", 1, Collections.emptyList(),
+                null, request.next(), group, true);
+    }
 
-        PromptOptions restored = client.promptOptionsForInboundTalkTo(
-                new TalkToMessage("reviewer", "done", 1));
-        client.releaseChannelTurn(restored);
-
-        assertEquals(1, dispatcher.releaseCount);
-        assertEquals("channel:wecom:reply-token", dispatcher.lastReleasedTarget);
+    private static PromptOptions channelOptions(String sender, String chat) {
+        return PromptOptions.forChannelReply(ChannelTurnContext.owned("wecom", "channel:wecom:" + chat,
+                "group", chat, sender, sender, "bound-group"));
     }
 
     private static ChannelTalkToMessage message(String route) {
@@ -356,6 +459,8 @@ public class ChannelInboundDeliveryTest {
             robot.setName("same-robot");
             return robot;
         }
+
+        @Override public void start() { setReady(); }
 
         private void setReady() { state.set(State.READY); }
         private void setBusy() { state.set(State.BUSY); }
@@ -408,8 +513,12 @@ public class ChannelInboundDeliveryTest {
         private final List<String> progress = new java.util.ArrayList<>();
 
         private CountingDispatcher() {
-            super(Collections.emptyMap(), AcpClientRegistry.getInstance(),
-                    Collections.emptyMap());
+            this(Collections.emptyMap(), AcpClientRegistry.getInstance(), Collections.emptyMap());
+        }
+
+        private CountingDispatcher(Map<String, AcpRobotParam> robots, AcpClientRegistry registry,
+                                   Map<String, String> routes) {
+            super(robots, registry, routes);
         }
 
         @Override
@@ -417,6 +526,13 @@ public class ChannelInboundDeliveryTest {
                               String senderGroupId, List<ContactRef> contacts) {
             sendCount++;
             return "已发送";
+        }
+
+        @Override
+        public ChannelTurnContext restoreChannelTurn(ChannelDeliveryContext context, String owner) {
+            return ChannelTurnContext.owned(context.getChannelId(),
+                    "channel:wecom:restored-" + context.getConversationAddress(), context.getChatType(),
+                    context.getConversationAddress(), context.getSenderId(), context.getSenderDisplayName(), owner);
         }
 
         @Override

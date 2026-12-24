@@ -58,13 +58,44 @@ public class MemorySessionRefsTest {
         update.setTitle("renamed");
         apply(update, "session-B"); apply(update, source);
         assertEquals(Arrays.asList(source, "session-B"), store.readSessionRefs(entry()));
+        assertEquals("project_first.md",oldPath.getFileName().toString());
         assertFalse(Files.exists(oldPath));
+        assertEquals("project_renamed.md",Paths.get(entry().getFile()).getFileName().toString());
         assertTrue(text(entry()).contains("session_ref: ["));
         String index = new String(Files.readAllBytes(Paths.get(store.getIndexPath(workspace))), StandardCharsets.UTF_8);
         assertFalse(index.contains("sessionRefs") || index.contains("session_ref"));
         store.reconcileSyncedDetails(workspace, Collections.singleton(Paths.get(entry().getFile()).getFileName().toString()));
         apply(update, "session-C");
         assertEquals(Arrays.asList(source, "session-B", "session-C"), store.readSessionRefs(entry()));
+    }
+
+    @Test public void sameNormalizedNameUsesAsciiSuffixWithoutOverwriting() throws Exception {
+        MemoryAction feedback = add("Codex 测试");
+        feedback.setType("feedback");
+        store.applyActions(workspace, Arrays.asList(add("Codex 测试"), add("Codex-测试"),
+                add("Codex 测试"), feedback), new MemoryIndex(), 50, "session");
+        java.util.List<MemoryEntry> entries = store.loadIndex(workspace).getMemories();
+        assertEquals(4, entries.size());
+        String[] expected = {"project_codex_测试.md","project_codex_测试[1].md",
+                "project_codex_测试[2].md","feedback_codex_测试.md"};
+        for (int i=0;i<expected.length;i++) {
+            MemoryEntry e = entries.get(i);
+            assertEquals(expected[i],Paths.get(e.getFile()).getFileName().toString());
+            assertTrue(text(e).contains("id: " + e.getId()));
+            assertEquals(Collections.singletonList("session"),store.readSessionRefs(e));
+        }
+    }
+
+    @Test public void missingIndexedDetailStillReservesItsName() throws Exception {
+        apply(add("同名"),"A");
+        Path original = Paths.get(entry().getFile());
+        Files.delete(original);
+        apply(add("同名"),"B");
+        List<MemoryEntry> rows = store.loadIndex(workspace).getMemories();
+        assertEquals(2,rows.size());
+        assertEquals(original.toString(),rows.get(0).getFile());
+        assertFalse(Files.exists(original));
+        assertEquals("project_同名[1].md",Paths.get(rows.get(1).getFile()).getFileName().toString());
     }
 
     @Test public void noOperationDoesNotRecordSessionAndMissingSourceIsAllowed() throws Exception {

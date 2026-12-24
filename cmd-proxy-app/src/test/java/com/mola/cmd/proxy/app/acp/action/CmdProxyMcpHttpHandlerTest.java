@@ -156,6 +156,8 @@ public class CmdProxyMcpHttpHandlerTest {
         assertTrue(talkTo.get("description").getAsString().contains("路由层已经接收"));
         assertTrue(talkToProperties.getAsJsonObject("target").has("description"));
         assertTrue(talkToProperties.getAsJsonObject("content").has("description"));
+        assertTrue(talkToProperties.has("environment"));
+        assertEquals(2, talkTo.getAsJsonObject("inputSchema").getAsJsonArray("required").size());
         assertFalse(talkToProperties.has("_depth"));
         JsonObject newSessionSchema = findTool(tools, "new_session").getAsJsonObject("inputSchema");
         assertEquals(1, newSessionSchema.getAsJsonObject("properties").size());

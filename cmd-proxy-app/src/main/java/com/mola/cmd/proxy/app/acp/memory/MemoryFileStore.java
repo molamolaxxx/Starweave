@@ -15,6 +15,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
@@ -71,6 +72,9 @@ public class MemoryFileStore {
             "\\A---\\r?\\n.*?\\r?\\n---\\r?\\n(?:\\r?\\n)?", Pattern.DOTALL);
 
     private final String baseDir;
+    private final boolean writable;
+    private final ThreadLocal<MemoryBatch> batch = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> indexChanged = new ThreadLocal<>();
     /** scope=robot 时非 null，用于在 workspacePath 下追加 robot 子目录 */
     private final String robotName;
 
@@ -79,6 +83,11 @@ public class MemoryFileStore {
     }
 
     public MemoryFileStore(String baseDir, String robotName) {
+        this(baseDir, robotName, true);
+    }
+
+    MemoryFileStore(String baseDir, String robotName, boolean writable) {
+        this.writable = writable;
         this.baseDir = baseDir;
         this.robotName = robotName;
     }
@@ -92,8 +101,10 @@ public class MemoryFileStore {
         ReentrantLock lock = MemoryScopeLockRegistry.lockForStoragePath(getProjectDir(workspacePath));
         lock.lock();
         try {
-            recoverUpdate(workspacePath);
-            return readIndex(workspacePath);
+            recoverPending(workspacePath);
+            MemoryIndex index = readIndex(workspacePath);
+            if (writable && batch.get() == null) migrateExtractedNames(workspacePath, index);
+            return index;
         } catch (IOException e) {
             throw new IllegalStateException("无法恢复未完成的记忆更新", e);
         } finally {
@@ -101,17 +112,164 @@ public class MemoryFileStore {
         }
     }
 
-    private MemoryIndex readIndex(String workspacePath) {
-        Path indexPath = getIndexFilePath(workspacePath);
-        if (!Files.exists(indexPath)) {
-            return new MemoryIndex();
+    private void recoverPending(String workspace) throws IOException {
+        Path root = getProjectDir(workspace);
+        MemoryBatch pending = new MemoryBatch(root);
+        if (!writable && (pending.pending() || Files.exists(root.resolve(UPDATE_JOURNAL))))
+            throw new IOException("Pending memory recovery requires write access");
+        recoverUpdate(workspace);
+        if (batch.get() == null && pending.pending()) {
+            pending.recover();
+            checkpoint(getIndexFilePath(workspace));
         }
+    }
+
+    <T> T transaction(String workspace, java.util.function.Supplier<T> operation) {
+        Path root = getProjectDir(workspace);
+        ReentrantLock lock = MemoryScopeLockRegistry.lockForStoragePath(root);
+        lock.lock();
         try {
-            String content = new String(Files.readAllBytes(indexPath), StandardCharsets.UTF_8);
-            return PRETTY_GSON.fromJson(content, MemoryIndex.class);
-        } catch (Exception e) {
-            logger.error("加载记忆索引失败: {}", indexPath, e);
+            if (!writable) throw new IllegalStateException("Read-only memory");
+            if (batch.get() != null) return operation.get();
+            recoverPending(workspace);
+            readIndex(workspace);
+            MemoryBatch pending = new MemoryBatch(root);
+            pending.remember(getIndexFilePath(workspace));
+            batch.set(pending);
+            try {
+                T result = operation.get();
+                pending.commit();
+                checkpoint(getIndexFilePath(workspace));
+                if (Boolean.TRUE.equals(indexChanged.get())) enqueueVectorUpdate(getIndexFilePath(workspace));
+                return result;
+            } finally {
+                batch.remove();
+                indexChanged.remove();
+                recoverPending(workspace);
+            }
+        } catch (IOException failure) {
+            throw new IllegalStateException("Memory transaction failed", failure);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void remember(Path path) throws IOException {
+        if (batch.get() != null) batch.get().remember(path);
+    }
+
+    private void checkpoint(Path index) {
+        if (batch.get() != null && new MemoryBatch(index.getParent()).pending()) return;
+        try { MemoryMigration.checkpoint(index); }
+        catch (IOException failure) { logger.warn("记忆索引已提交，创建恢复副本失败", failure); }
+    }
+
+    private MemoryIndex readIndex(String workspacePath) {
+        return readIndexFile(getIndexFilePath(workspacePath));
+    }
+
+    static MemoryIndex readIndexForVectors(Path path) throws IOException {
+        Path root = path.getParent();
+        ReentrantLock lock = MemoryScopeLockRegistry.lockForStoragePath(root);
+        lock.lock();
+        try {
+            if (new MemoryBatch(root).pending() || Files.exists(root.resolve(UPDATE_JOURNAL))) {
+                throw new IOException("Memory index recovery is pending");
+            }
+            return new MemoryFileStore(root.toString(), null, false).readIndexFile(path);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public static void enqueueVectorUpdate(Path indexPath) {
+        MemoryVectors.indexCommitted(indexPath);
+    }
+
+    public static Map<String, Object> refreshVectorIndexes(Collection<Path> indexes) {
+        return MemoryVectors.refresh(indexes);
+    }
+
+    public static Map<String, Object> vectorRefreshProgress() {
+        return MemoryVectors.refreshProgress();
+    }
+
+    private void indexWritten(Path indexPath) {
+        if (batch.get() == null) enqueueVectorUpdate(indexPath);
+        else indexChanged.set(true);
+    }
+
+    private static boolean vectorInputsChanged(MemoryIndex before, MemoryIndex after) {
+        List<MemoryEntry> old = before.getMemories(), next = after.getMemories();
+        if (old.size() != next.size()) return true;
+        for (int i = 0; i < old.size(); i++) {
+            if (vectorInputChanged(old.get(i), next.get(i))) return true;
+        }
+        return false;
+    }
+
+    private static boolean vectorInputChanged(MemoryEntry before, MemoryEntry after) {
+        if (before.isPinned() || after.isPinned()) return before.isPinned() != after.isPinned();
+        return !Objects.equals(before.getId(), after.getId()) || !Objects.equals(before.getTitle(), after.getTitle())
+                || !Objects.equals(before.getTags(), after.getTags())
+                || !Objects.equals(before.getSummary(), after.getSummary());
+    }
+
+    private MemoryIndex readIndexFile(Path path) {
+        if (Files.notExists(path) && Files.notExists(path.resolveSibling("backups").resolve("current.sha256")))
             return new MemoryIndex();
+        try {
+            byte[] bytes = Files.exists(path) ? Files.readAllBytes(path) : new byte[0];
+            com.google.gson.JsonObject json;
+            try {
+                json = com.google.gson.JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject();
+            } catch (com.google.gson.JsonParseException | IllegalStateException corrupt) {
+                byte[] verified = MemoryMigration.verifiedBackup(path);
+                json = com.google.gson.JsonParser.parseString(new String(verified, StandardCharsets.UTF_8)).getAsJsonObject();
+                if (writable) {
+                    writeAtomically(path.resolveSibling("backups").resolve("corrupt-" + UUID.randomUUID() + ".json"), bytes);
+                    writeAtomically(path, verified);
+                }
+                bytes = verified;
+            }
+            int version = json.has("version") ? json.get("version").getAsInt() : 1;
+            if (version < 1 || version > 2 || !json.has("memories") || !json.get("memories").isJsonArray())
+                throw new IOException("Unsupported or incomplete memory index");
+            MemoryIndex index = PRETTY_GSON.fromJson(json, MemoryIndex.class);
+            Set<String> ids = new HashSet<>();
+            for (MemoryEntry entry : index.getMemories()) {
+                if (entry == null || entry.getId() == null || entry.getId().trim().isEmpty() || !ids.add(entry.getId()))
+                    throw new IOException("Missing or duplicate memory identity");
+                entry.initializePolicy();
+            }
+            boolean legacyTiers = false;
+            for (com.google.gson.JsonElement item : json.getAsJsonArray("memories"))
+                legacyTiers |= item.getAsJsonObject().remove("status") != null;
+            if ((version == 1 || legacyTiers) && writable) {
+                if (version == 1 && Files.exists(path.resolveSibling("backups").resolve("current.sha256")))
+                    throw new IOException("V1 index replaced an existing V2 scope; check for legacy writers");
+                Path backup = path.resolveSibling("backups").resolve("v" + version + "-" + ResourceFiles.hash(bytes) + ".json");
+                if (!Files.exists(backup)) writeAtomically(backup, bytes);
+                if (!Arrays.equals(bytes, Files.readAllBytes(backup))) throw new IOException("Invalid migration backup");
+                // Keep unknown legacy fields in the migration output.
+                json.addProperty("version", 2);
+                int i = 0;
+                for (MemoryEntry entry : index.getMemories()) {
+                    com.google.gson.JsonObject row = json.getAsJsonArray("memories").get(i++).getAsJsonObject();
+                    INDEX_GSON.toJsonTree(entry).getAsJsonObject().entrySet().forEach(field -> {
+                        if (!row.has(field.getKey())) row.add(field.getKey(), field.getValue());
+                    });
+                }
+                if (Files.notExists(path.resolveSibling("ARCHIVE_INDEX.json")))
+                    MemoryMigration.inventory(path.getParent(), json.getAsJsonArray("memories"));
+                MemoryMigration.invalidate(path);
+                writeAtomically(path, INDEX_GSON.toJson(json).getBytes(StandardCharsets.UTF_8));
+                checkpoint(path);
+            }
+            index.setVersion(2);
+            return index;
+        } catch (Exception e) {
+            throw new IllegalStateException("记忆索引异常，停止覆盖: " + path, e);
         }
     }
 
@@ -123,10 +281,21 @@ public class MemoryFileStore {
         ReentrantLock lock = MemoryScopeLockRegistry.lockForStoragePath(getProjectDir(workspacePath));
         lock.lock();
         try {
-            recoverUpdate(workspacePath);
+            if (!writable) throw new IOException("Read-only memory");
+            recoverPending(workspacePath);
+            boolean enqueue = !index.getMemories().isEmpty();
+            if (Files.exists(indexPath)) {
+                enqueue = vectorInputsChanged(readIndex(workspacePath), index);
+                if (batch.get() == null) writeAtomically(indexPath.resolveSibling("backups").resolve("previous.json"),
+                        Files.readAllBytes(indexPath));
+            }
+            index.setVersion(2);
             Files.createDirectories(indexPath.getParent());
             index.setLastUpdated(ZonedDateTime.now().format(ISO_FORMATTER));
+            MemoryMigration.invalidate(indexPath);
             writeAtomically(indexPath, INDEX_GSON.toJson(index).getBytes(StandardCharsets.UTF_8));
+            checkpoint(indexPath);
+            if (enqueue) indexWritten(indexPath);
             logger.info("记忆索引已保存: {}, 记忆数={}", indexPath, index.getMemories().size());
         } catch (IOException e) {
             throw new IllegalStateException("保存记忆索引失败: " + indexPath, e);
@@ -141,15 +310,18 @@ public class MemoryFileStore {
      * 写入/更新明细文件（Markdown + Frontmatter 格式）。
      */
     public void writeDetail(String workspacePath, MemoryEntry entry) {
-        Path memoriesDir = getProjectDir(workspacePath).resolve(MEMORIES_DIR);
+        Path root = getProjectDir(workspacePath).toAbsolutePath().normalize();
+        Path memoriesDir = root.resolve(MEMORIES_DIR);
+        ReentrantLock lock = MemoryScopeLockRegistry.lockForStoragePath(root);
+        lock.lock();
         try {
+            if (!writable) throw new IOException("Read-only memory");
             Files.createDirectories(memoriesDir);
             if (entry.getTags() == null) entry.setTags(new ArrayList<>());
             if (entry.getRelatedSkills() == null) {
                 entry.setRelatedSkills(new ArrayList<>());
             }
-            String fileName = buildFileName(entry.getType(), entry.getTitle());
-            Path filePath = memoriesDir.resolve(fileName);
+            Path filePath = detailPath(memoriesDir, entry, Collections.emptySet());
 
             StringBuilder sb = new StringBuilder();
             sb.append("---\n");
@@ -177,7 +349,7 @@ public class MemoryFileStore {
             sb.append("\n");
 
             if (entry.getFile() != null
-                    && !Paths.get(entry.getFile()).toAbsolutePath().normalize().equals(filePath.toAbsolutePath().normalize())) {
+                    && !Paths.get(entry.getFile()).toAbsolutePath().normalize().equals(filePath)) {
                 throw new IOException("Memory path changes must use updateMemory: " + entry.getId());
             }
             if (Files.exists(filePath)) {
@@ -187,11 +359,14 @@ public class MemoryFileStore {
                     throw new IOException("Memory file already belongs to another record: " + filePath);
                 }
             }
+            remember(filePath);
             writeAtomically(filePath, sb.toString().getBytes(StandardCharsets.UTF_8));
             entry.setFile(filePath.toAbsolutePath().toString());
             logger.info("记忆明细已写入: {}", filePath);
         } catch (IOException e) {
             throw new IllegalStateException("写入记忆明细失败: " + entry.getId(), e);
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -210,14 +385,16 @@ public class MemoryFileStore {
             next.setDetail(readDetailBody(original));
             next.setSessionRefs(readSessionRefs(original));
             update.accept(next);
+            next.setRevision(original.getRevision() + 1);
             if (!Objects.equals(original.getId(), next.getId())) throw new IOException("Memory identity cannot change");
             Path root = getProjectDir(workspace).toAbsolutePath().normalize();
             Path oldFile = Paths.get(original.getFile()).toAbsolutePath().normalize();
-            Path newFile = root.resolve(MEMORIES_DIR).resolve(buildFileName(next.getType(), next.getTitle()));
+            Path newFile = detailPath(root.resolve(MEMORIES_DIR), next, indexedPaths(index));
             if (!oldFile.getParent().equals(root.resolve(MEMORIES_DIR))) throw new IOException("Memory detail is outside its scope");
             boolean renamed = !oldFile.equals(newFile);
             if (renamed && Files.exists(newFile)) throw new IOException("Memory target already exists: " + newFile);
             Path backup = root.resolve(ARCHIVE_DIR).resolve(UUID.randomUUID() + "-" + oldFile.getFileName());
+            remember(oldFile);
             byte[] previousDetail = Files.readAllBytes(oldFile);
             next.setFile(newFile.toString());
             MemoryIndex after = INDEX_GSON.fromJson(INDEX_GSON.toJson(index), MemoryIndex.class);
@@ -232,11 +409,13 @@ public class MemoryFileStore {
             java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
             journal.store(bytes, "Pending memory update");
             // Back up first. Until the journal exists, no active detail or index is changed.
+            remember(backup);
             writeAtomically(backup, previousDetail);
             writeAtomically(root.resolve(UPDATE_JOURNAL), bytes.toByteArray());
             try {
                 writeDetail(workspace, next);
                 if (renamed) Files.delete(oldFile);
+                MemoryMigration.invalidate(getIndexFilePath(workspace));
                 writeAtomically(getIndexFilePath(workspace), afterBytes);
             } catch (IOException | RuntimeException failure) {
                 // An atomic replacement can succeed even if subsequent temporary-file cleanup fails.
@@ -246,11 +425,13 @@ public class MemoryFileStore {
                 if (!committed) throw failure;
                 logger.warn("记忆索引已提交，文件清理失败: " + original.getId(), failure);
             }
+            checkpoint(getIndexFilePath(workspace));
             index.getMemories().set(position, next);
             index.setLastUpdated(after.getLastUpdated());
             // Failure to remove a committed journal is safe: the next load finishes cleanup.
             try { recoverUpdate(workspace); }
             catch (IOException cleanup) { logger.warn("记忆更新已提交，恢复记录清理待重试: " + original.getId(), cleanup); }
+            if (vectorInputChanged(original, next)) indexWritten(getIndexFilePath(workspace));
         } catch (IOException e) {
             throw new IllegalStateException("记忆更新失败: " + original.getId(), e);
         } finally {
@@ -317,9 +498,18 @@ public class MemoryFileStore {
 
     /** 来源只保存在明细 session_ref 中；更新、合并前须恢复。 */
     public List<String> readSessionRefs(MemoryEntry entry) throws IOException {
-        String content = new String(Files.readAllBytes(Paths.get(entry.getFile())), StandardCharsets.UTF_8);
         List<String> sources = sessionRefs(entry);
-        for (String source : parseSessionRefs(content)) addSessionRef(sources, source);
+        // Building the reverse index needs only the header, not every Markdown body.
+        try (java.io.BufferedReader input = Files.newBufferedReader(Paths.get(entry.getFile()), StandardCharsets.UTF_8)) {
+            if (!"---".equals(input.readLine())) return sources;
+            StringBuilder header = new StringBuilder("---\n");
+            String line;
+            while ((line = input.readLine()) != null) {
+                header.append(line).append('\n');
+                if ("---".equals(line)) break;
+            }
+            for (String source : parseSessionRefs(header.toString())) addSessionRef(sources, source);
+        }
         return sources;
     }
 
@@ -395,12 +585,12 @@ public class MemoryFileStore {
      * @return true 如果成功删除
      */
     public boolean deleteMemory(String workspacePath, String memoryId) {
-        MemoryIndex index = loadIndex(workspacePath);
-        boolean removed = removeAndArchive(workspacePath, index, memoryId);
-        if (removed) {
-            saveIndex(workspacePath, index);
-        }
-        return removed;
+        return transaction(workspacePath, () -> {
+            MemoryIndex index = loadIndex(workspacePath);
+            boolean removed = removeAndArchive(workspacePath, index, memoryId);
+            if (removed) saveIndex(workspacePath, index);
+            return removed;
+        });
     }
 
     /**
@@ -504,7 +694,10 @@ public class MemoryFileStore {
         ReentrantLock lock = MemoryScopeLockRegistry.lockForStoragePath(getProjectDir(workspacePath));
         lock.lock();
         try {
-            applyActionsLocked(workspacePath, actions, existingIndex, maxEntries, sourceSessionId);
+            transaction(workspacePath, () -> {
+                applyActionsLocked(workspacePath, actions, existingIndex, maxEntries, sourceSessionId);
+                return null;
+            });
         } finally {
             lock.unlock();
         }
@@ -521,12 +714,12 @@ public class MemoryFileStore {
             }
             switch (action.getAction()) {
                 case ADD:
-                    if (existingIndex.getMemories().size() >= maxEntries) {
-                        archiveOldest(workspacePath, existingIndex);
-                    }
                     MemoryEntry newEntry = new MemoryEntry();
-                    newEntry.setId("memory_" + UUID.randomUUID().toString().substring(0, 8));
+                    newEntry.setId("memory_" + UUID.randomUUID().toString());
                     newEntry.setType(action.getType());
+                    newEntry.setSourceType("EXTRACTED");
+                    newEntry.initializePolicy();
+                    if (action.isPin()) newEntry.setRetention("PINNED");
                     newEntry.setTitle(action.getTitle());
                     newEntry.setSummary(action.getSummary());
                     newEntry.setDetail(action.getDetail());
@@ -537,7 +730,7 @@ public class MemoryFileStore {
                     addSessionRef(newEntry.getSessionRefs(), sourceSessionId);
                     newEntry.setCreatedAt(now);
                     newEntry.setUpdatedAt(now);
-                    writeDetail(workspacePath, newEntry);
+                    writeNewDetail(workspacePath, existingIndex, newEntry);
                     existingIndex.getMemories().add(newEntry);
                     changed = true;
                     logger.info("[记忆 ADD] id={}, type={}, title=\"{}\", summary=\"{}\"",
@@ -547,9 +740,11 @@ public class MemoryFileStore {
                 case UPDATE:
                     for (MemoryEntry entry : existingIndex.getMemories()) {
                         if (entry.getId().equals(action.getId())) {
+                            if (entry.isPinned()) break;
                             String oldTitle = entry.getTitle();
                             String oldSummary = entry.getSummary();
                             updateMemory(workspacePath, existingIndex, entry, next -> {
+                                if (action.isPin()) next.setRetention("PINNED");
                                 if (action.getType() != null) next.setType(action.getType());
                                 if (action.getTitle() != null) next.setTitle(action.getTitle());
                                 if (action.getSummary() != null) next.setSummary(action.getSummary());
@@ -574,6 +769,7 @@ public class MemoryFileStore {
                     MemoryEntry toDelete = existingIndex.getMemories().stream()
                             .filter(e -> e.getId().equals(action.getId()))
                             .findFirst().orElse(null);
+                    if (toDelete != null && toDelete.isPinned()) break;
                     if (toDelete != null) {
                         logger.info("[记忆 DELETE] id={}, type={}, title=\"{}\", summary=\"{}\"",
                                 toDelete.getId(), toDelete.getType(), toDelete.getTitle(), toDelete.getSummary());
@@ -584,29 +780,22 @@ public class MemoryFileStore {
         }
 
         if (changed) {
+            enforceCapacity(workspacePath, existingIndex, maxEntries);
             saveIndex(workspacePath, existingIndex);
         }
     }
 
-    /**
-     * 归档最不活跃的记忆（按复合分数升序，归档分数最低的一条）。
-     * 分数 = recency(lastAccessedAt 或 updatedAt) + 0.3 * log(1 + accessCount)
-     */
-    private void archiveOldest(String workspacePath, MemoryIndex index) {
-        if (index.getMemories().isEmpty()) return;
-        MemoryEntry lowest = index.getMemories().stream()
-                .min(Comparator.comparingDouble(this::calcActivityScore))
-                .orElse(null);
-        if (lowest != null) {
-            logger.info("容量超限，归档最不活跃记忆: {} - {} (score={})",
-                    lowest.getId(), lowest.getTitle(), calcActivityScore(lowest));
-            removeAndArchive(workspacePath, index, lowest.getId());
-        }
+    /** Retain pinned rules even if their count alone exceeds the configured capacity. */
+    private void enforceCapacity(String workspace, MemoryIndex index, int limit) {
+        int excess = index.getMemories().size() - Math.max(1, limit);
+        if (excess <= 0) return;
+        List<MemoryEntry> victims = index.getMemories().stream()
+                .filter(e -> !e.isPinned())
+                .sorted(Comparator.comparingDouble(e -> e.getImportance() / 50.0 + calcActivityScore(e)))
+                .limit(excess).collect(Collectors.toList());
+        for (MemoryEntry victim : victims) removeAndArchive(workspace, index, victim.getId());
     }
 
-    /**
-     * 计算记忆的活跃度分数。越高越活跃，越不容易被淘汰。
-     */
     private double calcActivityScore(MemoryEntry entry) {
         String timeStr = entry.getLastAccessedAt() != null
                 ? entry.getLastAccessedAt()
@@ -616,10 +805,10 @@ public class MemoryFileStore {
             try {
                 long hours = Duration.between(
                         ZonedDateTime.parse(timeStr), ZonedDateTime.now()).toHours();
-                recency = Math.exp(-0.01 * hours); // 指数衰减，约3天半衰期
+                recency = Math.exp(-0.001 * Math.max(0, hours)); // 约 29 天半衰期
             } catch (Exception ignored) {}
         }
-        return recency + 0.3 * Math.log1p(entry.getAccessCount());
+        return recency + 0.15 * Math.log1p(Math.min(20, entry.getAccessCount()));
     }
 
     /**
@@ -658,35 +847,17 @@ public class MemoryFileStore {
             if (Files.exists(source)) {
                 Path archiveDir = getProjectDir(workspacePath).resolve(ARCHIVE_DIR);
                 Files.createDirectories(archiveDir);
-                Files.move(source, archiveDir.resolve(source.getFileName()));
+                if (!source.toAbsolutePath().normalize().getParent().equals(
+                        getProjectDir(workspacePath).resolve(MEMORIES_DIR).toAbsolutePath().normalize()))
+                    throw new IOException("Out-of-scope memory detail");
+                remember(source);
+                Path target = archiveDir.resolve(UUID.randomUUID() + "-" + source.getFileName());
+                remember(target);
+                Files.move(source, target);
             }
         } catch (IOException e) {
-            logger.error("归档记忆文件失败: {}", entry.getFile(), e);
+            throw new IllegalStateException("归档记忆文件失败: " + entry.getFile(), e);
         }
-    }
-
-    /**
-     * 清理过期的 project 类型记忆。
-     *
-     * @param expireDays 过期天数
-     * @return 清理的记忆数量
-     */
-    public int cleanExpiredMemories(String workspacePath, int expireDays) {
-        MemoryIndex index = loadIndex(workspacePath);
-        String cutoff = ZonedDateTime.now().minusDays(expireDays).format(ISO_FORMATTER);
-        List<String> toDelete = index.getMemories().stream()
-                .filter(e -> "project".equals(e.getType()))
-                .filter(e -> e.getUpdatedAt() != null && e.getUpdatedAt().compareTo(cutoff) < 0)
-                .map(MemoryEntry::getId)
-                .collect(Collectors.toList());
-
-        for (String id : toDelete) {
-            deleteMemory(workspacePath, id);
-        }
-        if (!toDelete.isEmpty()) {
-            logger.info("清理过期记忆 {} 条, workspacePath={}", toDelete.size(), workspacePath);
-        }
-        return toDelete.size();
     }
 
     // ==================== Dream 状态操作 ====================
@@ -715,7 +886,7 @@ public class MemoryFileStore {
         Path path = getProjectDir(workspacePath).resolve(DREAM_STATE_FILE);
         try {
             Files.createDirectories(path.getParent());
-            Files.write(path, PRETTY_GSON.toJson(state).getBytes(StandardCharsets.UTF_8));
+            writeAtomically(path, PRETTY_GSON.toJson(state).getBytes(StandardCharsets.UTF_8));
         } catch (IOException e) {
             logger.error("保存整理状态失败: {}", path, e);
         }
@@ -777,13 +948,18 @@ public class MemoryFileStore {
         int archived = 0;
         try {
             Path archiveDir = getProjectDir(workspacePath).resolve(ARCHIVE_DIR);
-            for (Path file : Files.list(memoriesDir).collect(Collectors.toList())) {
-                if (!Files.isRegularFile(file)) continue;
-                if (!indexedPaths.contains(file.toAbsolutePath().toString())) {
-                    Files.createDirectories(archiveDir);
-                    Files.move(file, archiveDir.resolve(file.getFileName()));
-                    archived++;
-                    logger.info("归档孤立明细文件: {}", file.getFileName());
+            try (java.util.stream.Stream<Path> files = Files.list(memoriesDir)) {
+                for (Path file : files.collect(Collectors.toList())) {
+                    if (!Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                            || !file.toString().endsWith(".md")
+                            || indexedPaths.contains(file.toAbsolutePath().toString())) continue;
+                    try {
+                        Files.createDirectories(archiveDir);
+                        Files.move(file, archiveDir.resolve(UUID.randomUUID() + "-" + file.getFileName()));
+                        archived++;
+                    } catch (IOException failure) {
+                        logger.warn("归档孤立明细失败 {}", file, failure);
+                    }
                 }
             }
         } catch (IOException e) {
@@ -890,7 +1066,7 @@ public class MemoryFileStore {
         }
         if (!fileNames.isEmpty()) {
             index.setLastUpdated(ZonedDateTime.now().format(ISO_FORMATTER));
-            com.mola.starweave.sdk.sync.ResourceFiles.write(getIndexFilePath(workspace), INDEX_GSON.toJson(index).getBytes(StandardCharsets.UTF_8));
+            saveIndex(workspace, index);
         }
     }
 
@@ -906,13 +1082,108 @@ public class MemoryFileStore {
         return dir;
     }
 
+    // Called inside the scope transaction. A missing file may still belong to another ID.
+    void writeNewDetail(String workspace, MemoryIndex index, MemoryEntry entry) {
+        Path directory = getProjectDir(workspace).toAbsolutePath().normalize().resolve(MEMORIES_DIR);
+        try {
+            entry.setFile(detailPath(directory, entry, indexedPaths(index)).toString());
+        } catch (IOException e) {
+            throw new IllegalStateException("无法分配记忆文件名", e);
+        }
+        writeDetail(workspace, entry);
+    }
+
+    private static Set<Path> indexedPaths(MemoryIndex index) {
+        Set<Path> reserved = new HashSet<>();
+        for (MemoryEntry entry : index.getMemories()) {
+            if (entry.getFile() != null) reserved.add(Paths.get(entry.getFile()).toAbsolutePath().normalize());
+        }
+        return reserved;
+    }
+
+    /** Preserve a previously assigned suffix even if a lower number becomes available. */
+    private Path detailPath(Path directory, MemoryEntry entry, Set<Path> reserved) throws IOException {
+        String name = detailName(entry);
+        String stem = name.substring(0, name.length() - 3);
+        if (entry.getFile() != null) {
+            Path current = Paths.get(entry.getFile()).toAbsolutePath().normalize();
+            if (directory.equals(current.getParent()) && current.getFileName().toString()
+                    .matches(Pattern.quote(stem) + "(?:\\[[1-9][0-9]*\\])?[.]md")) {
+                if (Files.isSymbolicLink(current)) throw new IOException("Invalid memory link: " + current);
+                return current;
+            }
+        }
+        for (int n = 0; ; n++) {
+            Path candidate = directory.resolve(n == 0 ? name : stem + "[" + n + "].md");
+            if (reserved.contains(candidate) || Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) continue;
+            if (Files.notExists(candidate, LinkOption.NOFOLLOW_LINKS)) return candidate;
+            throw new IOException("Cannot determine memory file ownership: " + candidate);
+        }
+    }
+
+    /** Only migrate generated ID paths. Keep the detail bytes and all index metadata intact. */
+    private void migrateExtractedNames(String workspace, MemoryIndex index) throws IOException {
+        Path path = getIndexFilePath(workspace).toAbsolutePath().normalize();
+        Path directory = path.getParent().resolve(MEMORIES_DIR);
+        if (Files.isSymbolicLink(directory)) return;
+        Map<Path, Path> moves = new LinkedHashMap<>();
+        // The normal path following the one-time migration should require no filesystem scans.
+        if (index.getMemories().stream().noneMatch(e -> "EXTRACTED".equals(e.getSourceType())
+                && e.getFile() != null && e.getFile().endsWith(e.getId() + ".md"))) return;
+        Set<Path> reserved = indexedPaths(index);
+        for (MemoryEntry entry : index.getMemories()) {
+            if (!"EXTRACTED".equals(entry.getSourceType()) || entry.getFile() == null
+                    || !entry.getId().matches("memory_[a-zA-Z0-9_-]+")
+                    || entry.getTitle() == null || entry.getTitle().trim().isEmpty()
+                    || entry.getType() == null || !entry.getType().matches("[a-zA-Z_]+")) continue;
+            Path old = directory.resolve(entry.getId() + ".md");
+            if (!old.equals(Paths.get(entry.getFile()).toAbsolutePath().normalize())
+                    || !Files.isRegularFile(old, LinkOption.NOFOLLOW_LINKS)) continue;
+            try (java.io.BufferedReader reader = Files.newBufferedReader(old, StandardCharsets.UTF_8)) {
+                if (!"---".equals(reader.readLine()) || !("id: " + entry.getId()).equals(reader.readLine())) continue;
+            }
+            Path target = detailPath(directory, entry, reserved);
+            reserved.add(target);
+            moves.put(old, target);
+        }
+        if (moves.isEmpty()) return;
+
+        com.google.gson.JsonObject json = com.google.gson.JsonParser.parseString(
+                new String(Files.readAllBytes(path), StandardCharsets.UTF_8)).getAsJsonObject();
+        int row = 0;
+        for (MemoryEntry entry : index.getMemories()) {
+            com.google.gson.JsonObject item = json.getAsJsonArray("memories").get(row++).getAsJsonObject();
+            if (entry.getFile() == null) continue;
+            Path target = moves.get(Paths.get(entry.getFile()).toAbsolutePath().normalize());
+            if (target == null) continue;
+            entry.setFile(target.toString());
+            item.addProperty("file", entry.getFile());
+        }
+        MemoryBatch migration = new MemoryBatch(path.getParent());
+        List<Path> affected = new ArrayList<>(moves.keySet());
+        affected.addAll(moves.values());
+        affected.add(path);
+        migration.rememberAll(affected);
+        try {
+            for (Map.Entry<Path, Path> move : moves.entrySet()) Files.move(move.getKey(), move.getValue());
+            MemoryMigration.invalidate(path);
+            writeAtomically(path, INDEX_GSON.toJson(json).getBytes(StandardCharsets.UTF_8));
+            migration.commit();
+            checkpoint(path);
+        } finally {
+            recoverPending(workspace);
+        }
+    }
+
     /**
      * 根据类型和标题生成文件名：type_title_slug.md
      */
-    private String buildFileName(String type, String title) {
+    private String detailName(MemoryEntry entry) {
+        String type = entry.getType(), title = entry.getTitle();
+        if (type == null || !type.matches("[a-zA-Z_]+")) throw new IllegalArgumentException("Invalid memory type");
         String slug = title.replaceAll("[^a-zA-Z0-9\\u4e00-\\u9fa5]", "_")
                 .replaceAll("_+", "_")
-                .toLowerCase();
+                .toLowerCase(Locale.ROOT);
         if (slug.length() > 40) {
             slug = slug.substring(0, 40);
         }

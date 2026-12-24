@@ -8,7 +8,9 @@ import com.mola.cmd.proxy.app.acp.acpclient.agent.AgentProviderRouter;
 import com.mola.cmd.proxy.app.acp.common.PathUtils;
 import com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewReader;
 import com.mola.cmd.proxy.app.acp.filepreview.TextFilePreviewResult;
+import com.mola.cmd.proxy.app.acp.memory.MemoryLoader;
 import com.mola.cmd.proxy.app.acp.memory.model.MemoryConfig;
+import com.mola.cmd.proxy.app.acp.memory.model.MemoryEntry;
 
 import java.io.IOException;
 import java.nio.file.DirectoryStream;
@@ -156,12 +158,92 @@ final class AgentResourceBrowser {
         return result;
     }
 
-    private List<ResourceRoot> memoryRoots(AcpRobotParam robot, String workspace) {
-        MemoryConfig memory = robot.getMemory();
-        String baseDir = memory == null || isBlank(memory.getBaseDir())
+    JSONObject simulateMemoryRecall(AcpRobotParam robot, String question) {
+        if (question == null || question.trim().isEmpty() || question.length() > 2000) {
+            throw new IllegalArgumentException("请输入 1 到 2000 字的问题");
+        }
+        String workspace = robot.getWorkDir();
+        if (isBlank(workspace)) throw new IllegalArgumentException("智能体未配置工作目录");
+
+        MemoryConfig memory = robot.getMemory() == null ? new MemoryConfig() : robot.getMemory();
+        String robotScope = memory.isRobotScope() ? robot.getName() : null;
+        MemoryLoader.RecallPreview preview = MemoryLoader.simulateFirstRecall(
+                memoryBaseDir(memory), robotScope, workspace, memory, question.trim());
+        JSONObject result = new JSONObject(true);
+        result.put("ok", true);
+        result.put("limit", MemoryLoader.recallLimit(memory));
+        result.put("results", recallRows(preview.results, preview));
+        result.put("textResults", recallRows(preview.textResults, null));
+        result.put("vectorStatus", preview.vectorStatus);
+        result.put("indexed", preview.indexed);
+        result.put("total", preview.total);
+        result.put("vectorPercent", preview.vectorPercent);
+        return result;
+    }
+
+    private JSONArray recallRows(List<MemoryEntry> entries, MemoryLoader.RecallPreview preview) {
+        JSONArray results = new JSONArray();
+        for (MemoryEntry entry : entries) {
+            JSONObject row = new JSONObject(true);
+            row.put("title", entry.getTitle());
+            row.put("summary", entry.getSummary());
+            row.put("type", entry.getType());
+            row.put("pinned", entry.isPinned());
+            if (preview != null && !entry.isPinned()) {
+                row.put("textHit", preview.textHits.contains(entry.getId()));
+                row.put("vectorHit", preview.vectorHits.contains(entry.getId()));
+                row.put("similarity", preview.similarity.get(entry.getId()));
+            }
+            results.add(row);
+        }
+        return results;
+    }
+
+    private String memoryBaseDir(MemoryConfig memory) {
+        return memory == null || isBlank(memory.getBaseDir())
                 ? com.mola.cmd.proxy.app.utils.CmdProxyHome.pathOf("memory")
                 : expandHome(memory.getBaseDir().trim());
-        Path path = Paths.get(baseDir, PathUtils.sanitizePath(workspace));
+    }
+
+    Set<Path> memoryIndexes(Path defaultBase, com.alibaba.fastjson.JSONArray robots) throws IOException {
+        Set<Path> indexes = new LinkedHashSet<>();
+        if (Files.isDirectory(defaultBase, LinkOption.NOFOLLOW_LINKS)) {
+            try (DirectoryStream<Path> workspaces = Files.newDirectoryStream(defaultBase)) {
+                for (Path workspace : workspaces) {
+                    if (!Files.isDirectory(workspace, LinkOption.NOFOLLOW_LINKS)) continue;
+                    addMemoryIndex(indexes, workspace);
+                    try (DirectoryStream<Path> scopes = Files.newDirectoryStream(workspace)) {
+                        for (Path scope : scopes) {
+                            String name = scope.getFileName().toString();
+                            if (!name.equals("memories") && !name.equals("archive") && !name.equals("backups")
+                                    && Files.isDirectory(scope, LinkOption.NOFOLLOW_LINKS)) {
+                                addMemoryIndex(indexes, scope);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (robots != null) for (int i = 0; i < robots.size(); i++) {
+            JSONObject item = robots.getJSONObject(i);
+            if (item == null) continue;
+            AcpRobotParam robot = item.toJavaObject(AcpRobotParam.class);
+            if (robot.getMemory() != null && !isBlank(robot.getMemory().getBaseDir())
+                    && !isBlank(robot.getWorkDir()) && !isBlank(robot.getName())) {
+                addMemoryIndex(indexes, memoryRoots(robot, robot.getWorkDir()).get(0).path);
+            }
+        }
+        return indexes;
+    }
+
+    private void addMemoryIndex(Set<Path> indexes, Path scope) {
+        Path index = scope.resolve("MEMORY_INDEX.json").toAbsolutePath().normalize();
+        if (Files.isRegularFile(index, LinkOption.NOFOLLOW_LINKS)) indexes.add(index);
+    }
+
+    private List<ResourceRoot> memoryRoots(AcpRobotParam robot, String workspace) {
+        MemoryConfig memory = robot.getMemory();
+        Path path = Paths.get(memoryBaseDir(memory), PathUtils.sanitizePath(workspace));
         if (memory != null && memory.isRobotScope()) {
             path = path.resolve(PathUtils.sanitizePath(robot.getName()));
         }

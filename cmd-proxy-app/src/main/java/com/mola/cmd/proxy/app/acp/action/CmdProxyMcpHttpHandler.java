@@ -154,13 +154,18 @@ public final class CmdProxyMcpHttpHandler implements HttpHandler, AutoCloseable 
         return tools(new java.util.LinkedHashSet<>(java.util.Arrays.asList(
                 "dispatch_subagent", "schedule_task", "manage_schedule", "talk_to", "new_session",
                 "manage_observation_channels", "test_observation_script", "query_observation_events",
-                "search_sessions", "read_session_history", "list_agents")));
+                "search_sessions", "read_session_history", "list_agents", "memory_search", "memory_read")));
     }
 
     public static JsonArray tools(Set<String> availableTools) {
         JsonArray tools = new JsonArray();
+        if (availableTools.contains("memory_search")) tools.add(tool("memory_search", "搜索当前记忆范围的有效记忆。",
+                objectWithRequired(new String[]{"query"}, objectProperty("query", stringSchema()),
+                        objectProperty("limit", schema("integer")))));
+        if (availableTools.contains("memory_read")) tools.add(tool("memory_read", "按记忆 ID 返回明细 detail 和来源 session_refs。按需用 read_session_history 查询有权访问的来源会话。",
+                objectWithRequired(new String[]{"id"}, objectProperty("id", stringSchema()))));
         if(availableTools.contains("list_agents"))tools.add(tool("list_agents",
-                "无参数，只读列出调用者所属范围内的全部普通 Agent 和团队成员，含 agent_ref、运行状态及当前 session_id/session_ref。Starweave 与 MolaChat 严格隔离，MolaChat 仅同一 owner。session_ref 可传入 read_session_history；历史不可读时明确标注。发布指定执行者的任务时，将 task_assignable=true 条目的 agent_ref 传给 publish_task.assignee_ref。查询不启动或唤醒 Agent，不发送消息。", objectWithRequired(new String[0])));
+                "无参数，只读列出本地普通 Agent 和团队成员。Starweave Main 还列出获授权的远程 Agent，按 environment 区分同名目标。远程目标仅支持 talk_to，不提供历史或待办指派。本地条目，含 agent_ref、描述（description）、运行状态及当前 session_id/session_ref。Starweave 与 MolaChat 严格隔离，MolaChat 仅同一 owner。session_ref 可传入 read_session_history；历史不可读时明确标注。发布指定执行者的任务时，将 task_assignable=true 条目的 agent_ref 传给 publish_task.assignee_ref。查询不启动或唤醒 Agent，不发送消息。", objectWithRequired(new String[0])));
         if (availableTools.contains("dispatch_subagent")) tools.add(tool("dispatch_subagent",
                 "将一个或多个相互独立的任务派发给可用子 Agent。tasks 中的任务可并行执行，"
                         + "同一 Agent 可被派发多个独立任务；调用将在全部任务结束后聚合返回结果。",
@@ -221,8 +226,10 @@ public final class CmdProxyMcpHttpHandler implements HttpHandler, AutoCloseable 
         }
 
         JsonObject talkTo = objectWithRequired(new String[]{"target", "content"},
+                objectProperty("environment", described(stringSchema(),
+                        "默认本地。跨环境时原样使用 list_agents 或来信给出的 environment。")),
                 objectProperty("target", described(stringSchema(),
-                        "消息目标。必须使用系统上下文中列出的准确 target；回复绑定信道时使用上下文明确提供的目标。"
+                        "消息目标。使用系统上下文中的准确 target，或 list_agents 返回的 agent；回复绑定信道时使用上下文明确提供的目标。"
                                 + "禁止自行猜测名称、ID 或路由。")),
                 objectProperty("content", described(stringSchema(),
                         "要发送的完整消息内容。")));
@@ -316,7 +323,7 @@ public final class CmdProxyMcpHttpHandler implements HttpHandler, AutoCloseable 
     }
 
     private static boolean isActionTool(String name) {
-        return "list_agents".equals(name) || "dispatch_subagent".equals(name) || "schedule_task".equals(name)
+        return "memory_search".equals(name) || "memory_read".equals(name) || "list_agents".equals(name) || "dispatch_subagent".equals(name) || "schedule_task".equals(name)
                 || "manage_schedule".equals(name) || "talk_to".equals(name)
                 || "new_session".equals(name) || "manage_observation_channels".equals(name)
                 || "test_observation_script".equals(name) || "query_observation_events".equals(name)

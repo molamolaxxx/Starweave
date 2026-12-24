@@ -8,6 +8,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.StringReader;
+import java.time.LocalDate;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
@@ -30,6 +31,9 @@ public class MemoryDreamer {
 
     private static final Logger logger = LoggerFactory.getLogger(MemoryDreamer.class);
     private static final DateTimeFormatter ISO_FORMATTER = DateTimeFormatter.ISO_OFFSET_DATE_TIME;
+    private static final int STARTING_MEMORY_LIMIT = 40;
+    private static final int RELATED_MEMORY_LIMIT = 40;
+    private static final int RELATED_DETAIL_CHAR_BUDGET = 24_000;
 
     private final MemoryConfig config;
     private final MemoryFileStore fileStore;
@@ -82,7 +86,8 @@ public class MemoryDreamer {
             boolean sessionsOk =
                     state.getSessionsSinceLastDream() >= config.getDreamMinSessions();
             MemoryIndex index = fileStore.loadIndex(workspacePath);
-            return timeOk && sessionsOk && index.getMemories().size() >= 3;
+            return timeOk && sessionsOk && index.getMemories().stream()
+                    .filter(e -> !e.isPinned()).limit(3).count() == 3;
         } finally {
             lock.unlock();
         }
@@ -118,12 +123,41 @@ public class MemoryDreamer {
         return ACTIVE_SCOPES.containsKey(fileStore.getStorageKey(workspacePath));
     }
 
+    Map<String, String> prepareDreamBatch(String workspacePath, MemoryIndex index, LocalDate date) {
+        List<MemoryEntry> entries = new ArrayList<>(index.getMemories());
+        entries.removeIf(MemoryEntry::isPinned);
+        if (entries.size() > STARTING_MEMORY_LIMIT) {
+            int offset = (int) (date.toEpochDay() * STARTING_MEMORY_LIMIT % entries.size());
+            Collections.rotate(entries, -offset);
+        }
+        List<MemoryEntry> batch = new ArrayList<>(
+                entries.subList(0, Math.min(entries.size(), STARTING_MEMORY_LIMIT)));
+        List<MemoryEntry> related = new MemoryRetriever(index).relatedTo(batch, RELATED_MEMORY_LIMIT);
+        int startingCount = batch.size();
+        batch.addAll(related);
+        index.setMemories(batch);
+        Map<String, String> details = fileStore.loadAllDetails(workspacePath, index);
+
+        int remainingChars = RELATED_DETAIL_CHAR_BUDGET;
+        Iterator<MemoryEntry> supplemental = batch.listIterator(startingCount);
+        while (supplemental.hasNext()) {
+            String id = supplemental.next().getId();
+            int detailLength = details.getOrDefault(id, "").length();
+            if (detailLength > remainingChars) {
+                supplemental.remove();
+                details.remove(id);
+            } else {
+                remainingChars -= detailLength;
+            }
+        }
+        return details;
+    }
+
     private void doDream(String workspacePath) {
         long startTime = System.currentTimeMillis();
         logger.info("开始记忆整理 (Memory Dream), workspacePath={}", workspacePath);
 
         try {
-            // Phase 1: Orientation — 读取全部记忆
             MemoryIndex index;
             Map<String, String> details;
             ReentrantLock snapshotLock =
@@ -131,7 +165,7 @@ public class MemoryDreamer {
             snapshotLock.lock();
             try {
                 index = fileStore.loadIndex(workspacePath);
-                details = fileStore.loadAllDetails(workspacePath, index);
+                details = prepareDreamBatch(workspacePath, index, LocalDate.now());
             } finally {
                 snapshotLock.unlock();
             }
@@ -179,13 +213,16 @@ public class MemoryDreamer {
             try {
                 // 分析期间存储可能变化；在同一锁内重载、应用、归档、保存状态。
                 MemoryIndex currentIndex = fileStore.loadIndex(workspacePath);
+                java.util.Set<String> analyzed = new java.util.HashSet<>();
+                for (MemoryEntry old : index.getMemories())
+                    for (MemoryEntry current : currentIndex.getMemories())
+                        if (old.getId().equals(current.getId()) && old.getRevision() == current.getRevision()
+                                && java.util.Objects.equals(old.getUpdatedAt(), current.getUpdatedAt()))
+                            analyzed.add(old.getId());
+                actions.removeIf(a -> a.getSourceIds() != null && !analyzed.containsAll(a.getSourceIds())
+                        || a.getId() != null && !analyzed.contains(a.getId()));
                 result = applyDreamActions(
                         workspacePath, actions, currentIndex);
-                int orphaned = fileStore.archiveOrphanedDetails(
-                        workspacePath, currentIndex);
-                if (orphaned > 0) {
-                    logger.info("归档孤立明细文件 {} 个", orphaned);
-                }
                 duration = System.currentTimeMillis() - startTime;
                 saveDreamState(workspacePath, result[0], result[1],
                         result[2], duration);
@@ -204,6 +241,10 @@ public class MemoryDreamer {
      * 执行整理操作，返回 [merged, removed, updated] 计数。
      */
     private int[] applyDreamActions(String workspacePath, List<DreamAction> actions, MemoryIndex index) {
+        return fileStore.transaction(workspacePath, () -> applyValidatedActions(workspacePath, actions, index));
+    }
+
+    private int[] applyValidatedActions(String workspacePath, List<DreamAction> actions, MemoryIndex index) {
         int merged = 0, removed = 0, updated = 0;
         String now = ZonedDateTime.now().format(ISO_FORMATTER);
 
@@ -211,6 +252,9 @@ public class MemoryDreamer {
             if (action.getAction() == null || action.getAction() == DreamAction.ActionType.NOOP) {
                 continue;
             }
+            if (index.getMemories().stream().anyMatch(e -> e.isPinned() &&
+                    (e.getId().equals(action.getId()) || action.getSourceIds() != null && action.getSourceIds().contains(e.getId()))))
+                continue;
             try {
                 switch (action.getAction()) {
                     case MERGE:
@@ -238,7 +282,8 @@ public class MemoryDreamer {
                         // 创建合并后的新条目
                         DreamAction.MergeResult mr = action.getResult();
                         MemoryEntry mergedEntry = new MemoryEntry();
-                        mergedEntry.setId("memory_" + UUID.randomUUID().toString().substring(0, 8));
+                        mergedEntry.setId("memory_" + UUID.randomUUID().toString());
+                        mergedEntry.setSourceType("EXTRACTED");
                         mergedEntry.setType(mr.getType());
                         mergedEntry.setTitle(mr.getTitle());
                         mergedEntry.setSummary(mr.getSummary());
@@ -247,7 +292,7 @@ public class MemoryDreamer {
                         mergedEntry.setSessionRefs(sessionRefs);
                         mergedEntry.setCreatedAt(now);
                         mergedEntry.setUpdatedAt(now);
-                        fileStore.writeDetail(workspacePath, mergedEntry);
+                        fileStore.writeNewDetail(workspacePath, index, mergedEntry);
                         index.getMemories().add(mergedEntry);
                         merged++;
                         logger.info("[Dream MERGE] 合并 {} 条为新条目: id={}, title=\"{}\"",
@@ -292,8 +337,7 @@ public class MemoryDreamer {
                         break;
                 }
             } catch (Exception e) {
-                logger.error("执行整理操作失败: action={}, id={}",
-                        action.getAction(), action.getId(), e);
+                throw new IllegalStateException("记忆整理回滚", e);
             }
         }
 

@@ -14,10 +14,13 @@ import com.mola.cmd.proxy.app.acp.acpclient.context.ConversationHistoryManager;
 import com.mola.cmd.proxy.app.acp.acpclient.context.ContextMessage;
 
 import java.io.IOException;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -38,19 +41,25 @@ public final class StarweaveSessionManager {
     private final AcpClientRegistry registry;
     private final MainSessionApplicationService sessionService;
     private final RobotResolver robotResolver;
+    private final Supplier<Collection<AcpRobotParam>> configuredRobots;
     private final FeatureInitializer featureInitializer;
     private final StarweaveSessionIndex index;
     private final StarweaveSessionEventStore eventStore;
     private final StarweaveUploadStore uploadStore;
+    private final StarweaveReplicaStore replicas;
+    private volatile java.util.function.Consumer<String> replicaDeleted = ignored -> { };
     private final Map<String, StarweaveTurnTracker> turnTrackers = new ConcurrentHashMap<>();
     private final Map<String, Object> historyProjectionLocks = new ConcurrentHashMap<>();
+    private final Map<String, java.util.Optional<String>> legacyLatestInputs = new ConcurrentHashMap<>();
     private final Map<String, Object> openLocks = new ConcurrentHashMap<>();
 
     public StarweaveSessionManager(String instanceId, AcpClientRegistry registry,
                                    RobotResolver robotResolver,
-                                   FeatureInitializer featureInitializer) {
+                                   FeatureInitializer featureInitializer,
+                                   Supplier<Collection<AcpRobotParam>> configuredRobots) {
         this(instanceId, registry, robotResolver, featureInitializer,
-                new StarweaveSessionIndex(), new StarweaveSessionEventStore());
+                new StarweaveSessionIndex(), new StarweaveSessionEventStore(),
+                new StarweaveUploadStore(), configuredRobots);
     }
 
     StarweaveSessionManager(String instanceId, AcpClientRegistry registry,
@@ -68,19 +77,218 @@ public final class StarweaveSessionManager {
                             StarweaveSessionIndex index,
                             StarweaveSessionEventStore eventStore,
                             StarweaveUploadStore uploadStore) {
+        this(instanceId, registry, robotResolver, featureInitializer, index, eventStore,
+                uploadStore, Collections::emptyList);
+    }
+
+    StarweaveSessionManager(String instanceId, AcpClientRegistry registry,
+                            RobotResolver robotResolver, FeatureInitializer featureInitializer,
+                            StarweaveSessionIndex index, StarweaveSessionEventStore eventStore,
+                            StarweaveUploadStore uploadStore,
+                            Supplier<Collection<AcpRobotParam>> configuredRobots) {
         this.instanceId = Objects.requireNonNull(instanceId, "instanceId");
         this.registry = Objects.requireNonNull(registry, "registry");
         this.sessionService = new MainSessionApplicationService(registry);
         this.robotResolver = Objects.requireNonNull(robotResolver, "robotResolver");
+        this.configuredRobots = Objects.requireNonNull(configuredRobots, "configuredRobots");
         this.featureInitializer = Objects.requireNonNull(featureInitializer, "featureInitializer");
         this.index = Objects.requireNonNull(index, "index");
         this.eventStore = Objects.requireNonNull(eventStore, "eventStore");
         this.uploadStore = Objects.requireNonNull(uploadStore, "uploadStore");
+        this.replicas = new StarweaveReplicaStore(index.replicaPath());
     }
 
     public JSONObject open(String robotName) throws Exception {
+        StarweaveReplicaStore.Replica replica = findReplica(robotName, false);
+        if (replica != null) return openReplica(replica);
+        if (hasReplicaAddress(robotName)) throw new IllegalStateException("会话已删除");
         AcpRobotParam robot = requireRobot(robotName);
-        AcpClientIdentity identity = StarweaveIdentity.identity(instanceId, robot.getName());
+        return open(robot, StarweaveIdentity.identity(instanceId, robot.getName()));
+    }
+
+    public JSONObject createReplica(String robotName, String requestId) throws Exception {
+        AcpRobotParam source = requireRobot(robotName);
+        return openReplica(replicas.allocate(source.getName(), null,
+                requireText(requestId, "requestId"), null, name -> robotResolver.resolve(name) != null));
+    }
+
+    public JSONObject openChannelReplica(String primaryGroup, String channelId, String chatType,
+                                         String chatId, String title) throws Exception {
+        AcpRobotParam source = requirePrimaryRobot(primaryGroup);
+        JSONArray key = new JSONArray();
+        key.add(channelId);
+        key.add(chatType);
+        key.add(chatId);
+        return openReplica(replicas.allocate(source.getName(), key.toJSONString(), null,
+                shortTitle(title), name -> robotResolver.resolve(name) != null));
+    }
+
+    public boolean isPrimaryGroup(String groupId) {
+        return findPrimaryRobot(groupId) != null;
+    }
+
+    public JSONArray channelAgents() {
+        JSONArray result = new JSONArray();
+        configuredRobots.get().stream().filter(StarweaveSessionManager::isMainRobot)
+                .sorted(Comparator.comparing(AcpRobotParam::getName))
+                .forEach(robot -> {
+                    String groupId = StarweaveIdentity.groupId(instanceId, robot.getName());
+                    AcpRobotParam target = findPrimaryRobot(groupId);
+                    if (target == null || !robot.getName().equals(target.getName())) return;
+                    JSONObject item = new JSONObject(true);
+                    item.put("groupId", groupId);
+                    item.put("robotName", robot.getName());
+                    result.add(item);
+                });
+        return result;
+    }
+
+    public JSONObject openChannelPrimary(String groupId) throws Exception {
+        AcpRobotParam robot = requirePrimaryRobot(groupId);
+        return open(robot, StarweaveIdentity.identity(instanceId, robot.getName()));
+    }
+
+    private AcpRobotParam requirePrimaryRobot(String groupId) {
+        AcpRobotParam robot = findPrimaryRobot(groupId);
+        if (robot == null) throw new IllegalArgumentException("请选择可用的独立智能体");
+        return robot;
+    }
+
+    private AcpRobotParam findPrimaryRobot(String groupId) {
+        if (groupId == null || groupId.trim().isEmpty() || isReplicaGroup(groupId)) return null;
+        StarweaveSessionIndex.Entry primary = index.get(groupId);
+        if (primary != null) {
+            AcpRobotParam robot = robotResolver.resolve(primary.getRobotName());
+            return isMainRobot(robot) && matchesPrimaryGroup(robot, groupId) ? robot : null;
+        }
+        AcpRobotParam match = null;
+        for (AcpRobotParam robot : configuredRobots.get()) {
+            if (!isMainRobot(robot) || !matchesPrimaryGroup(robot, groupId)) continue;
+            if (match != null) return null;
+            match = robot;
+        }
+        return match;
+    }
+
+    private boolean matchesPrimaryGroup(AcpRobotParam robot, String groupId) {
+        return groupId.equals(StarweaveIdentity.groupId(instanceId, robot.getName()));
+    }
+
+    private static boolean isMainRobot(AcpRobotParam robot) {
+        return robot != null && robot.getName() != null && !robot.getName().trim().isEmpty()
+                && robot.isEnabled() && !robot.isOnlySubAgent() && !robot.isOnlyTeamMember();
+    }
+
+    public boolean hasReplicaAddress(String name) {
+        return replicas.hasAddress(name);
+    }
+
+    public boolean isReplicaGroup(String groupId) {
+        return groupId != null && groupId.startsWith("starweave-replica-");
+    }
+
+    public boolean isActiveReplica(String groupId) {
+        return findReplica(groupId, true) != null;
+    }
+
+    public void onReplicaDeleted(java.util.function.Consumer<String> listener) {
+        this.replicaDeleted = Objects.requireNonNull(listener, "listener");
+    }
+
+    public boolean isReplicaOf(String groupId, String primaryGroup) {
+        if (!isReplicaGroup(groupId)) return false;
+        StarweaveReplicaStore.Replica replica = findReplica(groupId, true);
+        AcpRobotParam primary = replica == null ? null : findPrimaryRobot(primaryGroup);
+        return primary != null && primary.getName().equals(replica.source);
+    }
+
+    public boolean ownsChannelReplica(String groupId, String primaryGroup, String channelId,
+                                       String chatType, String chatId) {
+        StarweaveReplicaStore.Replica replica = findReplica(groupId, true);
+        if (replica == null) return false;
+        AcpRobotParam primary = findPrimaryRobot(primaryGroup);
+        if (primary == null || !primary.getName().equals(replica.source)) return false;
+        JSONArray key = new JSONArray();
+        key.add(channelId);
+        key.add(chatType);
+        key.add(chatId);
+        return key.toJSONString().equals(replica.binding);
+    }
+
+    public JSONObject openGroup(String groupId) throws Exception {
+        if (isReplicaGroup(groupId)) {
+            StarweaveReplicaStore.Replica replica = findReplica(groupId, true);
+            if (replica == null) throw new IllegalStateException("会话已删除或不存在");
+            return openReplica(replica);
+        }
+        return open(requireEntry(groupId).getRobotName());
+    }
+
+    public void refreshReplicas(String previousName, String currentName) throws Exception {
+        replicas.renameSource(previousName, currentName);
+        AcpRobotParam source = robotResolver.resolve(currentName);
+        for (StarweaveReplicaStore.Replica replica : replicas.active()) {
+            if (!currentName.equals(replica.source)) continue;
+            String groupId = replicaGroup(replica);
+            synchronized (openLocks.computeIfAbsent(groupId, ignored -> new Object())) {
+                AcpClient client = registry.getClient(groupId);
+                if (client == null || replica.deleted) continue;
+                if (source == null || !source.isEnabled() || source.isOnlySubAgent() || source.isOnlyTeamMember()) {
+                    registry.closeByGroupId(groupId);
+                    replicaDeleted.accept(groupId);
+                } else if (client.getState() != AbstractAcpClient.State.BUSY) {
+                    boolean sleeping = client.getState() == AbstractAcpClient.State.SLEEP;
+                    registry.closeByGroupId(groupId);
+                    openReplica(replica);
+                    if (sleeping) registry.getClient(groupId).restoreSleepAfterRestart();
+                }
+            }
+        }
+    }
+
+    public java.util.Map<String, AcpRobotParam> replicaRobots() {
+        java.util.Map<String, AcpRobotParam> result = new java.util.LinkedHashMap<>();
+        for (StarweaveReplicaStore.Replica replica : replicas.active()) {
+            AcpRobotParam source = robotResolver.resolve(replica.source);
+            if (source != null) result.put(replicaGroup(replica), runtimeRobot(replica, source));
+        }
+        return result;
+    }
+
+    private StarweaveReplicaStore.Replica findReplica(String key, boolean byGroup) {
+        if (key == null) return null;
+        for (StarweaveReplicaStore.Replica replica : replicas.active()) {
+            if (key.equals(byGroup ? replicaGroup(replica) : replica.address)) return replica;
+        }
+        return null;
+    }
+
+    private static String replicaGroup(StarweaveReplicaStore.Replica replica) {
+        return "starweave-replica-" + replica.id;
+    }
+
+    private AcpRobotParam runtimeRobot(StarweaveReplicaStore.Replica replica, AcpRobotParam source) {
+        com.google.gson.Gson gson = new com.google.gson.Gson();
+        AcpRobotParam robot = gson.fromJson(gson.toJsonTree(source), AcpRobotParam.class);
+        robot.setName(replica.address);
+        robot.useRuntimeSource(source);
+        if (robot.getEmbeddedPi() != null) robot.getEmbeddedPi().setStateId(replica.id);
+        return robot;
+    }
+
+    private JSONObject openReplica(StarweaveReplicaStore.Replica replica) throws Exception {
+        String groupId = replicaGroup(replica);
+        synchronized (openLocks.computeIfAbsent(groupId, ignored -> new Object())) {
+            if (replica.deleted) throw new IllegalStateException("会话已删除");
+            AcpRobotParam source = requireRobot(replica.source);
+            AcpClientIdentity identity = AcpClientIdentity.starweave(groupId,
+                    "starweave-local:" + instanceId + ":" + groupId, "starweave/" + groupId,
+                    StarweaveIdentity.ownerId(instanceId), source.getName());
+            return open(runtimeRobot(replica, source), identity);
+        }
+    }
+
+    private JSONObject open(AcpRobotParam robot, AcpClientIdentity identity) throws Exception {
         String groupId = identity.getLogicalId();
         synchronized (openLocks.computeIfAbsent(groupId, ignored -> new Object())) {
             AcpClient existing = registry.getClient(groupId);
@@ -103,6 +311,11 @@ public final class StarweaveSessionManager {
                     forceNew, clientInitializer(groupId, robot));
             StarweaveSessionIndex.Entry active = index.activate(
                     robot.getName(), groupId, created.getSessionId());
+            if (created.getRecreatedEmptySessionId() != null) {
+                eventStore.append(groupId, created.getSessionId(), active.getGeneration(),
+                        "SESSION_REPLACED", replacementPayload(created.getRecreatedEmptySessionId(),
+                                created.getSessionId(), "CODEX_EMPTY"));
+            }
             eventStore.append(groupId, created.getSessionId(), active.getGeneration(),
                     "SESSION_STATE_CHANGED", statePayload(created));
             return view(created, active);
@@ -151,10 +364,11 @@ public final class StarweaveSessionManager {
         JSONArray failed = new JSONArray();
         int attempted = 0;
         for (StarweaveSessionIndex.Entry entry : index.snapshot()) {
-            if (!entry.isActive()) continue;
+            if (!entry.isActive() || (isReplicaGroup(entry.getGroupId())
+                    && !isActiveReplica(entry.getGroupId()))) continue;
             attempted++;
             try {
-                JSONObject view = open(entry.getRobotName());
+                JSONObject view = openGroup(entry.getGroupId());
                 AcpClient client = registry.getClient(entry.getGroupId());
                 if (client != null && restoreSleeping.test(entry.getGroupId())) {
                     client.restoreSleepAfterRestart();
@@ -182,7 +396,8 @@ public final class StarweaveSessionManager {
     public JSONArray list() {
         JSONArray result = new JSONArray();
         for (StarweaveSessionIndex.Entry entry : index.snapshot()) {
-            if (!entry.isActive()) continue;
+            if (!entry.isActive() || (isReplicaGroup(entry.getGroupId())
+                    && !isActiveReplica(entry.getGroupId()))) continue;
             AcpClient client = registry.getClient(entry.getGroupId());
             JSONObject item = client == null ? view(entry) : view(client, entry);
             result.add(item);
@@ -264,6 +479,18 @@ public final class StarweaveSessionManager {
             payload.put("attachments", attachments);
             eventStore.append(groupId, eventSessionId,
                     turnId, eventGeneration, "USER_MESSAGE_ACCEPTED", payload);
+            StarweaveReplicaStore.Replica replica = findReplica(groupId, true);
+            if (replica == null || replica.binding == null) {
+                String title = shortTitle(message);
+                if (title != null) {
+                    try {
+                        replicas.setTitleIfAbsent(groupId, title);
+                    } catch (java.io.UncheckedIOException error) {
+                        org.slf4j.LoggerFactory.getLogger(StarweaveSessionManager.class)
+                                .warn("会话标题保存失败, groupId={}", groupId, error);
+                    }
+                }
+            }
         } else {
             turns.clear(turnId);
         }
@@ -310,26 +537,13 @@ public final class StarweaveSessionManager {
                                       String requestedResourceId) {
         java.nio.file.Path path = resolveResource(
                 groupId, sessionId, generation, requestedResourceId);
-        String imageType;
-        try { imageType = com.mola.cmd.proxy.app.acp.filepreview.RasterImagePreview.contentType(path); }
-        catch (java.io.IOException e) { throw new IllegalStateException("failed to inspect session image", e); }
-        StarweaveResourcePayload payload = readResource(path, imageType != null
-                ? StarweaveUploadStore.MAX_FILE_BYTES : 2 * 1024 * 1024);
         JSONObject result = new JSONObject(true);
         result.put("resourceId", requestedResourceId);
-        result.put("fileName", payload.getFileName());
-        result.put("contentType", imageType != null ? imageType : payload.getContentType());
-        byte[] bytes = payload.getBytes();
-        if (imageType != null) {
-            result.put("kind", "image");
-            result.put("contentBase64", java.util.Base64.getEncoder().encodeToString(bytes));
-        } else if (isText(bytes, payload.getContentType())) {
-            result.put("kind", "text");
-            result.put("content", new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
-        } else {
-            result.put("kind", "binary");
+        try {
+            result.putAll(com.mola.cmd.proxy.app.acp.filepreview.SessionResourcePreview.read(path, contentType(path)));
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("failed to preview session resource", e);
         }
-        result.put("truncated", fileSize(path) > bytes.length);
         return result;
     }
 
@@ -401,20 +615,31 @@ public final class StarweaveSessionManager {
         return view(restored, updated);
     }
 
+    private static String shortTitle(String title) {
+        if (title == null || title.trim().isEmpty()) return null;
+        String clean = title.trim().replaceAll("\\s+", " ");
+        int count = clean.codePointCount(0, clean.length());
+        return clean.substring(0, clean.offsetByCodePoints(0, Math.min(80, count)));
+    }
+
     public JSONObject delete(String groupId, String sessionId,
                              long expectedGeneration) {
-        StarweaveSessionIndex.Entry entry = requireCurrent(
-                groupId, sessionId, expectedGeneration);
-        AcpClient client = registry.getClient(groupId);
-        if (client != null && client.getState() == AbstractAcpClient.State.BUSY) {
-            throw new IllegalStateException("BUSY session must be cancelled before deletion");
+        synchronized (openLocks.computeIfAbsent(groupId, ignored -> new Object())) {
+            StarweaveSessionIndex.Entry entry = requireCurrent(groupId, sessionId, expectedGeneration);
+            AcpClient client = registry.getClient(groupId);
+            if (client != null && client.getState() == AbstractAcpClient.State.BUSY) {
+                throw new IllegalStateException("BUSY session must be cancelled before deletion");
+            }
+            StarweaveReplicaStore.Replica replica = findReplica(groupId, true);
+            if (replica != null) replicas.delete(replica);
+            registry.closeByGroupId(groupId);
+            if (replica != null) replicaDeleted.accept(groupId);
+            turnTracker(groupId).reset();
+            StarweaveSessionIndex.Entry deleted = index.markDeleted(groupId);
+            eventStore.append(groupId, entry.getCurrentSessionId(),
+                    deleted.getGeneration(), "SESSION_DELETED", new JSONObject(true));
+            return view(deleted);
         }
-        registry.closeByGroupId(groupId);
-        turnTracker(groupId).reset();
-        StarweaveSessionIndex.Entry deleted = index.markDeleted(groupId);
-        eventStore.append(groupId, entry.getCurrentSessionId(),
-                deleted.getGeneration(), "SESSION_DELETED", new JSONObject(true));
-        return view(deleted);
     }
 
     public JSONArray events(String groupId, String sessionId, long afterSeq) {
@@ -493,7 +718,9 @@ public final class StarweaveSessionManager {
         StarweaveSessionIndex.Entry updated = index.updateSession(groupId, newSessionId);
         eventStore.append(groupId, newSessionId, updated.getGeneration(),
                 "SESSION_REPLACED", replacementPayload(
-                        oldSessionId, newSessionId, "AUTO_IDLE"));
+                        oldSessionId, newSessionId,
+                        oldSessionId != null && oldSessionId.equals(client.getRecreatedEmptySessionId())
+                                ? "CODEX_EMPTY" : "AUTO_IDLE"));
     }
 
     private AcpClientRegistry.ClientInitializer clientInitializer(
@@ -503,6 +730,12 @@ public final class StarweaveSessionManager {
 
     private void featureAndListener(String groupId, AcpClient client,
                                     AcpRobotParam robot) throws Exception {
+        client.setLegacyEmptySessionCheck(id -> {
+            StarweaveSessionIndex.Entry entry = index.get(groupId);
+            return entry != null && entry.isActive() && !entry.isForceNewOnNextOpen()
+                    && id.equals(entry.getCurrentSessionId())
+                    && eventStore.isUnusedManualSession(groupId, id, entry.getGeneration());
+        });
         client.setGlobalListener(new StarweaveAcpResponseListener(
                 groupId, client::getSessionId,
                 () -> generation(groupId), eventStore, turnTracker(groupId)));
@@ -665,29 +898,12 @@ public final class StarweaveSessionManager {
         }
     }
 
-    private static long fileSize(java.nio.file.Path path) {
-        try { return java.nio.file.Files.size(path); }
-        catch (java.io.IOException ignored) { return 0L; }
-    }
-
     private static String contentType(java.nio.file.Path path) {
         try {
             String detected = java.nio.file.Files.probeContentType(path);
             if (detected != null) return detected;
         } catch (java.io.IOException ignored) { }
         return "application/octet-stream";
-    }
-
-    private static boolean isText(byte[] bytes, String contentType) {
-        if (contentType.startsWith("text/") || contentType.contains("json")
-                || contentType.contains("xml") || contentType.contains("javascript")) return true;
-        for (byte value : bytes) if (value == 0) return false;
-        return true;
-    }
-
-    private static boolean isSafeRasterImage(String contentType) {
-        return "image/png".equals(contentType) || "image/jpeg".equals(contentType)
-                || "image/gif".equals(contentType) || "image/webp".equals(contentType);
     }
 
     /**
@@ -837,6 +1053,20 @@ public final class StarweaveSessionManager {
         value.put("sessionId", client.getSessionId());
         value.put("state", client.getState().name());
         value.put("contextUsage", client.getContextUsagePercentage());
+        value.put("lastActivityAt", Math.max(value.getLongValue("lastActivityAt"), client.getLastMessageAt()));
+        String sessionId = client.getSessionId();
+        if (value.getString("latestInput") == null && sessionId != null) {
+            String historyKey = entry.getGroupId() + "\n" + sessionId;
+            String legacy = legacyLatestInputs.computeIfAbsent(historyKey, ignored -> {
+                List<ContextMessage> history = client.getHistoryManager().getFullHistory(sessionId, false);
+                for (int i = history.size() - 1; i >= 0; i--) {
+                    String preview = StarweaveLatestInput.fromHistory(history.get(i));
+                    if (preview != null) return java.util.Optional.of(preview);
+                }
+                return java.util.Optional.empty();
+            }).orElse(null);
+            value.put("latestInput", legacy);
+        }
         JSONArray sessions = new JSONArray();
         List<ConversationHistoryManager.SessionSummary> recent =
                 client.getHistoryManager().listRecentSessions(50);
@@ -858,13 +1088,21 @@ public final class StarweaveSessionManager {
 
     private JSONObject view(StarweaveSessionIndex.Entry entry) {
         JSONObject value = new JSONObject(true);
-        value.put("robotName", entry.getRobotName());
+        StarweaveReplicaStore.Replica replica = findReplica(entry.getGroupId(), true);
+        value.put("robotName", replica == null ? entry.getRobotName() : replica.source);
+        value.put("replicaNumber", replica == null ? null : replica.number);
+        value.put("source", replica == null ? "primary" : replica.binding == null ? "manual" : "wecom");
+        value.put("title", replicas.title(entry.getGroupId(),
+                replica == null || replica.initialTitle == null ? "新对话" : replica.initialTitle));
         value.put("groupId", entry.getGroupId());
         value.put("sessionId", entry.getCurrentSessionId());
         value.put("generation", entry.getGeneration());
         value.put("active", entry.isActive());
         value.put("forceNewOnNextOpen", entry.isForceNewOnNextOpen());
         value.put("updatedAt", entry.getUpdatedAt());
+        value.put("lastActivityAt", entry.isActive()
+                ? Math.max(entry.getUpdatedAt(), eventStore.lastActivityAt(entry.getGroupId())) : entry.getUpdatedAt());
+        value.put("latestInput", entry.isActive() ? eventStore.latestInput(entry.getGroupId()) : null);
         value.put("state", entry.isActive() ? "CLOSED" : "DELETED");
         value.put("sessions", new JSONArray());
         value.put("address", new AgentAddress(instanceId,

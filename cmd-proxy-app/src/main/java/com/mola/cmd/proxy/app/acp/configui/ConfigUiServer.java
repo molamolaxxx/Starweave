@@ -33,17 +33,13 @@ import com.mola.cmd.proxy.app.acp.common.InstanceRegistry;
 import com.mola.cmd.proxy.app.acp.registry.RegistryManager;
 import com.mola.cmd.proxy.app.acp.mcpauth.McpAuthManager;
 import com.mola.cmd.proxy.app.utils.CmdProxyHome;
-import com.mola.cmd.proxy.client.conf.CmdProxyConf;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.net.ssl.HttpsURLConnection;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.X509TrustManager;
 import java.io.*;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -52,7 +48,6 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
-import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -95,7 +90,7 @@ public class ConfigUiServer {
     private final AgentResourceBrowser agentResourceBrowser = new AgentResourceBrowser();
     private final ProviderModelDiscoveryService providerModelDiscovery =
             new ProviderModelDiscoveryService(AgentModelCatalog.getInstance());
-    private Function<String, Map<String, Boolean>> memoryDreamStatus =
+    private Function<String, Map<String, Object>> memoryDreamStatus =
             ignored -> { throw new IllegalStateException("记忆服务未运行"); };
     private Function<String, Boolean> memoryDreamTrigger =
             ignored -> { throw new IllegalStateException("记忆服务未运行"); };
@@ -239,7 +234,7 @@ public class ConfigUiServer {
         this.refreshChannelCallback = refreshChannelCallback;
     }
 
-    public void setMemoryDreamHandler(Function<String, Map<String, Boolean>> status,
+    public void setMemoryDreamHandler(Function<String, Map<String, Object>> status,
                                       Function<String, Boolean> trigger) {
         this.memoryDreamStatus = java.util.Objects.requireNonNull(status);
         this.memoryDreamTrigger = java.util.Objects.requireNonNull(trigger);
@@ -342,10 +337,16 @@ public class ConfigUiServer {
                 proxied(this::handleAgentResourceTree));
         createProtectedContext("/api/agent-resources/content",
                 proxied(this::handleAgentResourceContent));
+        createProtectedContext("/api/agent-resources/memory-recall",
+                proxied(this::handleAgentMemoryRecall));
+        createProtectedContext("/api/memory-embedding/test", proxied(this::handleMemoryEmbeddingTest));
+        createProtectedContext("/api/memory-embedding/index", proxied(this::handleMemoryEmbeddingIndex));
         createProtectedContext("/api/agent-resources/dream",
                 proxied(this::handleAgentMemoryDream));
         createProtectedContext("/api/starweave/v1/sessions",
                 proxied(this::handleStarweaveSessions));
+        createProtectedContext("/api/starweave/v1/sessions/replica",
+                proxied(exchange -> handleStarweaveCommand(exchange, "replica")));
         createProtectedContext("/api/starweave/v1/sessions/open",
                 proxied(exchange -> handleStarweaveCommand(exchange, "open")));
         createProtectedContext("/api/starweave/v1/sessions/messages",
@@ -1110,6 +1111,7 @@ public class ConfigUiServer {
         appendProviderRuntimeProjection(json);
         maskChannelSecrets(json);
         com.mola.cmd.proxy.app.acp.acpclient.agent.EmbeddedPiConfigStore.mask(json, SECRET_MASK);
+        com.mola.cmd.proxy.app.acp.memory.MemoryEmbeddingSettings.mask(json);
         String content = JSON.toJSONString(json, SerializerFeature.PrettyFormat);
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
         sendResponse(exchange, 200, "application/json", content);
@@ -1125,6 +1127,13 @@ public class ConfigUiServer {
         JSONObject json = JSON.parseObject(body);
         try {
             httpThreadPoolSize(json);
+            if (json.containsKey(JarUpdateSource.SETTING)) {
+                json.put(JarUpdateSource.SETTING, JarUpdateSource.directory(json.get(JarUpdateSource.SETTING)));
+            }
+            if (json.containsKey(NpmProviderRuntimeManager.REGISTRY_SETTING)) {
+                json.put(NpmProviderRuntimeManager.REGISTRY_SETTING,
+                        NpmProviderRuntimeManager.registryFromConfig(json));
+            }
             if (json.containsKey(ChannelConfigFileStore.WECOM_PROGRESS_ENABLED)
                     && !(json.get(ChannelConfigFileStore.WECOM_PROGRESS_ENABLED) instanceof Boolean)) {
                 throw new IllegalArgumentException("企微进度气泡开关必须为布尔值");
@@ -1161,6 +1170,12 @@ public class ConfigUiServer {
                 if (robotName.isEmpty()) {
                     sendResponse(exchange, 400, "application/json",
                             "{\"error\":\"robot name is required\"}");
+                    return;
+                }
+                if (StarweaveSessionApiBridge.hasReplicaAddress(robotName)) {
+                    JSONObject error = apiError("ROBOT_NAME_CONFLICT", "智能体名称已被会话地址占用");
+                    error.put("error", "智能体名称已被会话地址占用：" + robotName);
+                    sendResponse(exchange, 400, "application/json", error.toJSONString());
                     return;
                 }
                 if (!robotNames.add(robotName)) {
@@ -1422,9 +1437,7 @@ public class ConfigUiServer {
                         + type);
             }
             String version = request == null ? null : request.getString("version");
-            Map<String, String> environment = new java.util.LinkedHashMap<>(System.getenv());
-            NpmProviderRuntimeManager.InstallJob job =
-                    manager.startInstall(type, version, environment);
+            NpmProviderRuntimeManager.InstallJob job = manager.startInstall(type, version);
             sendResponse(exchange, 202, "application/json",
                     JSON.toJSONString(providerJobJson(job)));
         } catch (IllegalArgumentException e) {
@@ -1474,6 +1487,14 @@ public class ConfigUiServer {
                             }
                         }
                     }
+                }
+            }
+            if ("CODEX".equalsIgnoreCase(request.getString("provider"))) {
+                if (SECRET_MASK.equals(request.getString("apiKey"))) request.remove("apiKey");
+                if ("test".equalsIgnoreCase(action)) {
+                    JSONObject status = com.mola.cmd.proxy.app.acp.acpclient.agent.CodexNativeProvider.testConnection(request);
+                    sendResponse(exchange, 200, "application/json", status.toJSONString());
+                    return;
                 }
             }
             if ("remember".equalsIgnoreCase(action)) {
@@ -2164,7 +2185,13 @@ public class ConfigUiServer {
             JSONObject data;
             switch (action) {
                 case "open":
-                    data = StarweaveSessionApiBridge.open(request.getString("robotName"));
+                    String groupId = request.getString("groupId");
+                    data = groupId == null ? StarweaveSessionApiBridge.open(request.getString("robotName"))
+                            : StarweaveSessionApiBridge.openGroup(groupId);
+                    break;
+                case "replica":
+                    data = StarweaveSessionApiBridge.createReplica(
+                            request.getString("robotName"), request.getString("requestId"));
                     break;
                 case "messages":
                     com.alibaba.fastjson.JSONArray uploadValues =
@@ -2386,6 +2413,7 @@ public class ConfigUiServer {
         JSONObject result = new JSONObject();
         result.put("instanceId", CmdProxyHome.instanceId());
         result.put("sessions", StarweaveSessionApiBridge.list());
+        result.put("agents", StarweaveSessionApiBridge.channelAgents());
         try {
             List<Map<String, Object>> teams = channelBindingTargetSupplier.get();
             result.put("teams", teams == null ? java.util.Collections.emptyList() : teams);
@@ -2979,6 +3007,87 @@ public class ConfigUiServer {
         }
     }
 
+    private void handleMemoryEmbeddingIndex(HttpExchange exchange) throws IOException {
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        if ("GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+            JSONObject response = new JSONObject(true);
+            response.put("ok", true);
+            response.putAll(com.mola.cmd.proxy.app.acp.memory.MemoryFileStore.vectorRefreshProgress());
+            sendResponse(exchange, 200, "application/json", response.toJSONString());
+            return;
+        }
+        if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, "text/plain", "Method Not Allowed");
+            return;
+        }
+        try {
+            Path configPath = Paths.get(CONFIG_PATH);
+            JSONObject config = Files.isRegularFile(configPath)
+                    ? JSON.parseObject(new String(Files.readAllBytes(configPath), StandardCharsets.UTF_8))
+                    : new JSONObject();
+            Set<Path> indexes = agentResourceBrowser.memoryIndexes(
+                    com.mola.cmd.proxy.app.utils.CmdProxyHome.resolve("memory"), config.getJSONArray("robots"));
+            JSONObject response = new JSONObject(true);
+            response.put("ok", true);
+            response.putAll(com.mola.cmd.proxy.app.acp.memory.MemoryFileStore.refreshVectorIndexes(indexes));
+            sendResponse(exchange, 202, "application/json", response.toJSONString());
+        } catch (IllegalStateException disabled) {
+            sendResponse(exchange, 422, "application/json",
+                    apiError("EMBEDDING_DISABLED", disabled.getMessage()).toJSONString());
+        } catch (IOException | RuntimeException failure) {
+            logger.warn("读取待更新的记忆索引失败", failure);
+            sendResponse(exchange, 422, "application/json",
+                    apiError("EMBEDDING_INDEX_FAILED", "无法读取记忆目录，请稍后重试").toJSONString());
+        }
+    }
+
+    private void handleMemoryEmbeddingTest(HttpExchange exchange) throws IOException {
+        if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, "text/plain", "Method Not Allowed");
+            return;
+        }
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        try {
+            JSONObject draft = JSON.parseObject(readBody(exchange, 16L * 1024L));
+            if (draft == null) throw new IllegalArgumentException("请填写 Embedding 模型配置");
+            int dimensions = com.mola.cmd.proxy.app.acp.memory.MemoryEmbeddingSettings.test(draft);
+            JSONObject response = new JSONObject(true);
+            response.put("ok", true);
+            response.put("dimensions", dimensions);
+            sendResponse(exchange, 200, "application/json", response.toJSONString());
+        } catch (IllegalArgumentException | com.alibaba.fastjson.JSONException invalid) {
+            sendResponse(exchange, 400, "application/json", apiError("INVALID_EMBEDDING_CONFIG",
+                    invalid instanceof IllegalArgumentException ? invalid.getMessage() : "Embedding 配置格式无效").toJSONString());
+        } catch (IOException unavailable) {
+            String message = unavailable.getMessage();
+            sendResponse(exchange, 422, "application/json", apiError("EMBEDDING_UNAVAILABLE",
+                    message != null && message.startsWith("Embedding ") ? message : "无法连接 Embedding 服务").toJSONString());
+        }
+    }
+
+    private void handleAgentMemoryRecall(HttpExchange exchange) throws IOException {
+        if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendResponse(exchange, 405, "text/plain", "Method Not Allowed");
+            return;
+        }
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        try {
+            AcpRobotParam robot = findConfiguredRobot(param(exchange, "robot"));
+            JSONObject request = JSON.parseObject(readBody(exchange, 16L * 1024L));
+            Object question = request == null ? null : request.get("question");
+            JSONObject result = agentResourceBrowser.simulateMemoryRecall(robot,
+                    question instanceof String ? (String) question : null);
+            sendResponse(exchange, 200, "application/json", result.toJSONString());
+        } catch (IllegalArgumentException | com.alibaba.fastjson.JSONException e) {
+            sendResponse(exchange, 400, "application/json",
+                    JSON.toJSONString(apiError("INVALID_RECALL_REQUEST", "请检查智能体和问题内容")));
+        } catch (Exception e) {
+            logger.warn("模拟记忆召回失败", e);
+            sendResponse(exchange, 500, "application/json",
+                    JSON.toJSONString(apiError("RECALL_FAILED", "无法读取记忆索引，请稍后重试")));
+        }
+    }
+
     private void handleAgentMemoryDream(HttpExchange exchange) throws IOException {
         String method = exchange.getRequestMethod();
         if (!"GET".equalsIgnoreCase(method) && !"POST".equalsIgnoreCase(method)) {
@@ -3151,9 +3260,8 @@ public class ConfigUiServer {
                 return;
             }
 
-            String updateBaseUrl = "https://" + CmdProxyConf.INSTANCE.getRemoteHost()
-                    + "/download/cmd-proxy.jar";
-            String expectedMd5 = downloadRemoteMd5(updateBaseUrl + ".md5");
+            String updateJarUrl = JarUpdateSource.jarUrl(Paths.get(CONFIG_PATH));
+            String expectedMd5 = downloadRemoteMd5(updateJarUrl + ".md5");
             String currentMd5 = calculateMd5(windowsJarUpdate == null
                     ? jarPath : windowsJarUpdate.comparisonJar());
             if (expectedMd5.equalsIgnoreCase(currentMd5)) {
@@ -3168,10 +3276,9 @@ public class ConfigUiServer {
             updateProgress = 0;
             updateMessage = "正在下载最新版本";
             updateStatus = "downloading";
-            String updateJarUrl = updateBaseUrl;
             logger.info("开始下载更新: {} -> {}", updateJarUrl, jarPath);
 
-            HttpsURLConnection conn = openUpdateConnection(updateJarUrl, 60000);
+            HttpURLConnection conn = JarUpdateSource.open(updateJarUrl, 60000);
             try {
                 int responseCode = conn.getResponseCode();
                 if (responseCode != 200) {
@@ -3248,7 +3355,7 @@ public class ConfigUiServer {
     }
 
     private String downloadRemoteMd5(String md5Url) throws Exception {
-        HttpsURLConnection conn = openUpdateConnection(md5Url, 10000);
+        HttpURLConnection conn = JarUpdateSource.open(md5Url, 10000);
         try {
             int responseCode = conn.getResponseCode();
             if (responseCode != 200) {
@@ -3269,24 +3376,6 @@ public class ConfigUiServer {
         } finally {
             conn.disconnect();
         }
-    }
-
-    private HttpsURLConnection openUpdateConnection(String targetUrl, int readTimeout)
-            throws Exception {
-        SSLContext sslContext = SSLContext.getInstance("TLS");
-        sslContext.init(null, new TrustManager[]{new X509TrustManager() {
-            public void checkClientTrusted(X509Certificate[] chain, String authType) {}
-            public void checkServerTrusted(X509Certificate[] chain, String authType) {}
-            public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-        }}, null);
-
-        HttpsURLConnection conn = (HttpsURLConnection) new URL(targetUrl).openConnection();
-        conn.setSSLSocketFactory(sslContext.getSocketFactory());
-        conn.setHostnameVerifier((hostname, session) -> true);
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(readTimeout);
-        conn.connect();
-        return conn;
     }
 
     static String parseMd5(String content) throws IOException {

@@ -6,7 +6,9 @@
 
 范围由服务端配置和运行态决定：Starweave 仅同实例 Starweave；MolaChat 仅同实例同一 owner 的 MolaChat 普通成员和团队成员。不会因为共享来源 Robot 而跨团队或跨渠道混合身份。身份不能确认时失败，不退回全局目录。agent_ref 是实例、渠道、owner、普通/团队身份的稳定不透明引用，显示名称或 session ID 变化不改变引用；修改普通智能体配置名可能改变其逻辑身份，需要重新查询。
 
-返回 `agents`、`observed_at`。每项包括 agent_ref、instance_id、agent_id（来源智能体 ID）、agent（来源名称）、display_name、scope（main/team）、enabled、state、is_self、execution_location、connection_state、task_assignable、current_session。团队成员额外含 team_id、team_name、member_id、is_captain 和 team_state。
+返回 `agents`、`observed_at`。每项包括 agent_ref、instance_id、agent_id（来源智能体 ID）、agent（来源名称）、display_name、description、scope（main/team）、enabled、state、is_self、execution_location、connection_state、task_assignable、current_session。团队成员额外含 team_id、team_name、member_id、is_captain 和 team_state。
+
+`description` 是字符串。普通 Agent 和会话副本使用智能体配置的签名描述。团队成员优先使用队伍页面保存的成员职责（`remark`），空白时使用来源智能体的签名描述。签名缺失时返回空字符串。
 
 状态复用 CREATED、STARTING、READY、BUSY、SLEEP、ERROR、CLOSING、CLOSED；无客户端为 NOT_STARTED，远程已断线为 UNKNOWN。连接断开与禁用配置单独表达。task_assignable 只表示查询时符合任务分配条件，发布时仍重新校验；MolaChat 条目为 false。队长模式仅队长可以作为任务目标，混合团队沿用现有任务系统限制。
 

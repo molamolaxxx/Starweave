@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -172,6 +173,68 @@ public class AgentResourceBrowserTest {
         assertNull(findFile(robotNodes, "workspace_detail.md"));
         assertNull(findFile(robotNodes, "archived.md"));
         assertRejectedMemoryPath(browser, robotScoped, "r0/archive/archived.md");
+    }
+
+    @Test
+    public void discoversManualRefreshScopesWithoutIncludingArchivedIndexes() throws Exception {
+        Path base = temporaryFolder.newFolder("default-memory").toPath();
+        Path shared = Files.createDirectories(base.resolve("workspace")).resolve("MEMORY_INDEX.json");
+        Path isolated = Files.createDirectories(base.resolve("workspace/agent")).resolve("MEMORY_INDEX.json");
+        Path archive = Files.createDirectories(base.resolve("workspace/archive")).resolve("MEMORY_INDEX.json");
+        for (Path path : java.util.Arrays.asList(shared, isolated, archive)) Files.createFile(path);
+
+        Path workspace = temporaryFolder.newFolder("custom-refresh-workspace").toPath();
+        Path custom = temporaryFolder.newFolder("custom-memory").toPath();
+        AcpRobotParam robot = robot("custom-agent", workspace, "CODEX_ACP");
+        MemoryConfig config = new MemoryConfig();
+        config.setBaseDir(custom.toString());
+        config.setScope("robot");
+        robot.setMemory(config);
+        AgentResourceBrowser browser = new AgentResourceBrowser();
+        Path userIndex = Files.createDirectories(browser.roots(robot, "memory").get(0).path)
+                .resolve("MEMORY_INDEX.json");
+        Files.createFile(userIndex);
+        JSONArray robots = new JSONArray();
+        robots.add(com.alibaba.fastjson.JSON.toJSON(robot));
+        assertEquals(new java.util.HashSet<>(java.util.Arrays.asList(shared, isolated, userIndex)),
+                browser.memoryIndexes(base, robots));
+    }
+
+    @Test
+    public void simulatesConfiguredFirstRecallInRobotScopeWithoutMigratingIndex() throws Exception {
+        Path workspace = temporaryFolder.newFolder("recall-workspace").toPath();
+        Path memoryBase = temporaryFolder.newFolder("recall-memory").toPath();
+        AcpRobotParam robot = robot("recall-agent", workspace, "CODEX_ACP");
+        MemoryConfig config = new MemoryConfig();
+        config.setBaseDir(memoryBase.toString());
+        config.setScope("robot");
+        config.setRecallLimit(1);
+        robot.setMemory(config);
+
+        AgentResourceBrowser browser = new AgentResourceBrowser();
+        Path scope = browser.roots(robot, AgentResourceBrowser.MEMORY).get(0).path;
+        Files.createDirectories(scope);
+        Path index = scope.resolve("MEMORY_INDEX.json");
+        byte[] stored = ("{\"version\":1,\"memories\":["
+                + "{\"id\":\"pinned\",\"title\":\"固定偏好\",\"retention\":\"PINNED\"},"
+                + "{\"id\":\"fallback\",\"title\":\"无关记录\",\"importance\":5},"
+                + "{\"id\":\"relevant\",\"title\":\"ConfigUI 移动端布局\",\"summary\":\"窄屏适配\"}]}")
+                .getBytes(StandardCharsets.UTF_8);
+        Files.write(index, stored);
+
+        JSONObject result = browser.simulateMemoryRecall(robot, "ConfigUI 移动端布局");
+        JSONArray rows = result.getJSONArray("results");
+        assertEquals(1, result.getIntValue("limit"));
+        assertEquals(2, rows.size());
+        assertTrue(rows.getJSONObject(0).getBooleanValue("pinned"));
+        assertEquals("ConfigUI 移动端布局", rows.getJSONObject(1).getString("title"));
+        assertArrayEquals(stored, Files.readAllBytes(index));
+        assertTrue(Files.notExists(scope.resolve("backups")));
+
+        config.setRecallLimit(2);
+        assertEquals(3, browser.simulateMemoryRecall(robot, "ConfigUI").getJSONArray("results").size());
+        config.setScope("workspace");
+        assertTrue(browser.simulateMemoryRecall(robot, "ConfigUI").getJSONArray("results").isEmpty());
     }
 
     private void assertRejectedMemoryPath(AgentResourceBrowser browser,

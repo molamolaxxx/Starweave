@@ -4,6 +4,7 @@ import com.mola.cmd.proxy.app.acp.memory.model.MemoryConfig;
 import com.mola.cmd.proxy.app.acp.subagent.model.SubAgentRef;
 import com.mola.cmd.proxy.app.acp.talkto.model.ContactRef;
 
+import com.mola.cmd.proxy.app.acp.starweave.StarweaveIdentity;
 import java.util.List;
 import java.util.Collections;
 
@@ -19,12 +20,13 @@ public class AcpRobotParam {
     public void setRemotePlatform(String remotePlatform) { this.remotePlatform = remotePlatform; }
     private String agentProvider = "KIRO_CLI";
     private String providerVersion;
+    private String kiroAgentEngine;
     private boolean abilityAutoRefresh = true;
     private List<SubAgentRef> subAgents;
     private boolean onlySubAgent;
     private boolean onlyTeamMember;
-    /** Owners allowed to borrow this robot as a remote mixed-Team fragment source. */
-    private List<String> teamSharedWithChatterIds;
+    /** Stable Starweave instance IDs allowed to use this agent remotely. */
+    private List<String> sharedWithInstanceIds;
     private boolean scheduleEnabled = false;
     private boolean observationEnabled = false;
 
@@ -56,6 +58,10 @@ public class AcpRobotParam {
         this.workDir = workDir;
         this.avatar = avatar;
     }
+
+    private transient AcpRobotParam runtimeSource;
+    public AcpRobotParam runtimeSource() { return runtimeSource == null ? this : runtimeSource; }
+    public void useRuntimeSource(AcpRobotParam source) { runtimeSource = source; }
 
     public String getName() {
         return name;
@@ -94,7 +100,7 @@ public class AcpRobotParam {
         if ("CLAUDE_AGENT_ACP".equalsIgnoreCase(agentProvider)) {
             return "img/claude.png";
         }
-        if ("CODEX_ACP".equalsIgnoreCase(agentProvider)) {
+        if ("CODEX_ACP".equalsIgnoreCase(agentProvider) || "CODEX".equalsIgnoreCase(agentProvider)) {
             return "img/codex.png";
         }
         if ("DEEPSEEK_HARNESS_ACP".equalsIgnoreCase(agentProvider)) {
@@ -140,15 +146,18 @@ public class AcpRobotParam {
     }
 
     public String getAgentProvider() {
-        return agentProvider;
+        return com.mola.cmd.proxy.app.acp.acpclient.agent.AgentProviderType.migrateLegacyProvider(agentProvider);
     }
 
     public void setAgentProvider(String agentProvider) {
-        this.agentProvider = agentProvider;
+        this.agentProvider = com.mola.cmd.proxy.app.acp.acpclient.agent.AgentProviderType.migrateLegacyProvider(agentProvider);
     }
 
     public String getProviderVersion() { return providerVersion; }
     public void setProviderVersion(String providerVersion) { this.providerVersion = providerVersion; }
+
+    public String getKiroAgentEngine() { return kiroAgentEngine; }
+    public void setKiroAgentEngine(String kiroAgentEngine) { this.kiroAgentEngine = kiroAgentEngine; }
 
     public List<SubAgentRef> getSubAgents() {
         return subAgents;
@@ -181,22 +190,22 @@ public class AcpRobotParam {
         this.onlyTeamMember = onlyTeamMember;
     }
 
-    public List<String> getTeamSharedWithChatterIds() {
-        return teamSharedWithChatterIds == null
-                ? Collections.emptyList() : Collections.unmodifiableList(teamSharedWithChatterIds);
+    public List<String> getSharedWithInstanceIds() {
+        return sharedWithInstanceIds == null
+                ? Collections.emptyList() : Collections.unmodifiableList(sharedWithInstanceIds);
     }
 
-    public void setTeamSharedWithChatterIds(List<String> teamSharedWithChatterIds) {
-        this.teamSharedWithChatterIds = teamSharedWithChatterIds;
+    public void setSharedWithInstanceIds(List<String> sharedWithInstanceIds) {
+        this.sharedWithInstanceIds = sharedWithInstanceIds == null ? Collections.emptyList()
+                : sharedWithInstanceIds.stream().filter(java.util.Objects::nonNull)
+                .map(String::trim).filter(StarweaveIdentity::isValidInstanceId)
+                .distinct().collect(java.util.stream.Collectors.toList());
     }
 
     public boolean isTeamSharedWith(String ownerChatterId) {
-        if (ownerChatterId == null) return false;
-        String owner = ownerChatterId.trim();
-        for (String allowed : getTeamSharedWithChatterIds()) {
-            if (allowed != null && owner.equals(allowed.trim())) return true;
-        }
-        return false;
+        return ownerChatterId != null
+                && ownerChatterId.startsWith(StarweaveIdentity.OWNER_PREFIX)
+                && getSharedWithInstanceIds().contains(ownerChatterId.substring(StarweaveIdentity.OWNER_PREFIX.length()));
     }
 
     public boolean isScheduleEnabled() {

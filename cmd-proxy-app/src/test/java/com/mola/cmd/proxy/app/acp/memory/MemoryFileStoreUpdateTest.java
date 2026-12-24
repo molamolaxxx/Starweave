@@ -167,16 +167,50 @@ public class MemoryFileStoreUpdateTest {
         byte[] unrelated = "unrelated record".getBytes(StandardCharsets.UTF_8);
         Files.write(target, unrelated);
         MemoryIndex working = store.loadIndex(workspace);
-        try {
-            store.updateMemory(workspace, working, working.getMemories().get(0), next -> next.setTitle("occupied"));
-            fail("collision must be rejected");
-        } catch (IllegalStateException expected) {
-            assertTrue(expected.getCause().getMessage().contains("target already exists"));
-        }
-        assertEquals(original.getFile(), currentEntry().getFile());
-        assertEquals(original.getTitle(), working.getMemories().get(0).getTitle());
+        store.updateMemory(workspace, working, working.getMemories().get(0), next -> next.setTitle("occupied"));
+        Path renamed = target.resolveSibling("project_occupied[1].md");
+        assertEquals(renamed, Paths.get(currentEntry().getFile()));
+        assertEquals(renamed, Paths.get(working.getMemories().get(0).getFile()));
         org.junit.Assert.assertArrayEquals(unrelated, Files.readAllBytes(target));
-        assertTrue(Files.exists(Paths.get(original.getFile())));
+        assertFalse(Files.exists(Paths.get(original.getFile())));
+        Files.delete(target);
+        store.updateMemory(workspace, working, working.getMemories().get(0), next -> next.setSummary("update"));
+        assertEquals(renamed, Paths.get(currentEntry().getFile()));
+    }
+
+    @Test
+    public void uuidMigrationPreservesBytesAndRollsBackOnIndexFailure() throws Exception {
+        MemoryIndex index = store.loadIndex(workspace);
+        MemoryEntry entry = index.getMemories().get(0);
+        Path file = Paths.get(entry.getFile());
+        Path uuid = file.resolveSibling(entry.getId() + ".md");
+        Files.move(file, uuid);
+        byte[] contents = Files.readAllBytes(uuid);
+        Files.write(file, new byte[]{42});
+        entry.setSourceType("EXTRACTED");
+        entry.setFile(uuid.toString());
+        store.saveIndex(workspace,index);
+        MemoryFileStore readOnly = new MemoryFileStore(temporaryFolder.getRoot().toPath()
+                .resolve("memory").toString(), null, false);
+        assertEquals(uuid.toString(), readOnly.loadIndex(workspace).getMemories().get(0).getFile());
+        Path destination = file.resolveSibling("project_安全更新[1].md");
+        try {
+            faultStore("MEMORY_INDEX.json", false, false).loadIndex(workspace);
+            fail("migration must report index failure");
+        } catch (IllegalStateException expected) {
+            assertTrue(expected.getCause().getMessage().contains("injected"));
+        }
+        assertFalse(Files.exists(destination));
+        org.junit.Assert.assertArrayEquals(contents, Files.readAllBytes(uuid));
+        assertEquals(uuid.toString(), readOnly.loadIndex(workspace).getMemories().get(0).getFile());
+        MemoryEntry migrated = currentEntry();
+        assertEquals(destination.toString(), migrated.getFile());
+        assertEquals(entry.getId(),migrated.getId());
+        assertEquals(entry.getRevision(),migrated.getRevision());
+        assertFalse(Files.exists(uuid));
+        org.junit.Assert.assertArrayEquals(contents, Files.readAllBytes(destination));
+        org.junit.Assert.assertArrayEquals(new byte[]{42}, Files.readAllBytes(file));
+        assertEquals(destination.toString(), currentEntry().getFile());
     }
 
     @Test

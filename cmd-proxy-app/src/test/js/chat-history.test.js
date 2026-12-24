@@ -50,6 +50,17 @@ test('refreshing latest page retains loaded history without duplicating streamed
  c.api=async()=>response([{eventSeq:151,type:'ASSISTANT_MESSAGE_DELTA',turnId:'turn',messageId:'assistant:151',payload:{text:'hello world'}}],{replayAfter:152});
  await c.loadStarweaveSnapshot();const items=c.reduceStarweaveEvents(c.starSessions.events);assert.equal(items.length,2);assert.equal(items[1].text,'hello world');
 });
+test('live incoming agent communication refreshes the session sidebar',()=>{
+ const c=fixture(),refreshes=[];
+ c.loadStarweaveSessions=notify=>refreshes.push(notify);
+ c.setTimeout=callback=>callback();
+ const base={groupId:'g',sessionId:'s',generation:1,type:'TALK_TO_EVENT'};
+ c.appendStarweaveEvent({...base,eventSeq:1,payload:{eventType:'TALK_TO_SEND'}},true);
+ c.appendStarweaveEvent({...base,eventSeq:2,payload:{eventType:'TALK_TO_RECEIVE'}},false);
+ assert.deepEqual(refreshes,[]);
+ c.appendStarweaveEvent({...base,eventSeq:3,payload:{eventType:'TALK_TO_RECEIVE',content:'收到测试消息'}},true);
+ assert.deepEqual(refreshes,[false]);
+});
 test('team first page and stream do not wait for context or session listing',async()=>{
  const c=fixture();const metadata=deferred();let connected=0;c.connectTeamSessionStream=()=>connected++;
  c.teamSessionPost=async(action,body)=>action==='history'?{sessionId:'ts',messages:[{messageId:'u',role:'USER',content:'hi'}],replayAfter:200,hasMore:true,olderCursor:'older'}:metadata.promise;

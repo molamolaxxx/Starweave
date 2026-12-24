@@ -1,0 +1,4 @@
+interface:
+  display_name: "部署 Starweave 中心节点"
+  short_description: "构建、部署及验收 Starweave 中心节点和公网下载制品"
+  default_prompt: "使用 $cmd-proxy-center-deploy 构建当前工作区并部署中心节点。"

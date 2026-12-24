@@ -264,13 +264,13 @@ public class AcpClientRegistry {
     }
 
     /** Current MAIN session lookup and observation admission share the lifecycle lock. */
-    public boolean sendObservation(String groupId, String prompt) {
+    public boolean sendObservation(String groupId, String prompt, String name, String summary) {
         synchronized (sessionLock(groupId)) {
             AcpClient client = clients.get(groupId);
             if (client == null || client.getRobotParam() == null
                     || !client.getRobotParam().isObservationEnabled()) return false;
             if (wakeForRequest(client) != null || client.getState() != AbstractAcpClient.State.READY) return false;
-            return client.trySendObservation(prompt);
+            return client.trySendObservation(prompt, name, summary);
         }
     }
 

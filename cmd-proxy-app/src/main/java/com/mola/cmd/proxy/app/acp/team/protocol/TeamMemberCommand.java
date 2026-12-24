@@ -16,6 +16,8 @@ public final class TeamMemberCommand {
     private List<Map<String, String>> files;
     private String sessionId;
     private Integer limit;
+    private boolean includeLatestInput;
+    public boolean isIncludeLatestInput() { return includeLatestInput; }
     private String before;
     public String getBefore() { return before; }
     private String path;

@@ -2,7 +2,7 @@ package com.mola.cmd.proxy.app.acp.acpclient.agent;
 
 import java.net.URI;
 
-/** Robot-scoped configuration; credentials never fall back to global Pi/OpenAI settings. */
+/** Model settings and credentials for one StarCore agent. */
 public class EmbeddedPiConfig {
     private String stateId;
     private String baseUrl = "https://api.deepseek.com";
@@ -22,9 +22,9 @@ public class EmbeddedPiConfig {
     public void setMaxTokens(int value) { maxTokens = value; }
 
     public void validate(String model) {
-        if (model == null || model.trim().isEmpty()) throw new IllegalArgumentException("内嵌 Pi 需要配置模型");
+        if (model == null || model.trim().isEmpty()) throw new IllegalArgumentException("星核需要配置模型");
         if (apiKey == null || apiKey.trim().isEmpty() || "********".equals(apiKey)) {
-            throw new IllegalArgumentException("内嵌 Pi 需要配置独立 API Key");
+            throw new IllegalArgumentException("星核需要配置独立 API Key");
         }
         try {
             URI uri = new URI(baseUrl == null ? "" : baseUrl.trim());
@@ -39,7 +39,7 @@ public class EmbeddedPiConfig {
             throw new IllegalArgumentException("上下文窗口必须大于最大输出 Token 数，并预留至少 512 Token");
         }
         if (stateId != null && !stateId.matches("[a-zA-Z0-9_-]{1,80}")) {
-            throw new IllegalArgumentException("内嵌 Pi stateId 无效");
+            throw new IllegalArgumentException("星核 stateId 无效");
         }
     }
 }

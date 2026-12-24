@@ -18,6 +18,16 @@ public interface MemoryManagerBridge {
      */
     String buildMemoryPrompt(String workspacePath);
 
+    default String buildMemoryPrompt(String workspace, String query, MemoryPromptState state, boolean full) {
+        return full ? buildMemoryPrompt(workspace) : "";
+    }
+
+    default boolean canReadMemory() { return false; }
+
+    default String memoryTool(String workspace, String tool, com.google.gson.JsonObject args) throws Exception {
+        throw new IllegalStateException("Memory read unavailable");
+    }
+
     /**
      * 提交增量记忆提取任务到异步队列。
      * 只分析上次提取之后的新对话。每 N 轮触发时使用。

@@ -22,6 +22,20 @@ public class AgentModelCatalogTest {
     public final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @Test
+    public void cachedCodexNamesKeepEffortWithoutAudioLabel() throws Exception {
+        Path file = temporaryFolder.newFolder("codex").toPath().resolve("models.json");
+        JSONObject request = request();
+        request.put("provider", "CODEX");
+        new AgentModelCatalog(file).replaceLive(request, Arrays.asList(
+                new AgentModelCatalog.ModelEntry("astra", "Astra · 音频"),
+                new AgentModelCatalog.ModelEntry("astra[medium]", "Astra · 音频 · medium")), "live");
+        com.alibaba.fastjson.JSONArray models = new AgentModelCatalog(file).snapshot(request).getJSONArray("models");
+        assertEquals("Astra", models.getJSONObject(0).getString("name"));
+        assertEquals("Astra · medium", models.getJSONObject(1).getString("name"));
+        assertEquals("astra[medium]", models.getJSONObject(1).getString("id"));
+    }
+
+    @Test
     public void mergesAcpDiscoveryConfiguredValuesAndPersistentHistory() throws Exception {
         Path file = temporaryFolder.newFolder("catalog").toPath().resolve("models.json");
         AgentModelCatalog catalog = new AgentModelCatalog(file);
@@ -60,6 +74,24 @@ public class AgentModelCatalogTest {
                 .map(value -> (JSONObject) value)
                 .filter(value -> "gpt-live".equals(value.getString("id")))
                 .findFirst().get().getString("source"));
+    }
+
+    @Test
+    public void keepsKiroModelChoicesScopedToConfiguredEngine() throws Exception {
+        Path file = temporaryFolder.newFolder("kiro-engines").toPath().resolve("models.json");
+        AgentModelCatalog catalog = new AgentModelCatalog(file);
+        AcpRobotParam robot = new AcpRobotParam();
+        robot.setKiroAgentEngine("v3");
+        robot.setWorkDir("/workspace/demo");
+        catalog.recordAcpResponse(robot, JsonParser.parseString("{\"result\":{\"configOptions\":["
+                + "{\"id\":\"model\",\"options\":[{\"value\":\"v3-model\"}]}]}}").getAsJsonObject());
+        JSONObject request = new JSONObject();
+        request.put("provider", "KIRO_CLI");
+        request.put("workDir", robot.getWorkDir());
+        request.put("kiroAgentEngine", "v3");
+        assertEquals("v3-model", catalog.snapshot(request).getJSONArray("models").getJSONObject(0).getString("id"));
+        request.put("kiroAgentEngine", "v2");
+        assertTrue(catalog.snapshot(request).getJSONArray("models").isEmpty());
     }
 
     @Test

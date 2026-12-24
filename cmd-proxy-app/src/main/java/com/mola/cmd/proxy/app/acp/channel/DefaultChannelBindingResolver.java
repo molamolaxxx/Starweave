@@ -5,6 +5,7 @@ import com.mola.cmd.proxy.app.acp.acpclient.AcpClientRegistry;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelBinding;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelEvent;
 import com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher;
+import com.mola.cmd.proxy.app.acp.starweave.StarweaveSessionApiBridge;
 import com.mola.cmd.proxy.app.acp.team.TeamManager;
 import com.mola.cmd.proxy.app.acp.team.model.TeamDefinition;
 import com.mola.cmd.proxy.app.acp.team.model.TeamMemberDefinition;
@@ -57,6 +58,24 @@ public final class DefaultChannelBindingResolver implements ChannelBindingResolv
         if (binding == null) return null;
         if (ChannelBinding.TYPE_MAIN.equals(binding.getType())) {
             String groupId = trim(binding.getGroupId());
+            if (event != null && StarweaveSessionApiBridge.isPrimaryGroup(groupId)) {
+                try {
+                    if (binding.isCreateConversationReplica()) {
+                        String chatType = event.getReplyRoute().getChatType();
+                        String chatId = conversationAddress(event);
+                        if (chatId.isEmpty()) return null;
+                        String title = trim(event.getConversationName());
+                        if (title.isEmpty()) title = "group".equals(chatType) ? "企微群聊" : event.getSenderDisplayName();
+                        groupId = StarweaveSessionApiBridge.openChannelReplica(
+                                groupId, event.getChannelId(), chatType, chatId, title).getString("groupId");
+                    } else if (mainRegistry.getClient(groupId) == null) {
+                        StarweaveSessionApiBridge.openChannelPrimary(groupId);
+                    }
+                } catch (Exception e) {
+                    logger.warn("Unable to open channel session, channelId={}", event.getChannelId(), e);
+                    return null;
+                }
+            }
             AcpClient client = mainRegistry.getClient(groupId);
             return client == null ? null
                     : new ChannelBoundTarget(client, mainDispatcher, groupId, groupId);

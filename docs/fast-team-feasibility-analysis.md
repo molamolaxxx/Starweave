@@ -407,8 +407,7 @@ FAILED                 DELETING
 - 禁止 remote-only；详细协议、文件和验收以
   [混选 MVP 基线](fast-team-remote-mixed-mvp.md) 为准。
 
-2026-08-08 开工契约：远程授权不复用 `visibleChatterIds`，由来源 Robot 的
-`teamSharedWithChatterIds` 明确授权，remote discovery 独立发布
+远程授权由来源 Robot 的 `sharedWithInstanceIds` 按环境实例 ID 指定，remote discovery 独立发布
 `remoteTeamMemberSources`。fragment 复用 `TeamDefinition/TeamManager/TeamStore`
 和既有 runtime；schemaVersion=1 增量增加 `mixedPlacement/roster`；跨实例 talkTo
 使用 `TALK_TO_ROUTE_REQUEST` 加目标命令 `acpTeamTalkToDeliver`。

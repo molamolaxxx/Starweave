@@ -19,6 +19,9 @@ public final class AgentDirectoryService {
         return surface+"\n"+owner;
     }
     public static String reference(JSONObject row){return "agent_"+digest(text(row,"instance_id")+"\n"+boundary(row)+"\n"+text(row,"scope")+"\n"+text(row,"logical_id")+"\n"+text(row,"team_id")+"\n"+text(row,"member_id"));}
+    public static String remoteReference(String home,String instance,String name) {
+        return "agent_" + digest("remote/main\n" + home + "\n" + instance + "\n" + name);
+    }
     private static String digest(String value){try{byte[] bytes=MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));StringBuilder s=new StringBuilder();for(byte b:bytes)s.append(String.format("%02x",b&255));return s.toString();}catch(Exception e){throw new IllegalStateException(e);}}
     private JSONObject self(JSONArray rows,String logicalId){
         JSONObject result=null;for(Object item:rows){JSONObject row=(JSONObject)item;if(logicalId.equals(row.getString("logical_id"))){if(result!=null)throw new IllegalStateException("Ambiguous Agent identity");result=row;}}
@@ -30,6 +33,7 @@ public final class AgentDirectoryService {
             JSONObject copy=JSONObject.parseObject(row.toJSONString());copy.put("agent_ref",reference(row));copy.put("is_self",logicalId.equals(row.getString("logical_id")));
             copy.remove("visibility_surface");copy.remove("owner_id");copy.remove("logical_id");copy.remove("history_namespace");copy.remove("task_target");
             JSONObject session=copy.getJSONObject("current_session");if(session!=null&&!allowsNamespace(rows,access,row.getString("history_namespace"))){session.put("session_ref",null);session.put("history_available",false);session.put("history_unavailable_reason","会话存储归属无法唯一确认");}
+            copy.put("environment","本地");
             agents.add(copy);
         }
         agents.sort(Comparator.comparing(item->((JSONObject)item).getString("agent_ref")));

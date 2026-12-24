@@ -38,7 +38,7 @@ public class TeamGrantRevocationCleanupTest {
                 "instance-b", "acp-Remote_Robot");
         AcpRobotParam robot = new AcpRobotParam();
         robot.setName("Remote Robot");
-        robot.setTeamSharedWithChatterIds(Collections.singletonList("owner-1"));
+        robot.setSharedWithInstanceIds(Collections.singletonList("1"));
         Map<String, AcpRobotParam> sources = new HashMap<>();
         sources.put(sharedGroup, robot);
         TeamClientRegistry registry = new TeamClientRegistry();
@@ -47,7 +47,7 @@ public class TeamGrantRevocationCleanupTest {
         TeamManager manager = new TeamManager(store, registry,
                 new MapTeamSourceRobotResolver(sources), events::add);
         TeamCreateCommand create = new TeamCreateCommand(
-                "1", "create-1", "team-1", "owner-1", "Mixed",
+                "1", "create-1", "team-1", "starweave-1", "Mixed",
                 Collections.singletonList(new TeamMemberCreateSpec(
                         "remote-1", "acp-Remote_Robot", sharedGroup, 1)),
                 true, java.util.Arrays.asList(
@@ -70,7 +70,7 @@ public class TeamGrantRevocationCleanupTest {
         client.setClientState(AbstractAcpClient.State.BUSY);
         assertTrue(registry.register("team-1", "remote-1", client));
 
-        robot.setTeamSharedWithChatterIds(Collections.emptyList());
+        robot.setSharedWithInstanceIds(Collections.emptyList());
         manager.reconcileRevokedGrants();
 
         assertTrue(manager.isRevokedGrantCleanupPending("team-1"));
@@ -107,7 +107,7 @@ public class TeamGrantRevocationCleanupTest {
 
         private TestClient(TeamMemberDefinition member, TeamDefinition team) {
             super(".", AcpClientIdentity.team(member.getAcpClientId(),
-                    team.getTransportGroup(), "team/team-1/remote-1", "owner-1",
+                    team.getTransportGroup(), "team/team-1/remote-1", "starweave-1",
                     "team-1", "remote-1", member.getSourceRobotName()), robot());
             setSessionId("session-1");
         }

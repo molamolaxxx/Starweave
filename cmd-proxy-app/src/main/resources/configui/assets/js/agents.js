@@ -5,35 +5,39 @@ function openRobotDialog(idx,mode){
 resetWorkDirCheck();
 robotDialogMode=mode==='copy'?'copy':(idx>=0?'edit':'add');robotDialogSourceIndex=idx;editIdx=robotDialogMode==='edit'?idx:-1;
 robotMemoryModelAutoSelect=robotDialogMode==='add';robotMemoryModelAutoValue='';
-var r=idx>=0?JSON.parse(JSON.stringify(config.robots[idx])):{name:'',signature:'',workDir:'',agentProvider:'JAVA_PI_ACP',avatar:'',enabled:true,abilityAutoRefresh:true,onlySubAgent:false,onlyTeamMember:false,teamSharedWithChatterIds:[],scheduleEnabled:true,observationEnabled:true,autoSleep:{enabled:true,idleMinutes:30},autoNewSession:{enabled:false,checkIntervalMinutes:360,idleMinutes:180},memory:{readEnabled:true,writeEnabled:true,scope:'workspace',executionMode:'model',extractIntervalTurns:5,indexMaxLines:200,maxEntriesPerProject:30,projectExpireDays:30,subClientTimeout:120,dreamEnabled:true,dreamMinHours:24,dreamMinSessions:5},subAgents:[],contacts:[]};
+var r=idx>=0?JSON.parse(JSON.stringify(config.robots[idx])):{name:'',signature:'',workDir:'',agentProvider:'JAVA_PI_ACP',avatar:'',enabled:true,abilityAutoRefresh:true,onlySubAgent:false,onlyTeamMember:false,sharedWithInstanceIds:[],scheduleEnabled:true,observationEnabled:true,autoSleep:{enabled:true,idleMinutes:30},autoNewSession:{enabled:false,checkIntervalMinutes:360,idleMinutes:180},memory:{readEnabled:true,writeEnabled:true,scope:'workspace',executionMode:'model',extractIntervalTurns:5,capacity:2000,recallPolicyVersion:2,recallLimit:20,recallTokenBudget:2000,dynamicRecallEnabled:true,subClientTimeout:120,dreamEnabled:true,dreamMinHours:24,dreamMinSessions:5},subAgents:[],contacts:[]};
 if(r.agentProvider==='REMOTE_STARCORE_ACP'&&robotDialogMode==='copy'){showSnackbar('远程星核请使用新的 name 从 SDK 注册');return}
 if(robotDialogMode==='copy')r.name=nextRobotCopyName(r.name);
-if(!r.memory)r.memory={readEnabled:true,writeEnabled:true,scope:'workspace',executionMode:'model',extractIntervalTurns:5,indexMaxLines:200,maxEntriesPerProject:30,projectExpireDays:30,subClientTimeout:120,dreamEnabled:true,dreamMinHours:24,dreamMinSessions:5};if(r.memory.enabled!==undefined&&r.memory.readEnabled===undefined){r.memory.readEnabled=r.memory.enabled;r.memory.writeEnabled=r.memory.enabled;delete r.memory.enabled;}
+// Preserve the existing ACP agent's effective policy only when editing it in place.
+var inheritCodexAccess=robotDialogMode==='edit'&&r.agentProvider==='CODEX_ACP'&&!r.permissionPolicy;
+if(!r.memory)r.memory={readEnabled:true,writeEnabled:true,scope:'workspace',executionMode:'model',extractIntervalTurns:5,capacity:2000,recallPolicyVersion:2,recallLimit:20,recallTokenBudget:2000,dynamicRecallEnabled:true,subClientTimeout:120,dreamEnabled:true,dreamMinHours:24,dreamMinSessions:5};if(r.memory.enabled!==undefined&&r.memory.readEnabled===undefined){r.memory.readEnabled=r.memory.enabled;r.memory.writeEnabled=r.memory.enabled;delete r.memory.enabled;}
 if(!r.autoNewSession)r.autoNewSession={enabled:false,checkIntervalMinutes:360,idleMinutes:180};
 if(!r.autoSleep)r.autoSleep={enabled:false,idleMinutes:30};
 dlgSubAgents=r.subAgents?r.subAgents.slice():[];
-dlgContacts=r.contacts?r.contacts.slice():[];
-dlgTeamSharedOwners=Array.from(new Set((r.teamSharedWithChatterIds||[]).map(function(v){return String(v).trim()}).filter(Boolean)));
+dlgContacts=(r.contacts||[]).filter(function(c){return !c.isRemote&&!c.remote&&!c.chatterId});
+dlgSharedInstanceIds=Array.from(new Set((r.sharedWithInstanceIds||[]).map(function(v){return String(v).trim()}).filter(Boolean)));
 document.getElementById('dlgTitle').textContent=robotDialogMode==='copy'?'复制智能体':(robotDialogMode==='edit'?'编辑智能体':'添加智能体');
 document.getElementById('robotDialogSubmit').innerHTML=robotDialogMode==='copy'?'<span class="material-icons">content_copy</span>复制智能体':'<span class="material-icons">save</span>保存智能体';
 var m=r.memory;
 var pi=r.embeddedPi||{baseUrl:'https://api.deepseek.com',apiKey:'',contextWindow:1000000,maxTokens:64000};
-var basicTab='<section class="robot-tab-panel active" data-robot-panel="basic" role="tabpanel"><div class="robot-tab-intro">设置智能体的名称、工作目录和展示信息。</div><div class="section-title">基本信息</div>'+
+var basicTab='<section class="robot-tab-panel active" data-robot-panel="basic" role="tabpanel"><div class="section-title">基本信息</div>'+
 '<div class="field-group"><label>名称 *</label><input type="text" id="dName" value="'+esc(r.name)+'"></div>'+
 '<div class="field-group"><label>签名描述</label><input type="text" id="dSig" value="'+esc(r.signature||'')+'"></div>'+
 '<div class="field-group work-dir-field"><div class="field-row"><div class="field-group"><label for="dWorkDir">工作目录 *</label><input type="text" id="dWorkDir" value="'+esc(r.workDir)+'" aria-describedby="workDirFeedback" oninput="resetWorkDirCheck()" onblur="checkWorkDir()" onchange="loadRobotModels(false)"></div><button type="button" class="btn btn-secondary btn-sm work-dir-picker" onclick="openDirPicker(\'dWorkDir\',\'选择工作目录\')" title="选择工作目录" aria-label="选择工作目录"><span class="material-icons">folder_open</span></button></div><div id="workDirFeedback" class="dir-feedback" role="status" aria-live="polite" hidden></div></div>'+
 '<div class="field-group"><label>头像 URL</label><input type="text" id="dAvatar" value="'+esc(r.avatar||'')+'"></div></section>';
-var agentTab='<section class="robot-tab-panel" data-robot-panel="agent" role="tabpanel"><div class="robot-tab-intro">选择智能体的运行引擎，并配置模型、认证、运行目录和网络代理。</div><div class="section-title">运行设置</div>'+
-'<div class="field-group"><label>运行引擎</label><select id="dProvider" onchange="onProviderChange()">'+(r.agentProvider==='REMOTE_STARCORE_ACP'?'<option value="REMOTE_STARCORE_ACP" selected>远程引擎 · 星核</option>':'')+'<option value="JAVA_PI_ACP"'+(r.agentProvider==='JAVA_PI_ACP'?' selected':'')+'>内嵌引擎 · 星核</option><option value="EMBEDDED_PI_ACP"'+(r.agentProvider==='EMBEDDED_PI_ACP'?' selected':'')+'>内嵌引擎 · Pi</option><option value="KIRO_CLI"'+(r.agentProvider==='KIRO_CLI'||!r.agentProvider?' selected':'')+'>Kiro CLI</option><option value="OPENCODE"'+(r.agentProvider==='OPENCODE'?' selected':'')+'>OpenCode</option><option value="CLAUDE_AGENT_ACP"'+(r.agentProvider==='CLAUDE_AGENT_ACP'?' selected':'')+'>Claude Agent · ACP</option><option value="CODEX_ACP"'+(r.agentProvider==='CODEX_ACP'?' selected':'')+'>Codex · ACP</option><option value="DEEPSEEK_HARNESS_ACP"'+(r.agentProvider==='DEEPSEEK_HARNESS_ACP'?' selected':'')+'>DeepSeek Harness · ACP · 实验性</option></select></div>'+
-'<div id="providerVersionGroup" style="'+(isNpmProvider(r.agentProvider)?'':'display:none')+'"><div class="field-row"><div class="field-group"><label>引擎版本</label><select id="dProviderVersion" onchange="loadRobotModels(false)">'+providerVersionOptions(r)+'</select><div style="color:#757575;font-size:12px;margin-top:6px" id="providerVersionHint">自动模式由后台每 6 小时检查并准备 latest；不会中断当前会话，下次启动智能体时生效。</div></div><button type="button" class="btn btn-secondary btn-sm" id="providerInstallBtn" onclick="installSelectedProviderVersion()" style="margin-bottom:18px"><span class="material-icons">system_update_alt</span>安装 / 更新</button></div><div id="providerInstallStatus" style="display:none;margin:-6px 0 16px"><div style="height:7px;background:#e5e7eb;border-radius:5px;overflow:hidden"><div id="providerInstallBar" style="height:100%;width:0;background:#625bd8;transition:width .25s"></div></div><div id="providerInstallMessage" style="font-size:12px;color:#647084;margin-top:6px"></div></div></div>'+
-'<div class="grid-2"><div class="field-group"><label>模型 (可选)</label><div class="model-picker-row"><div class="model-combobox" id="dModelCombobox"><input type="text" id="dModel" value="'+esc(r.model||'')+'" placeholder="留空使用默认模型" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="dModelMenu" autocomplete="off" onfocus="openRobotModelMenu(\'dModel\')" onclick="openRobotModelMenu(\'dModel\')" oninput="filterRobotModelMenu(\'dModel\')" onkeydown="handleRobotModelKeydown(\'dModel\',event)"><button type="button" class="model-combobox-toggle" onclick="toggleRobotModelMenu(\'dModel\',event)" title="展开模型列表" aria-label="展开模型列表" tabindex="-1"><span class="material-icons" aria-hidden="true">arrow_drop_down</span></button><div class="model-options" id="dModelMenu" role="listbox"></div></div><button type="button" class="btn btn-secondary btn-sm model-refresh-button" id="modelRefreshBtn" onclick="loadRobotModels(true)" title="刷新模型列表" aria-label="刷新模型列表"><span class="material-icons" aria-hidden="true">refresh</span></button></div><div style="color:#757575;font-size:12px;margin-top:6px" id="modelCatalogHint">正在读取模型列表...</div></div><div class="field-group" id="apiKeyGroup" style="'+((r.agentProvider==='CODEX_ACP'||r.agentProvider==='DEEPSEEK_HARNESS_ACP')?'':'display:none')+'"><label id="apiKeyLabel">'+(r.agentProvider==='DEEPSEEK_HARNESS_ACP'?'DeepSeek API Key':'OpenAI API Key')+'</label><input type="password" id="dApiKey" value="'+esc(r.apiKey||'')+'" placeholder="API Key" onchange="loadRobotModels(false)"></div></div>'+
-'<div class="field-row" id="codexHomeGroup" style="'+(r.agentProvider==='CODEX_ACP'?'':'display:none')+'"><div class="field-group"><label>Codex Home (可选)</label><input type="text" id="dCodexHome" value="'+esc(r.codexHome||'')+'" placeholder="留空使用 CODEX_HOME 或 ~/.codex" onchange="loadRobotModels(false)"></div><button class="btn btn-secondary btn-sm" onclick="openDirPicker(\'dCodexHome\',\'选择 Codex Home\')" style="margin-bottom:16px"><span class="material-icons">folder_open</span></button></div>'+
-'<div id="dshConfigGroup" style="'+(r.agentProvider==='DEEPSEEK_HARNESS_ACP'?'':'display:none')+'"><div class="grid-2"><div class="field-group"><label>运行模式</label><select id="dDshAgentPreset">'+dshPresetOptions(r.dshAgentPreset)+'</select></div><div class="field-group"><label>权限策略</label><select id="dPermissionPolicy"><option value="REJECT"'+((r.permissionPolicy||'REJECT')==='REJECT'?' selected':'')+'>拒绝越界（推荐）</option><option value="ALLOW_ONCE"'+(r.permissionPolicy==='ALLOW_ONCE'?' selected':'')+'>仅本次允许</option><option value="ALLOW_ALWAYS"'+(r.permissionPolicy==='ALLOW_ALWAYS'?' selected':'')+'>始终允许（高风险）</option></select></div></div><div class="field-group"><label>DeepSeek API Endpoint (可选)</label><input type="text" id="dDeepSeekBaseUrl" value="'+esc(r.deepSeekBaseUrl||'')+'" placeholder="留空使用官方端点" onchange="loadRobotModels(false)"></div><div class="field-row"><div class="field-group"><label>DSH Home (可选)</label><input type="text" id="dDshHome" value="'+esc(r.dshHome||'')+'" placeholder="留空时按智能体隔离到 CMD_PROXY_HOME/dsh" onchange="loadRobotModels(false)"></div><button class="btn btn-secondary btn-sm" onclick="openDirPicker(\'dDshHome\',\'选择 DSH Home\')" style="margin-bottom:16px"><span class="material-icons">folder_open</span></button></div><div class="field-group"><label>已加载 Profile Bundles（只读）</label><div class="chip-list">'+dshBundleView(r)+'</div><div style="color:#757575;font-size:12px;margin-top:8px">展示已保存 DSH Home 的实际加载顺序；插件管理暂不提供。</div></div><div style="color:#757575;font-size:12px;margin-bottom:12px">需要 Node.js 22+；默认使用 workspace-write 沙箱，暂不支持图片 prompt。</div></div>'+
+var agentTab='<section class="robot-tab-panel" data-robot-panel="agent" role="tabpanel"><div class="section-title">运行设置</div>'+
+'<div class="field-group"><label>运行引擎</label><select id="dProvider" onchange="onProviderChange()">'+(r.agentProvider==='REMOTE_STARCORE_ACP'?'<option value="REMOTE_STARCORE_ACP" selected>远程引擎 · 星核</option>':'')+'<option value="JAVA_PI_ACP"'+(r.agentProvider==='JAVA_PI_ACP'?' selected':'')+'>内嵌引擎 · 星核</option><option value="KIRO_CLI"'+(r.agentProvider==='KIRO_CLI'||!r.agentProvider?' selected':'')+'>Kiro CLI</option><option value="OPENCODE"'+(r.agentProvider==='OPENCODE'?' selected':'')+'>OpenCode</option><option value="CLAUDE_AGENT_ACP"'+(r.agentProvider==='CLAUDE_AGENT_ACP'?' selected':'')+'>Claude Agent · ACP</option><option value="CODEX"'+(r.agentProvider==='CODEX'?' selected':'')+'>Codex</option><option value="CODEX_ACP"'+(r.agentProvider==='CODEX_ACP'?' selected':'')+'>Codex · ACP</option><option value="DEEPSEEK_HARNESS_ACP"'+(r.agentProvider==='DEEPSEEK_HARNESS_ACP'?' selected':'')+'>DeepSeek Harness · ACP · 实验性</option></select></div>'+
+'<div id="kiroEngineGroup" class="field-group" style="'+(!r.agentProvider||r.agentProvider==='KIRO_CLI'?'':'display:none')+'"><label for="dKiroAgentEngine">Kiro ACP 引擎</label><select id="dKiroAgentEngine" onchange="loadRobotModels(false)"><option value="">跟随 Kiro CLI 设置</option><option value="v2"'+(r.kiroAgentEngine==='v2'?' selected':'')+'>V2</option><option value="v3"'+(r.kiroAgentEngine==='v3'?' selected':'')+'>V3</option></select></div>'+
+'<div id="providerVersionGroup" style="'+(isNpmProvider(r.agentProvider)?'':'display:none')+'"><div class="field-row"><div class="field-group"><label id="providerVersionLabel">'+(r.agentProvider==='CODEX'?'Codex CLI 版本':'引擎版本')+'</label><select id="dProviderVersion" onchange="loadRobotModels(false)">'+providerVersionOptions(r)+'</select><div style="color:#757575;font-size:12px;margin-top:6px" id="providerVersionHint">自动更新至最新版本，下次启动智能体时生效。</div></div><button type="button" class="btn btn-secondary btn-sm" id="providerInstallBtn" onclick="installSelectedProviderVersion()" style="margin-bottom:18px"><span class="material-icons">system_update_alt</span>安装 / 更新</button></div><div id="providerInstallStatus" style="display:none;margin:-6px 0 16px"><div style="height:7px;background:#e5e7eb;border-radius:5px;overflow:hidden"><div id="providerInstallBar" style="height:100%;width:0;background:#625bd8;transition:width .25s"></div></div><div id="providerInstallMessage" style="font-size:12px;color:#647084;margin-top:6px"></div></div></div>'+
+'<div class="grid-2"><div class="field-group"><label>模型 (可选)</label><div class="model-picker-row"><div class="model-combobox" id="dModelCombobox"><input type="text" id="dModel" value="'+esc(r.model||'')+'" placeholder="留空使用默认模型" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="dModelMenu" autocomplete="off" onfocus="openRobotModelMenu(\'dModel\')" onclick="openRobotModelMenu(\'dModel\')" oninput="filterRobotModelMenu(\'dModel\')" onkeydown="handleRobotModelKeydown(\'dModel\',event)"><button type="button" class="model-combobox-toggle" onclick="toggleRobotModelMenu(\'dModel\',event)" title="展开模型列表" aria-label="展开模型列表" tabindex="-1"><span class="material-icons" aria-hidden="true">arrow_drop_down</span></button><div class="model-options" id="dModelMenu" role="listbox"></div></div><button type="button" class="btn btn-secondary btn-sm model-refresh-button" id="modelRefreshBtn" onclick="loadRobotModels(true)" title="刷新模型列表" aria-label="刷新模型列表"><span class="material-icons" aria-hidden="true">refresh</span></button></div><div style="color:#757575;font-size:12px;margin-top:6px" id="modelCatalogHint">正在读取模型列表...</div></div><div class="field-group" id="apiKeyGroup" style="'+(((r.agentProvider==='CODEX_ACP'||r.agentProvider==='CODEX')||r.agentProvider==='DEEPSEEK_HARNESS_ACP')?'':'display:none')+'"><label id="apiKeyLabel">'+(r.agentProvider==='DEEPSEEK_HARNESS_ACP'?'DeepSeek API Key':'OpenAI API Key')+'</label><input type="password" id="dApiKey" value="'+esc(r.apiKey||'')+'" placeholder="API Key" onchange="loadRobotModels(false)"></div></div>'+
+'<div class="field-row" id="codexHomeGroup" style="'+((r.agentProvider==='CODEX_ACP'||r.agentProvider==='CODEX')?'':'display:none')+'"><div class="field-group"><label>Codex Home (可选)</label><input type="text" id="dCodexHome" value="'+esc(r.codexHome||'')+'" placeholder="留空使用 CODEX_HOME 或 ~/.codex" onchange="loadRobotModels(false)"></div><button class="btn btn-secondary btn-sm" onclick="openDirPicker(\'dCodexHome\',\'选择 Codex Home\')" style="margin-bottom:16px"><span class="material-icons">folder_open</span></button></div>'+
+'<div class="field-row" id="codexNativeGroup" style="'+(r.agentProvider==='CODEX'?'':'display:none')+'"><div class="field-group"><label>Codex 权限策略</label><select id="dCodexPolicy"><option value="REJECT">工作区写入，拒绝审批请求（含 MCP）</option><option value="ALLOW_ONCE"'+(r.permissionPolicy==='ALLOW_ONCE'?' selected':'')+'>工作区写入，自动批准单次请求</option><option value="ALLOW_ALWAYS"'+(inheritCodexAccess||r.permissionPolicy==='ALLOW_ALWAYS'?' selected':'')+'>完全访问（高风险）</option></select><div id="codexNativeStatus" style="font-size:12px;margin-top:6px"></div></div><button type="button" class="btn btn-secondary btn-sm" onclick="testNativeCodex(this)">测试 CLI 连接</button></div>'+
+'<div id="dshConfigGroup" style="'+(r.agentProvider==='DEEPSEEK_HARNESS_ACP'?'':'display:none')+'"><div class="grid-2"><div class="field-group"><label>运行模式</label><select id="dDshAgentPreset">'+dshPresetOptions(r.dshAgentPreset)+'</select></div><div class="field-group"><label>权限策略</label><select id="dPermissionPolicy"><option value="REJECT"'+((r.permissionPolicy||'REJECT')==='REJECT'?' selected':'')+'>拒绝越界（推荐）</option><option value="ALLOW_ONCE"'+(r.permissionPolicy==='ALLOW_ONCE'?' selected':'')+'>仅本次允许</option><option value="ALLOW_ALWAYS"'+(r.permissionPolicy==='ALLOW_ALWAYS'?' selected':'')+'>始终允许（高风险）</option></select></div></div><div class="field-group"><label>DeepSeek API Endpoint (可选)</label><input type="text" id="dDeepSeekBaseUrl" value="'+esc(r.deepSeekBaseUrl||'')+'" placeholder="留空使用官方端点" onchange="loadRobotModels(false)"></div><div class="field-row"><div class="field-group"><label>DSH Home (可选)</label><input type="text" id="dDshHome" value="'+esc(r.dshHome||'')+'" placeholder="留空时按智能体隔离到 CMD_PROXY_HOME/dsh" onchange="loadRobotModels(false)"></div><button class="btn btn-secondary btn-sm" onclick="openDirPicker(\'dDshHome\',\'选择 DSH Home\')" style="margin-bottom:16px"><span class="material-icons">folder_open</span></button></div><div class="field-group"><label>已加载 Profile Bundles（只读）</label><div class="chip-list">'+dshBundleView(r)+'</div></div><div style="color:#757575;font-size:12px;margin-bottom:12px">需要 Node.js 22+，默认仅允许写入工作区，不支持图片输入。</div></div>'+
 '<div id="embeddedPiGroup" style="'+(isPiProvider(r.agentProvider)?'':'display:none')+'"><div class="field-group"><label>API 地址 *</label><input type="url" id="dPiBaseUrl" value="'+esc(pi.baseUrl||'https://api.deepseek.com')+'" placeholder="https://example.com/v1" onchange="loadRobotModels(false)"></div><div class="field-group"><label>API Key *</label><input type="password" id="dPiApiKey" value="'+esc(pi.apiKey||'')+'" autocomplete="new-password" onchange="loadRobotModels(false)"></div><details><summary>高级设置</summary><div class="grid-2" style="margin-top:12px"><div class="field-group"><label>上下文窗口（Token）</label><input type="number" id="dPiContext" min="1024" step="1" value="'+esc(String(pi.contextWindow==null?1000000:pi.contextWindow))+'"></div><div class="field-group"><label>最大输出（Token）</label><input type="number" id="dPiMaxTokens" min="1" step="1" value="'+esc(String(pi.maxTokens==null?64000:pi.maxTokens))+'"></div></div></details></div>'+
 '<div class="section-title">网络代理（可选）</div>'+
 '<div class="toggle-row"><div><div class="toggle-label">启用代理</div></div><label class="switch"><input type="checkbox" id="dProxyEnabled"'+(r.proxyEnabled?' checked':'')+' onchange="toggleProxyPanel()"><span class="slider"></span></label></div>'+
 '<div style="'+(r.proxyEnabled?'':'display:none')+'" id="proxyPanel"><div class="grid-2"><div class="field-group"><label>http_proxy</label><input type="text" id="dHttpProxy" value="'+esc(r.httpProxy||'')+'" placeholder="例: 代理服务器IP:22222"></div><div class="field-group"><label>no_proxy</label><input type="text" id="dNoProxy" value="'+esc(r.noProxy||'')+'" placeholder="例: localhost,127.0.0.1"></div></div></div></section>';
-var featuresTab='<section class="robot-tab-panel" data-robot-panel="features" role="tabpanel"><div class="robot-tab-intro">设置智能体的能力更新、运行角色、定时任务和会话轮转。</div><div class="section-title">能力与角色</div>'+
+var featuresTab='<section class="robot-tab-panel" data-robot-panel="features" role="tabpanel"><div class="section-title">能力与角色</div>'+
 // 「启用该智能体」开关已移至卡片列表页，此处不再展示
 '<div class="toggle-row"><div><div class="toggle-label">自动更新能力说明</div></div><label class="switch"><input type="checkbox" id="dAbility"'+(r.abilityAutoRefresh!==false?' checked':'')+'><span class="slider"></span></label></div>'+
 '<div class="toggle-row"><div><div class="toggle-label">仅作为子智能体</div></div><label class="switch"><input type="checkbox" id="dOnlySub"'+(r.onlySubAgent?' checked':'')+' onchange="toggleExclusiveRobotRole(\'sub\')"><span class="slider"></span></label></div>'+
@@ -45,17 +49,18 @@ var featuresTab='<section class="robot-tab-panel" data-robot-panel="features" ro
 '<div class="toggle-row"><div><div class="toggle-label">自动开启新会话</div><div style="color:#757575;font-size:12px">同时应用于该智能体的独立会话和团队成员实例</div></div><label class="switch"><input type="checkbox" id="dAutoNewSession"'+(r.autoNewSession.enabled?' checked':'')+' onchange="toggleAutoNewSessionPanel()"><span class="slider"></span></label></div>'+
 '<div class="grid-2" id="dAutoNewSessionPanel" style="'+(r.autoNewSession.enabled?'':'display:none')+'"><div class="field-group"><label>检查间隔（分钟）</label><input type="number" id="dAutoNewSessionCheck" min="1" value="'+(r.autoNewSession.checkIntervalMinutes||360)+'"></div><div class="field-group"><label>空闲阈值（分钟）</label><input type="number" id="dAutoNewSessionIdle" min="1" value="'+(r.autoNewSession.idleMinutes||180)+'"></div></div></section>';
 var continuation=r.contextContinuation||{enabled:false,thresholdPercent:40};
-var memoryTab='<section class="robot-tab-panel" data-robot-panel="memory" role="tabpanel"><div class="robot-tab-intro">管理智能体如何读取、整理和隔离长期记忆。</div><div class="section-title">记忆</div>'+
+var memoryTab='<section class="robot-tab-panel" data-robot-panel="memory" role="tabpanel"><div class="section-title">记忆</div>'+
 '<div class="toggle-row"><div><div class="toggle-label">记忆读取</div></div><label class="switch"><input type="checkbox" id="dMemRead"'+(m.readEnabled!==false?' checked':'')+' onchange="toggleMemPanel()"><span class="slider"></span></label></div>'+
 '<div class="toggle-row"><div><div class="toggle-label">记忆写入</div></div><label class="switch"><input type="checkbox" id="dMemWrite"'+(m.writeEnabled!==false?' checked':'')+' onchange="toggleMemPanel()"><span class="slider"></span></label></div>'+
 '<div class="memory-panel" id="memPanel" style="'+((m.readEnabled===false&&m.writeEnabled===false)?'display:none':'')+'"><div class="grid-2">'+
 '<div class="field-group"><label>记忆范围</label><select id="dMemScope"><option value="workspace"'+(m.scope!=='robot'?' selected':'')+'>当前工作空间</option><option value="robot"'+(m.scope==='robot'?' selected':'')+'>当前智能体</option></select></div>'+
 '<div class="field-group"><label>提取间隔轮次</label><input type="number" id="dMemExtract" min="1" value="'+(m.extractIntervalTurns||5)+'"></div>'+
-'<div class="field-group"><label>索引最大行数</label><input type="number" id="dMemIndex" min="1" value="'+(m.indexMaxLines||200)+'"></div>'+
-'<div class="field-group"><label>项目最大条目</label><input type="number" id="dMemProject" min="1" value="'+(m.maxEntriesPerProject||30)+'"></div>'+
-'<div class="field-group"><label>项目过期天数</label><input type="number" id="dMemExpire" min="1" value="'+(m.projectExpireDays||30)+'"></div>'+
+'<div class="field-group"><label>记忆库容量</label><input type="number" id="dMemCapacity" min="1" value="'+(m.capacity||2000)+'"></div>'+
+'<div class="field-group"><label>每轮召回上限</label><input type="number" id="dMemRecall" min="1" max="100" value="'+(m.recallLimit||20)+'"></div>'+
+'<div class="field-group"><label>非首轮召回预算（约 token）</label><input type="number" id="dMemBudget" min="1" value="'+(m.recallTokenBudget||2000)+'"></div>'+
+'<div class="field-group"><label>会话中途补充记忆</label><label class="switch"><input type="checkbox" id="dMemDynamic"'+(m.dynamicRecallEnabled!==false?' checked':'')+'><span class="slider"></span></label></div>'+
 '<div class="field-group"><label>记忆整理方式</label><select id="dMemExecutionMode" onchange="toggleMemExecutionPanel()"><option value="model"'+(m.executionMode!=='robot'?' selected':'')+'>指定模型</option><option value="robot"'+(m.executionMode==='robot'?' selected':'')+'>指定智能体</option></select></div>'+
-'<div class="field-group" id="dMemModelPanel" style="'+(m.executionMode==='robot'?'display:none':'')+'"><label>记忆模型</label><div class="model-combobox" id="dMemModelCombobox"><input type="text" id="dMemModel" placeholder="留空则沿用主模型" value="'+esc(m.model||'')+'" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="dMemModelMenu" autocomplete="off" onfocus="openRobotModelMenu(\'dMemModel\')" onclick="openRobotModelMenu(\'dMemModel\')" oninput="filterRobotModelMenu(\'dMemModel\')" onkeydown="handleRobotModelKeydown(\'dMemModel\',event)"><button type="button" class="model-combobox-toggle" onclick="toggleRobotModelMenu(\'dMemModel\',event)" title="展开模型列表" aria-label="展开模型列表" tabindex="-1"><span class="material-icons" aria-hidden="true">arrow_drop_down</span></button><div class="model-options" id="dMemModelMenu" role="listbox"></div></div><div style="color:#757575;font-size:12px;margin-top:6px">新建时尝试从当前引擎模型目录选择小模型；无匹配则留空并沿用主模型，可手动修改</div></div>'+
+'<div class="field-group" id="dMemModelPanel" style="'+(m.executionMode==='robot'?'display:none':'')+'"><label>记忆模型</label><div class="model-combobox" id="dMemModelCombobox"><input type="text" id="dMemModel" placeholder="留空使用主模型" value="'+esc(m.model||'')+'" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="dMemModelMenu" autocomplete="off" onfocus="openRobotModelMenu(\'dMemModel\')" onclick="openRobotModelMenu(\'dMemModel\')" oninput="filterRobotModelMenu(\'dMemModel\')" onkeydown="handleRobotModelKeydown(\'dMemModel\',event)"><button type="button" class="model-combobox-toggle" onclick="toggleRobotModelMenu(\'dMemModel\',event)" title="展开模型列表" aria-label="展开模型列表" tabindex="-1"><span class="material-icons" aria-hidden="true">arrow_drop_down</span></button><div class="model-options" id="dMemModelMenu" role="listbox"></div></div></div>'+
 '<div class="field-group" id="dMemRobotPanel" style="'+(m.executionMode==='robot'?'':'display:none')+'"><label>记忆智能体</label><select id="dMemRobot">'+memoryRobotOptions(m.robotName)+'</select><div style="color:#757575;font-size:12px;margin-top:6px">继承所选智能体的运行引擎、模型、认证、代理和工作目录</div></div>'+
 '<div class="field-group"><label>记忆任务超时（秒）</label><input type="number" id="dMemTimeout" min="10" value="'+(m.subClientTimeout||120)+'"></div>'+
 '<div class="field-group"><label>&nbsp;</label><div class="toggle-row" style="border:none;padding:0"><div><div class="toggle-label">定期整理记忆</div><div class="toggle-desc">由 Dream 任务归纳长期记忆</div></div><label class="switch"><input type="checkbox" id="dMemDream"'+(m.dreamEnabled!==false?' checked':'')+'><span class="slider"></span></label></div></div>'+
@@ -64,8 +69,8 @@ var memoryTab='<section class="robot-tab-panel" data-robot-panel="memory" role="
 '</div></div>'+
 '<div class="toggle-row"><div><div class="toggle-label">上下文延续</div><div class="toggle-desc">达到设定占比后，智能体在本轮结束时生成交接摘要并开启新会话。</div></div><label class="switch"><input type="checkbox" aria-label="上下文延续" id="dContextContinuation"'+(continuation.enabled?' checked':'')+' onchange="toggleContextContinuationPanel(this)"><span class="slider"></span></label></div>'+
 '<div class="field-group" id="dContextContinuationPanel"'+(continuation.enabled?'':' hidden')+'><label for="dContextContinuationThreshold">触发占比（%）</label><input type="number" id="dContextContinuationThreshold" min="1" max="100" step="1" value="'+(Number(continuation.thresholdPercent)||40)+'"></div></section>';
-var relationsTab='<section class="robot-tab-panel" data-robot-panel="relations" role="tabpanel"><div class="robot-tab-intro">设置智能体可以加入的团队、可调用的子智能体，以及能够联系的伙伴。</div><div class="section-title">远程团队授权</div>'+
-'<div class="field-group"><label>允许以下用户远程调用此智能体</label><div class="chip-input-row"><input type="text" id="dTeamSharedOwnerInput" placeholder="输入 Chatter ID 后按回车" onkeydown="handleTeamSharedOwnerKey(event)"><button type="button" class="btn btn-secondary btn-sm" onclick="addTeamSharedOwner()"><span class="material-icons">add</span>添加</button></div><div id="dTeamSharedOwnerList" class="chip-list"></div><div style="color:#757575;font-size:12px;margin-top:8px">授权后，此智能体可被指定用户加入远程团队；移除用户即停止接受新的调用请求。</div></div>'+
+var relationsTab='<section class="robot-tab-panel" data-robot-panel="relations" role="tabpanel"><div class="section-title">授权环境</div><div class="field-hint">已授权环境可以组队，也可以向可独立运行的智能体当前会话发送消息。</div>'+
+'<div class="field-group"><div id="dSharedEnvironments" style="max-height:220px;overflow:auto"></div></div>'+
 '<div class="section-title">子智能体</div><div id="dSubList"></div><div style="color:#757575;font-size:12px;margin:0 0 10px">可以选择当前智能体，以创建 self-fork。</div><button class="btn btn-secondary btn-sm" onclick="addSubAgent()"><span class="material-icons">add</span>添加子智能体</button>'+
 '<div class="section-title">通讯录</div><div id="dContactList"></div><button class="btn btn-secondary btn-sm" onclick="addContact()"><span class="material-icons">add</span>添加联系人</button></section>';
 document.getElementById('dlgBody').innerHTML=basicTab+agentTab+featuresTab+memoryTab+relationsTab;
@@ -79,7 +84,7 @@ var observationToggle=document.getElementById('dObservation');observationToggle.
 }
 
 }
-renderTeamSharedOwners();renderSubAgents();renderContacts();
+renderSharedEnvironments();renderSubAgents();renderContacts();
 clearRobotValidation();
 switchRobotTab('basic');
 showDialog('robotDialog');
@@ -113,17 +118,18 @@ function toggleAutoNewSessionPanel(){document.getElementById('dAutoNewSessionPan
 function toggleAutoSleepPanel(){document.getElementById("dAutoSleepPanel").style.display=document.getElementById("dAutoSleep").checked?"":"none"}
 function toggleProxyPanel(){document.getElementById('proxyPanel').style.display=document.getElementById('dProxyEnabled').checked?'':'none'}
 function toggleExclusiveRobotRole(role){if(role==='sub'&&document.getElementById('dOnlySub').checked)document.getElementById('dOnlyTeam').checked=false;if(role==='team'&&document.getElementById('dOnlyTeam').checked)document.getElementById('dOnlySub').checked=false}
-function onProviderChange(){var p=document.getElementById('dProvider').value;if(p==='CLAUDE_AGENT_ACP'){document.getElementById('dMemRead').checked=false;document.getElementById('dMemWrite').checked=false;toggleMemPanel()}var codex=p==='CODEX_ACP',dsh=p==='DEEPSEEK_HARNESS_ACP',managed=isNpmProvider(p);document.getElementById('embeddedPiGroup').style.display=isPiProvider(p)?'':'none';document.getElementById('apiKeyGroup').style.display=(codex||dsh)?'':'none';document.getElementById('apiKeyLabel').textContent=dsh?'DeepSeek API Key':'OpenAI API Key';document.getElementById('codexHomeGroup').style.display=codex?'':'none';document.getElementById('dshConfigGroup').style.display=dsh?'':'none';document.getElementById('providerVersionGroup').style.display=managed?'':'none';document.getElementById('providerInstallBtn').style.display=managed?'':'none';if(managed)loadProviderVersions(p,'');loadRobotModels(false)}
+function onProviderChange(){var p=document.getElementById('dProvider').value;if(p==='CLAUDE_AGENT_ACP'){document.getElementById('dMemRead').checked=false;document.getElementById('dMemWrite').checked=false;toggleMemPanel()}var codex=(p==='CODEX_ACP'||p==='CODEX'),dsh=p==='DEEPSEEK_HARNESS_ACP',managed=isNpmProvider(p);document.getElementById('embeddedPiGroup').style.display=isPiProvider(p)?'':'none';document.getElementById('apiKeyGroup').style.display=(codex||dsh)?'':'none';document.getElementById('apiKeyLabel').textContent=dsh?'DeepSeek API Key':'OpenAI API Key';document.getElementById('codexHomeGroup').style.display=codex?'':'none';document.getElementById('codexNativeGroup').style.display=p==='CODEX'?'':'none';document.getElementById('dshConfigGroup').style.display=dsh?'':'none';document.getElementById('kiroEngineGroup').style.display=p==='KIRO_CLI'?'':'none';document.getElementById('providerVersionGroup').style.display=managed?'':'none';document.getElementById('providerInstallBtn').style.display=managed?'':'none';document.getElementById('providerVersionLabel').textContent=p==='CODEX'?'Codex CLI 版本':'引擎版本';document.getElementById('dProviderVersion').innerHTML='<option value="">自动更新至最新版</option>';if(managed)loadProviderVersions(p,'');loadRobotModels(false)}
 
 function robotModelRequest(action,force,robot){
 var value=function(id){var el=document.getElementById(id);return el?el.value.trim():''};
 var checked=function(id){var el=document.getElementById(id);return !!(el&&el.checked)};
 robot=robot||{};var provider=robot.agentProvider||value('dProvider')||'KIRO_CLI';return {action:action||'list',force:!!force,
 provider:provider,providerVersion:isNpmProvider(provider)?(robot.providerVersion||value('dProviderVersion')):'',
+kiroAgentEngine:provider==='KIRO_CLI'?(robot.kiroAgentEngine||value('dKiroAgentEngine')):'',
 embeddedPi:isPiProvider(provider)?Object.assign({},robot.embeddedPi||{},{stateId:(robot.embeddedPi&&robot.embeddedPi.stateId)||(config.robots[robotDialogSourceIndex]&&config.robots[robotDialogSourceIndex].embeddedPi&&config.robots[robotDialogSourceIndex].embeddedPi.stateId),baseUrl:robot.embeddedPi?robot.embeddedPi.baseUrl:value('dPiBaseUrl'),apiKey:robot.embeddedPi?robot.embeddedPi.apiKey:value('dPiApiKey')}):undefined,
 workDir:robot.workDir||value('dWorkDir'),model:robot.model||value('dModel'),
-memoryModel:(robot.memory&&robot.memory.model)||value('dMemModel'),apiKey:(provider==='CODEX_ACP'||provider==='DEEPSEEK_HARNESS_ACP')?(robot.apiKey||value('dApiKey')):'',
-codexHome:provider==='CODEX_ACP'?(robot.codexHome||value('dCodexHome')):'',deepSeekBaseUrl:provider==='DEEPSEEK_HARNESS_ACP'?(robot.deepSeekBaseUrl||value('dDeepSeekBaseUrl')):'',
+memoryModel:(robot.memory&&robot.memory.model)||value('dMemModel'),apiKey:((provider==='CODEX_ACP'||provider==='CODEX')||provider==='DEEPSEEK_HARNESS_ACP')?(robot.apiKey||value('dApiKey')):'',
+codexHome:(provider==='CODEX_ACP'||provider==='CODEX')?(robot.codexHome||value('dCodexHome')):'',deepSeekBaseUrl:provider==='DEEPSEEK_HARNESS_ACP'?(robot.deepSeekBaseUrl||value('dDeepSeekBaseUrl')):'',
 dshHome:provider==='DEEPSEEK_HARNESS_ACP'?(robot.dshHome||value('dDshHome')):'',proxyEnabled:robot.proxyEnabled!==undefined?robot.proxyEnabled:checked('dProxyEnabled'),
 httpProxy:robot.httpProxy||value('dHttpProxy')};
 }
@@ -181,24 +187,50 @@ async function rememberRobotModels(robot){
 try{await api('/api/provider-models',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(robotModelRequest('remember',false,robot))})}catch(e){console.warn('模型历史保存失败',e)}
 }
 
+async function testNativeCodex(button){
+var status=document.getElementById('codexNativeStatus');
+button.disabled=true;status.textContent='正在连接 Codex CLI…';
+try{
+var response=await api('/api/provider-models',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(robotModelRequest('test',true))});
+var data=await response.json();if(!response.ok)throw new Error(data.message||'连接失败');
+status.textContent='CLI 已连接 · '+data.account+' · '+data.choices+' 个模型及推理选项';
+}catch(e){status.textContent=e.message}finally{button.disabled=false}
+}
+
+function providerVersionCacheKey(provider){
+return JSON.stringify([environmentGate.version,config.npmRegistry||'',provider]);
+}
+
 async function loadProviderVersions(provider,selected){
 var select=document.getElementById('dProviderVersion'),hint=document.getElementById('providerVersionHint');if(!select||!isNpmProvider(provider))return;
-select.disabled=true;hint.textContent='正在读取 npm registry 发行版本...';
-try{var catalog=providerReleaseCache[provider];if(!catalog){var response=await api('/api/provider-runtime/releases?provider='+encodeURIComponent(provider));var data=await response.json();if(!response.ok)throw new Error(data.message||data.error||'读取失败');catalog=data;providerReleaseCache[provider]=catalog}
-var installed=catalog.installedVersions||[],target=selected||select.value||'';
+var cacheKey=providerVersionCacheKey(provider);
+function isCurrent(){return document.getElementById('dProviderVersion')===select&&document.getElementById('dProvider').value===provider&&providerVersionCacheKey(provider)===cacheKey}
+select.disabled=true;hint.textContent='正在获取版本列表…';
+try{var catalog=providerReleaseCache[cacheKey];if(!catalog){var response=await api('/api/provider-runtime/releases?provider='+encodeURIComponent(provider));var data=await response.json();if(!response.ok)throw new Error(data.message||data.error||'读取失败');catalog=data;providerReleaseCache[cacheKey]=catalog}
+if(!isCurrent())return;var installed=catalog.installedVersions||[],target=selected||select.value||'';
 var latest=catalog.distTags&&catalog.distTags.latest||'';
-select.innerHTML='<option value="">自动跟随 latest'+(latest?' · '+esc(latest):'')+'</option>'+(catalog.versions||[]).map(function(v){var tags=Object.keys(catalog.distTags||{}).filter(function(tag){return catalog.distTags[tag]===v});return '<option value="'+esc(v)+'"'+(v===target?' selected':'')+'>'+esc(v)+(tags.length?' · '+esc(tags.join('/')):'')+(installed.indexOf(v)>=0?' · 已安装':'')+'</option>'}).join('');
-if(target&&!(catalog.versions||[]).some(function(v){return v===target})){select.insertAdjacentHTML('beforeend','<option value="'+esc(target)+'" selected>'+esc(target)+' · 当前配置不可用</option>')}
-hint.textContent='npm package: '+(catalog.packageName||'')+'；自动模式由后台维护 latest，选择精确版本则保持固定。';
-}catch(e){hint.textContent='发行版本读取失败：'+e.message;}finally{select.disabled=false}
+select.innerHTML='<option value="">自动更新至最新版'+(latest?' · '+esc(latest):'')+'</option>'+(catalog.versions||[]).map(function(v){var tags=Object.keys(catalog.distTags||{}).filter(function(tag){return catalog.distTags[tag]===v});return '<option value="'+esc(v)+'"'+(v===target?' selected':'')+'>'+esc(v)+(tags.length?' · '+esc(tags.join('/')):'')+(installed.indexOf(v)>=0?' · 已安装':'')+'</option>'}).join('');
+if(provider==='CODEX')select.insertAdjacentHTML('beforeend','<option value="system"'+(target==='system'?' selected':'')+'>系统 PATH 中的 Codex CLI</option>');
+if(target&&target!=='system'&&!(catalog.versions||[]).some(function(v){return v===target})){select.insertAdjacentHTML('beforeend','<option value="'+esc(target)+'" selected>'+esc(target)+' · 当前配置不可用</option>')}
+hint.textContent='自动更新在下次启动智能体时生效。指定版本后不再自动更新。';
+}catch(e){
+if(!isCurrent())return;
+hint.textContent='发行版本读取失败：'+e.message;
+if(provider==='CODEX'){
+try{var local=await api('/api/provider-runtime/status?provider=CODEX');var runtime=await local.json();
+if(local.ok&&isCurrent()){select.innerHTML=providerVersionOptions({agentProvider:provider,providerVersion:selected,_providerRuntime:runtime});hint.textContent='发行目录不可用，显示本地已安装的 Codex CLI。'}
+}catch(ignored){}
+}
+}finally{if(isCurrent())select.disabled=false}
 }
 
 async function installSelectedProviderVersion(){
 var provider=document.getElementById('dProvider').value,select=document.getElementById('dProviderVersion'),version=select.value;
+if(provider==='CODEX'&&version==='system'){showSnackbar('系统 CLI 由本机管理，请选择具体版本进行安装');return}
 if(!isNpmProvider(provider)){showSnackbar('当前运行引擎不支持 npm 托管安装');return}
-if(!version){var catalog=providerReleaseCache[provider];version=catalog&&catalog.distTags&&catalog.distTags.latest;if(!version){showSnackbar('请先选择一个精确版本');return}select.value=version}
+if(!version){var catalog=providerReleaseCache[providerVersionCacheKey(provider)];version=catalog&&catalog.distTags&&catalog.distTags.latest;if(!version){showSnackbar('请先选择一个精确版本');return}select.value=version}
 var button=document.getElementById('providerInstallBtn'),panel=document.getElementById('providerInstallStatus');button.disabled=true;panel.style.display='block';updateProviderInstallProgress(0,'正在创建安装任务...');
-try{var response=await api('/api/provider-runtime/install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:provider,version:version})});var job=await response.json();if(!response.ok)throw new Error(job.message||job.error||'创建安装任务失败');await pollProviderInstallJob(job.jobId);providerReleaseCache[provider]=null;await loadProviderVersions(provider,version);select.value=version;showSnackbar('引擎版本 '+version+' 已安装；保存并应用到智能体后生效');}
+try{var response=await api('/api/provider-runtime/install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:provider,version:version})});var job=await response.json();if(!response.ok)throw new Error(job.message||job.error||'创建安装任务失败');await pollProviderInstallJob(job.jobId);delete providerReleaseCache[providerVersionCacheKey(provider)];await loadProviderVersions(provider,version);select.value=version;showSnackbar('引擎版本 '+version+' 已安装；保存并应用到智能体后生效');}
 catch(e){updateProviderInstallProgress(100,'安装失败：'+e.message,true);showSnackbar('运行引擎安装失败:'+e.message)}finally{button.disabled=false}
 }
 async function pollProviderInstallJob(jobId){
@@ -222,32 +254,36 @@ function addSubAgent(){dlgSubAgents.push({name:'',description:''});renderSubAgen
 function renderContacts(){
 var c=document.getElementById('dContactList');
 c.innerHTML=dlgContacts.map(function(s,i){
-var isRemote=s.isRemote||false;
-var row='<div class="list-item"><label style="display:flex;align-items:center;gap:4px;min-width:60px"><input type="checkbox" '+(isRemote?'checked':'')+' onchange="dlgContacts['+i+'].isRemote=this.checked;renderContacts()">远程</label>';
-if(isRemote){row+='<input type="text" aria-label="远程联系人智能体名称" placeholder="输入远程智能体名称" value="'+esc(s.name||'')+'" oninput="dlgContacts['+i+'].name=this.value">';}
-else{row+='<select class="robot-reference-select" aria-label="选择联系人智能体" onchange="dlgContacts['+i+'].name=this.value">'+configuredRobotOptions(s.name||'')+'</select>';}
-if(isRemote){row+='<input type="text" placeholder="目标ChatterId（必填）" value="'+esc(s.chatterId||'')+'" onchange="dlgContacts['+i+'].chatterId=this.value">';}
-row+='<input type="text" placeholder="备注'+(isRemote?'（远程必填）':'')+'" value="'+esc(s.remark||'')+'" onchange="dlgContacts['+i+'].remark=this.value">';
+var row='<div class="list-item"><select class="robot-reference-select" aria-label="选择联系人智能体" onchange="dlgContacts['+i+'].name=this.value">'+configuredRobotOptions(s.name||'')+'</select>';
+row+='<input type="text" placeholder="备注" value="'+esc(s.remark||'')+'" onchange="dlgContacts['+i+'].remark=this.value">';
 row+='<button class="btn btn-danger btn-sm" onclick="dlgContacts.splice('+i+',1);renderContacts()"><span class="material-icons">close</span></button></div>';
 return row;
 }).join('');
 }
-function addContact(){dlgContacts.push({name:'',remark:'',isRemote:false,chatterId:''});renderContacts()}
+function addContact(){dlgContacts.push({name:'',remark:''});renderContacts()}
 
-function renderTeamSharedOwners(){
-var c=document.getElementById('dTeamSharedOwnerList');
+function renderSharedEnvironments(){
+var c=document.getElementById('dSharedEnvironments');
 if(!c)return;
-if(!dlgTeamSharedOwners.length){c.innerHTML='<span style="color:#9e9e9e;font-size:13px">暂未授权远程用户</span>';return}
-c.innerHTML=dlgTeamSharedOwners.map(function(id,i){return '<span class="chip">'+esc(id)+'<span class="material-icons" onclick="removeTeamSharedOwner('+i+')">close</span></span>'}).join('');
+var local=sharingInstanceId(curInstance),options=new Map();
+instances.forEach(function(inst){
+var id=sharingInstanceId(inst);
+if(id&&id!==local)options.set(id,(envName(inst)||id)+(inst.online===false?'（离线）':''));
+});
+dlgSharedInstanceIds.forEach(function(id){
+if(!options.has(id))options.set(id,id+'（'+(id===local?'当前环境':'未在列表中')+'）');
+});
+if(!options.size){c.textContent=instances.length?'暂无其他环境':'环境列表不可用';return}
+c.innerHTML=Array.from(options,function(entry){
+var id=entry[0],checked=dlgSharedInstanceIds.includes(id);
+return '<label class="toggle-row" style="display:flex;gap:8px;cursor:pointer"><input type="checkbox" style="width:auto;flex:none" value="'+esc(id)+'"'+(checked?' checked':'')+' onchange="toggleSharedEnvironment(this)"><span style="overflow-wrap:anywhere;flex:1">'+esc(entry[1])+'</span></label>';
+}).join('');
 }
-function addTeamSharedOwner(){
-var input=document.getElementById('dTeamSharedOwnerInput');
-if(!input)return;
-input.value.split(/[,，\n]/).map(function(v){return v.trim()}).filter(Boolean).forEach(function(id){if(dlgTeamSharedOwners.indexOf(id)<0)dlgTeamSharedOwners.push(id)});
-input.value='';renderTeamSharedOwners();input.focus();
+function toggleSharedEnvironment(input){
+var ids=new Set(dlgSharedInstanceIds);
+if(input.checked)ids.add(input.value);else ids.delete(input.value);
+dlgSharedInstanceIds=Array.from(ids);
 }
-function removeTeamSharedOwner(i){dlgTeamSharedOwners.splice(i,1);renderTeamSharedOwners()}
-function handleTeamSharedOwnerKey(event){if(event.key==='Enter'){event.preventDefault();addTeamSharedOwner()}}
 
 async function saveRobot(){
 clearRobotValidation();
@@ -257,7 +293,6 @@ if(!name){showRobotValidation('basic','dName','名称不能为空');return}
 if(!workDir){showRobotValidation('basic','dWorkDir','工作目录不能为空');return}
 var duplicateRobot=(config.robots||[]).some(function(robot,index){return String(robot.name||'').trim()===name&&!(robotDialogMode==='edit'&&index===editIdx)});
 if(duplicateRobot){showRobotValidation('basic','dName','智能体名称已存在');return}
-addTeamSharedOwner();
 var orig=robotDialogMode==='edit'?config.robots[editIdx]:(robotDialogMode==='copy'?config.robots[robotDialogSourceIndex]:{});
 var provider=document.getElementById('dProvider').value;
 var piConfig=orig.embeddedPi;
@@ -274,6 +309,7 @@ workDir:workDir,agentProvider:provider,
 embeddedPi:piConfig,
 _piCopyFromStateId:robotDialogMode==='copy'&&piConfig?piConfig.stateId:undefined,
 providerVersion:isNpmProvider(provider)?(document.getElementById('dProviderVersion').value||undefined):undefined,
+kiroAgentEngine:provider==='KIRO_CLI'?(document.getElementById('dKiroAgentEngine').value||undefined):undefined,
 avatar:document.getElementById('dAvatar').value.trim(),
 model:document.getElementById('dModel').value.trim()||undefined,
 apiKey:document.getElementById('dApiKey').value.trim()||undefined,
@@ -281,7 +317,7 @@ codexHome:document.getElementById('dCodexHome').value.trim()||undefined,
 deepSeekBaseUrl:provider==='DEEPSEEK_HARNESS_ACP'?(document.getElementById('dDeepSeekBaseUrl').value.trim()||undefined):undefined,
 dshHome:provider==='DEEPSEEK_HARNESS_ACP'?(document.getElementById('dDshHome').value.trim()||undefined):undefined,
 dshAgentPreset:provider==='DEEPSEEK_HARNESS_ACP'?(document.getElementById('dDshAgentPreset').value||'standard'):undefined,
-permissionPolicy:provider==='DEEPSEEK_HARNESS_ACP'?(document.getElementById('dPermissionPolicy').value||'REJECT'):undefined,
+permissionPolicy:provider==='DEEPSEEK_HARNESS_ACP'?(document.getElementById('dPermissionPolicy').value||'REJECT'):provider==='CODEX'?document.getElementById('dCodexPolicy').value:undefined,
 proxyEnabled:document.getElementById('dProxyEnabled').checked,
 httpProxy:document.getElementById('dHttpProxy').value.trim()||undefined,
 noProxy:document.getElementById('dNoProxy').value.trim()||undefined,
@@ -289,12 +325,13 @@ enabled:orig.enabled!==false,
 abilityAutoRefresh:document.getElementById('dAbility').checked,
 onlySubAgent:document.getElementById('dOnlySub').checked,
 onlyTeamMember:document.getElementById('dOnlyTeam').checked,
-teamSharedWithChatterIds:dlgTeamSharedOwners.slice(),
+sharedWithInstanceIds:dlgSharedInstanceIds.slice(),
 scheduleEnabled:document.getElementById('dSchedule').checked,
 observationEnabled:document.getElementById('dObservation').checked,
 autoSleep:{enabled:document.getElementById("dAutoSleep").checked,idleMinutes:Math.max(1,parseInt(document.getElementById("dAutoSleepIdle").value)||30)},
 autoNewSession:{enabled:document.getElementById('dAutoNewSession').checked,checkIntervalMinutes:Math.max(1,parseInt(document.getElementById('dAutoNewSessionCheck').value)||360),idleMinutes:Math.max(1,parseInt(document.getElementById('dAutoNewSessionIdle').value)||180)}
 });
+delete robot.teamSharedWithChatterIds;
 var continuationEnabled=document.getElementById('dContextContinuation').checked;
 var continuationThreshold=Number(document.getElementById('dContextContinuationThreshold').value);
 var validContinuationThreshold=Number.isInteger(continuationThreshold)&&continuationThreshold>=1&&continuationThreshold<=100;
@@ -303,26 +340,28 @@ robot.contextContinuation={enabled:continuationEnabled,thresholdPercent:validCon
 var memReadEnabled=document.getElementById('dMemRead').checked;
 var memWriteEnabled=document.getElementById('dMemWrite').checked;
 if(memReadEnabled||memWriteEnabled){
+var memoryCapacity=Number(document.getElementById('dMemCapacity').value||2000);
+if(!Number.isInteger(memoryCapacity)||memoryCapacity<1||memoryCapacity>2147483647){showRobotValidation('memory','dMemCapacity','请输入正整数容量');return}
 var memExecutionMode=document.getElementById('dMemExecutionMode').value;
 var memRobotName=document.getElementById('dMemRobot').value.trim();
 if(memExecutionMode==='robot'&&!memRobotName){showRobotValidation('memory','dMemRobot','请选择记忆智能体');return}
-robot.memory={readEnabled:memReadEnabled,writeEnabled:memWriteEnabled,scope:document.getElementById('dMemScope').value,
+robot.memory=Object.assign({},orig.memory||{},{readEnabled:memReadEnabled,writeEnabled:memWriteEnabled,scope:document.getElementById('dMemScope').value,
 executionMode:memExecutionMode,robotName:memRobotName||undefined,
 extractIntervalTurns:parseInt(document.getElementById('dMemExtract').value)||5,
-indexMaxLines:parseInt(document.getElementById('dMemIndex').value)||200,
-maxEntriesPerProject:parseInt(document.getElementById('dMemProject').value)||30,
-projectExpireDays:parseInt(document.getElementById('dMemExpire').value)||30,
+recallPolicyVersion:2,recallLimit:Math.max(1,Math.min(100,parseInt(document.getElementById('dMemRecall').value)||20)),
+recallTokenBudget:parseInt(document.getElementById('dMemBudget').value)||2000,
+dynamicRecallEnabled:document.getElementById('dMemDynamic').checked,
+capacity:memoryCapacity,
 subClientTimeout:parseInt(document.getElementById('dMemTimeout').value)||120,
 model:document.getElementById('dMemModel').value.trim()||undefined,
 dreamEnabled:document.getElementById('dMemDream').checked,
 dreamMinHours:parseInt(document.getElementById('dMemDreamH').value)||24,
-dreamMinSessions:parseInt(document.getElementById('dMemDreamS').value)||5};
-}else{robot.memory={readEnabled:false,writeEnabled:false}}
+dreamMinSessions:parseInt(document.getElementById('dMemDreamS').value)||5});
+}else{robot.memory=Object.assign({},orig.memory||{},{readEnabled:false,writeEnabled:false})}
+['maxEntriesPerProject','maxColdEntries','projectExpireDays','indexMaxLines'].forEach(function(key){delete robot.memory[key]});
 robot.subAgents=dlgSubAgents.filter(function(s){return s.name&&s.name.trim()});
 robot.contacts=dlgContacts.filter(function(s){
 if(!s.name||!s.name.trim())return false;
-if(s.isRemote&&(!s.chatterId||!s.chatterId.trim())){showRobotValidation('relations',null,'远程联系人 "'+s.name+'" 必须填写目标ChatterId');return false;}
-if(s.isRemote&&(!s.remark||!s.remark.trim())){showRobotValidation('relations',null,'远程联系人 "'+s.name+'" 必须填写备注');return false;}
 return true;
 });
 if(document.querySelector('[data-robot-tab="relations"].has-error'))return;
@@ -463,7 +502,7 @@ if(dirTargetInputId==='dWorkDir'||dirTargetInputId==='dCodexHome'||dirTargetInpu
 }
 function syncDialogScrollLock(){document.body.classList.toggle('dialog-open',!!document.querySelector('.dialog-overlay.show'))}
 function showDialog(id){var dialog=document.getElementById(id);if(dialog){dialog.classList.add('show');syncDialogScrollLock()}}
-function closeDialog(id){if(id==='dirDialog'){dirPickerGeneration++;dirBrowseSequence++;dirPathValid=false;syncDirButtons()}if(id==='robotDialog')resetWorkDirCheck();if(id==='channelDialog')stopChannelKnownTargetsRefresh();if(id==='mcpToolDialog')mcpToolPicker=null;var dialog=document.getElementById(id);if(dialog)dialog.classList.remove('show');syncDialogScrollLock()}
+function closeDialog(id){if(id==='resourceDialog')closeAgentMemoryRecall(false);if(id==='dirDialog'){dirPickerGeneration++;dirBrowseSequence++;dirPathValid=false;syncDirButtons()}if(id==='robotDialog')resetWorkDirCheck();if(id==='channelDialog')stopChannelKnownTargetsRefresh();if(id==='mcpToolDialog')mcpToolPicker=null;var dialog=document.getElementById(id);if(dialog)dialog.classList.remove('show');syncDialogScrollLock()}
 
 async function applyGlobalProxy(){
 var toggle=document.getElementById('globalProxy'),enabled=toggle.checked;
@@ -513,13 +552,21 @@ var httpThreadPoolSize=Number(document.getElementById('cfgHttpThreadPoolSize').v
 if(!Number.isInteger(httpThreadPoolSize)||httpThreadPoolSize<1||httpThreadPoolSize>1024){showSnackbar('HTTP 工作线程数必须是 1～1024 的整数');return false}
 config.configUi=Object.assign({},config.configUi,{enabled:document.getElementById('cfgEnabled').checked,port:parseInt(document.getElementById('cfgPort').value)||currentPort(),httpThreadPoolSize:httpThreadPoolSize});
 config.talkTo=Object.assign({},config.talkTo,{busyMode:document.getElementById('cfgTalkToBusyMode').value});
+var registryInput=document.getElementById('cfgNpmRegistry');
+if(registryInput)config.npmRegistry=registryInput.value.trim()||registryInput.placeholder;
+var updateInput=document.getElementById('cfgAppUpdateUrl');
+if(updateInput){
+config.appUpdateUrl=updateInput.value.trim()||updateInput.placeholder;
+updateInput.value=config.appUpdateUrl;
+}
 delete config.autoNewSession;
 delete config.globalProxyEnabled;
+var embeddingDraft=config.memoryEmbedding;
 configSavePending=true;
 var editRevision=++configEditRevision;
 try{var r=await api('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(config)});
 if(r.configConflictHandled)return false;
-var d=await r.json();if(d.ok){if(d._configVersion)config._configVersion=d._configVersion;if(d.embeddedPiStates)(config.robots||[]).forEach(function(robot){var state=d.embeddedPiStates[robot.name];if(state&&robot.embeddedPi){robot.embeddedPi.stateId=state.stateId;robot.embeddedPi.apiKey=state.apiKey;delete robot._piCopyFromStateId}});if(editRevision===configEditRevision)clearDirty();if(!silent)showSnackbar('配置已保存')}else{showSnackbar('保存失败'+(d.error?':'+d.error:''));return false}}
+var d=await r.json();if(d.ok){providerReleaseCache={};if(d._configVersion)config._configVersion=d._configVersion;if(d.embeddedPiStates)(config.robots||[]).forEach(function(robot){var state=d.embeddedPiStates[robot.name];if(state&&robot.embeddedPi){robot.embeddedPi.stateId=state.stateId;robot.embeddedPi.apiKey=state.apiKey;delete robot._piCopyFromStateId}});if(embeddingDraft&&config.memoryEmbedding===embeddingDraft&&embeddingDraft.apiKey){config.memoryEmbedding=Object.assign({},embeddingDraft,{apiKey:'********'});if(typeof renderMemoryEmbedding==='function')renderMemoryEmbedding()}if(editRevision===configEditRevision)clearDirty();if(!silent)showSnackbar('配置已保存')}else{showSnackbar('保存失败'+(d.error?':'+d.error:''));return false}}
 catch(e){showSnackbar('保存失败:'+e.message);return false}
 finally{configSavePending=false}
 return true;
@@ -527,7 +574,7 @@ return true;
 
 async function refreshService(btn){
 if(btn&&btn._pendingAction)return;
-if(!await showConfirm('将保存当前页面的全部配置，并刷新运行中的服务使配置立即生效。',{title:'保存并应用全部配置？',confirmText:'保存并应用'}))return;
+if(!await showConfirm('保存全部配置并立即生效。',{title:'保存并应用全部配置？',confirmText:'保存并应用'}))return;
 return runButtonAction(btn,'应用中…',async function(){
 if(!await saveConfig(true))return;
 return reloadService('配置已保存并应用');

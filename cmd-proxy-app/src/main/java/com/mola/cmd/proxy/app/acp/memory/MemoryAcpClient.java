@@ -61,6 +61,7 @@ public class MemoryAcpClient extends AbstractAcpClient
         override.setWorkDir(original.getWorkDir());
         override.setAgentProvider(original.getAgentProvider());
         override.setProviderVersion(original.getProviderVersion());
+        override.setKiroAgentEngine(original.getKiroAgentEngine());
         override.setEmbeddedPi(original.getEmbeddedPi());
         override.setApiKey(original.getApiKey());
         override.setCodexHome(original.getCodexHome());

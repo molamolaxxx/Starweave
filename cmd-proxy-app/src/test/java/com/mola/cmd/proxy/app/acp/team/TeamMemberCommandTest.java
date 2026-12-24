@@ -195,6 +195,34 @@ public class TeamMemberCommandTest {
     }
 
     @Test
+    public void sidebarPreviewUsesLatestEffectiveInputInStatusAndPagedHistory() throws Exception {
+        Fixture fixture = fixture();
+        try {
+            TestClient client = fixture.current.get();
+            String statusPayload = basePayload().replace("}", ",\"includeLatestInput\":true}");
+            assertEquals("", json(fixture.handler.handleGetStatus("empty-preview", one(statusPayload)))
+                    .get("latestInput").getAsString());
+
+            client.getHistoryManager().addUserMessage("请核对\n发票");
+            client.getHistoryManager().addAssistantMessage("已经核对");
+            client.getHistoryManager().addUserMessage("[Starweave Task] Internal trigger");
+            assertEquals("请核对 发票", json(fixture.handler.handleGetStatus("visible-preview", one(statusPayload)))
+                    .get("latestInput").getAsString());
+
+            client.getHistoryManager().acceptUiMessage("accepted-file", "请查看附件。",
+                    Arrays.asList("notes.txt"));
+            String preview = json(fixture.handler.handleGetStatus("live-preview", one(statusPayload)))
+                    .get("latestInput").getAsString();
+            assertEquals("附件 · notes.txt", preview);
+            String historyPayload = basePayload().replace("}", ",\"limit\":1}");
+            assertEquals(preview, json(fixture.handler.handleGetSessionHistory("paged-preview", one(historyPayload)))
+                    .get("latestInput").getAsString());
+        } finally {
+            fixture.manager.close();
+        }
+    }
+
+    @Test
     public void historyRestoresAttachmentNamesOnUserMessages() throws Exception {
         Fixture fixture = fixture();
         fixture.current.get().getHistoryManager().addUserMessage(

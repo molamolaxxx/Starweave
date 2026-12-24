@@ -16,21 +16,16 @@ public class TalkToCircuitBreakerTest {
     @Test
     public void serverOwnedHopLimitStopsChangingContentCascade() {
         TalkToCircuitBreaker breaker = new TalkToCircuitBreaker();
-        TalkToTrace parent = null;
-        for (int hop = 1; hop <= TalkToCircuitBreaker.MAX_HOPS; hop++) {
-            TalkToCircuitBreaker.Admission admitted = breaker.admit(
-                    parent, "sender-" + hop, "target-" + hop);
-            assertTrue(admitted.isAccepted());
-            assertEquals(hop, admitted.getTrace().getHopCount());
-            parent = admitted.getTrace();
-        }
+        TalkToTrace upstream = new TalkToTrace(null, null, null, 31, System.currentTimeMillis());
 
-        TalkToCircuitBreaker.Admission rejected = breaker.admit(
-                parent, "sender-6", "target-6");
+        TalkToCircuitBreaker.Admission admitted = breaker.admit(upstream, "A", "B");
+        assertTrue(admitted.isAccepted());
+        assertEquals(32, admitted.getTrace().getHopCount());
 
+        TalkToCircuitBreaker.Admission rejected = breaker.admit(admitted.getTrace(), "B", "A");
         assertFalse(rejected.isAccepted());
         assertEquals("HOP_LIMIT", rejected.getReason());
-        assertEquals(6, rejected.getTrace().getHopCount());
+        assertEquals(33, rejected.getTrace().getHopCount());
     }
 
     @Test

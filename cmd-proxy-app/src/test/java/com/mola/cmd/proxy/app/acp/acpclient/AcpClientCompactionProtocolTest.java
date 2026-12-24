@@ -5,7 +5,7 @@ import com.google.gson.JsonParser;
 import com.mola.cmd.proxy.app.acp.acpclient.agent.AgentProvider;
 import com.mola.cmd.proxy.app.acp.acpclient.agent.CodexAcpProvider;
 import com.mola.cmd.proxy.app.acp.acpclient.agent.KiroCliAgentProvider;
-import com.mola.cmd.proxy.app.acp.acpclient.agent.EmbeddedPiAgentProvider;
+import com.mola.cmd.proxy.app.acp.acpclient.agent.JavaPiAgentProvider;
 import com.mola.cmd.proxy.app.acp.acpclient.context.ConversationHistoryManager;
 import com.mola.cmd.proxy.app.acp.acpclient.listener.AcpResponseListener;
 import org.junit.Rule;
@@ -36,7 +36,7 @@ public class AcpClientCompactionProtocolTest {
                 .getAsJsonObject("session").has("compaction"));
         HandshakeClient kiro = new HandshakeClient(new KiroCliAgentProvider());
         kiro.initialize();
-        assertFalse(kiro.params.getAsJsonObject("clientCapabilities")
+        assertTrue(kiro.params.getAsJsonObject("clientCapabilities")
                 .getAsJsonObject("session").has("compaction"));
     }
 
@@ -116,7 +116,7 @@ public class AcpClientCompactionProtocolTest {
     @Test public void embeddedPiCompactionReinjectsHarnessWithoutGenericToolHistory() throws Exception {
         AcpClientIdentity identity = AcpClientIdentity.main("pi-compact-test", "Pi", "Pi");
         ConversationHistoryManager history = new ConversationHistoryManager(identity, temporary.newFolder().toPath());
-        AcpClient client = new AcpClient(new EmbeddedPiAgentProvider(), temporary.newFolder().getAbsolutePath(), identity, null, history);
+        AcpClient client = new AcpClient(new JavaPiAgentProvider(), temporary.newFolder().getAbsolutePath(), identity, null, history);
         client.sessionId = "pi-session";
         AtomicInteger cards = new AtomicInteger();
         AcpResponseListener listener = new AcpResponseListener() {

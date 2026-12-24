@@ -3,6 +3,8 @@ package com.mola.cmd.proxy.app.acp.team;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.mola.cmd.proxy.app.acp.AcpRobotParam;
+import com.mola.cmd.proxy.app.acp.acpclient.context.ContextMessage;
+import com.mola.cmd.proxy.app.acp.starweave.StarweaveLatestInput;
 import com.mola.cmd.proxy.app.acp.acpclient.AbstractAcpClient;
 import com.mola.cmd.proxy.app.acp.acpclient.AcpClient;
 import com.mola.cmd.proxy.app.acp.acpclient.PromptOptions;
@@ -709,15 +711,7 @@ public final class TeamManager implements AutoCloseable {
                     Map<String, TeamMemberDefinition> oldById = new LinkedHashMap<>();
                     for (TeamMemberDefinition member : current.getMembers()) {
                         oldById.put(member.getTeamMemberId(), member);
-                        AcpClient client = clientRegistry.get(current.getTeamId(),
-                                member.getTeamMemberId()).orElse(null);
-                        boolean failedWithoutClient = member.getState() == TeamMemberState.ERROR
-                                && client == null;
-                        if (!failedWithoutClient && (member.getState() != TeamMemberState.READY
-                                && member.getState() != TeamMemberState.SLEEP
-                                || client == null
-                                || client.getState() != AbstractAcpClient.State.READY
-                                && client.getState() != AbstractAcpClient.State.SLEEP)) {
+                        if (!isMemberIdleForRosterUpdate(current.getTeamId(), member)) {
                             return TeamCommandResult.error(requestId, TeamErrorCode.MEMBER_BUSY,
                                     "Every active Team member must be READY");
                         }
@@ -843,6 +837,24 @@ public final class TeamManager implements AutoCloseable {
                         safeMessage(e));
             }
         }
+    }
+
+    public boolean canUpdateLocalRoster(String teamId) {
+        TeamRuntime runtime = teams.get(teamId);
+        if (runtime == null || startupCoordinator == null) return false;
+        TeamDefinition team = runtime.getDefinition();
+        return !team.isMixedPlacement() && team.getState() == TeamState.READY
+                && team.getMembers().stream()
+                .allMatch(member -> isMemberIdleForRosterUpdate(teamId, member));
+    }
+
+    private boolean isMemberIdleForRosterUpdate(String teamId, TeamMemberDefinition member) {
+        AcpClient client = clientRegistry.get(teamId, member.getTeamMemberId()).orElse(null);
+        if (client == null) return member.getState() == TeamMemberState.ERROR;
+        if (member.getState() != TeamMemberState.READY
+                && member.getState() != TeamMemberState.SLEEP) return false;
+        AbstractAcpClient.State state = client.getState();
+        return state == AbstractAcpClient.State.READY || state == AbstractAcpClient.State.SLEEP;
     }
 
     public TeamCommandResult list(TeamQuery query) {
@@ -1286,7 +1298,7 @@ public final class TeamManager implements AutoCloseable {
         }
         route.runtime.getOperationLock().lock();
         try {
-            AcpClient client = requireReadyClient(route);
+            AcpClient client = requireReadyClient(route, command.getSessionId());
             publishMemberState(route.runtime, route.member.getTeamMemberId(),
                     com.mola.cmd.proxy.app.acp.team.model.TeamMemberState.BUSY, null);
             com.mola.cmd.proxy.app.acp.acpclient.PromptOptions effective = options == null
@@ -1340,6 +1352,13 @@ public final class TeamManager implements AutoCloseable {
             // 与 delete/session replace 使用同一屏障；锁内重查，避免检查后进入 DELETING。
             route = requireMemberRoute(command, false);
             AcpClient client = requireCancellableClient(route);
+            requireExpectedMemberSession(command.getSessionId(), client);
+            if (command.getSessionId() != null && client.getState() == AbstractAcpClient.State.READY) {
+                return TeamCommandResult.success(requestId, "NOOP",
+                        "Team member has no active prompt",
+                        route.runtime.getDefinition().getVersion(),
+                        memberData(route.runtime, route.member, client));
+            }
             if (client.getState() == AbstractAcpClient.State.SLEEP) {
                 return TeamCommandResult.success(requestId, "NOOP",
                         "Team member is sleeping and has no active prompt",
@@ -1490,6 +1509,9 @@ public final class TeamManager implements AutoCloseable {
                     }
                     snapshot.remove("messages"); snapshot.put("items", visible); return snapshot;
                 });
+                if (!page.containsKey("latestInput")) {
+                    page.put("latestInput", teamLatestInput(client, sessionId));
+                }
                 page.put("messages", page.remove("items"));
                 return TeamCommandResult.success(requestId, "OK", "Team session history page loaded", route.team.getVersion(), page);
             }
@@ -1622,6 +1644,14 @@ public final class TeamManager implements AutoCloseable {
             }
             Map<String, Object> data = memberData(route.runtime, route.member, client);
             data.put("sessionId", sessionId);
+            data.put("latestInput", "");
+            for (int i = history.size() - 1; i >= 0; i--) {
+                String preview = teamInputPreview(history.get(i));
+                if (preview != null) {
+                    data.put("latestInput", preview);
+                    break;
+                }
+            }
             data.put("messages", messages);
             return TeamCommandResult.success(requestId, "OK",
                     "Team session history loaded", route.team.getVersion(), data);
@@ -1802,15 +1832,36 @@ public final class TeamManager implements AutoCloseable {
         }
     }
 
+    static String teamInputPreview(ContextMessage message) {
+        if (message.getRole() == ContextMessage.Role.USER
+                && (message.isVisibleUserMessage() || message.getUserOrigin() == ContextMessage.UserOrigin.CHANNEL)) {
+            String content = message.getContent();
+            if (TeamHistoryTalkTo.parse(content) != null) return null;
+            TeamHistoryChannelMessage channel = TeamHistoryChannelMessage.parse(content);
+            if (channel != null) return StarweaveLatestInput.fromMessage(channel.content, message.getAttachments());
+        }
+        return StarweaveLatestInput.fromHistory(message);
+    }
+
+    private static String teamLatestInput(AcpClient client, String sessionId) {
+        if (sessionId == null) return "";
+        String preview = client.getHistoryManager().findLatestUiMessage(
+                sessionId, sessionId.equals(client.getSessionId()), TeamManager::teamInputPreview);
+        return preview == null ? "" : preview;
+    }
+
     public TeamCommandResult getStatus(String requestId, TeamMemberCommand command) {
         try {
             MemberRoute route = requireMemberRoute(command, false);
             ensureGrantActive(route.team);
             AcpClient client = clientRegistry.get(route.team.getTeamId(),
                     route.member.getTeamMemberId()).orElse(null);
+            Map<String, Object> data = memberData(route.runtime, route.member, client);
+            if (command.isIncludeLatestInput() && client != null) {
+                data.put("latestInput", teamLatestInput(client, (String) data.get("sessionId")));
+            }
             return TeamCommandResult.success(requestId, "OK",
-                    "Team member status loaded", route.team.getVersion(),
-                    memberData(route.runtime, route.member, client));
+                    "Team member status loaded", route.team.getVersion(), data);
         } catch (MemberRouteException e) {
             return TeamCommandResult.error(requestId, e.code, e.getMessage());
         }
@@ -1916,28 +1967,14 @@ public final class TeamManager implements AutoCloseable {
             AcpClient client = requireCurrentResourceClient(route, command);
             java.nio.file.Path path = resolveResource(
                     route, client, requestedResourceId);
-            String imageType;
-            try { imageType = com.mola.cmd.proxy.app.acp.filepreview.RasterImagePreview.contentType(path); }
-            catch (java.io.IOException e) { throw new IllegalStateException("failed to inspect Team session image", e); }
-            byte[] bytes = readResource(path, imageType != null ? 20 * 1024 * 1024 : 2 * 1024 * 1024);
-            String contentType = imageType != null ? imageType : resourceContentType(path);
             Map<String, Object> resource = new LinkedHashMap<>();
             resource.put("resourceId", requestedResourceId);
-            resource.put("fileName", path.getFileName().toString());
-            resource.put("contentType", contentType);
-            if (imageType != null) {
-                resource.put("kind", "image");
-                resource.put("contentBase64", java.util.Base64.getEncoder()
-                        .encodeToString(bytes));
-            } else if (isTextResource(bytes, contentType)) {
-                resource.put("kind", "text");
-                resource.put("content", new String(bytes,
-                        java.nio.charset.StandardCharsets.UTF_8));
-            } else {
-                resource.put("kind", "binary");
+            try {
+                resource.putAll(com.mola.cmd.proxy.app.acp.filepreview.SessionResourcePreview.read(
+                        path, resourceContentType(path)));
+            } catch (java.io.IOException e) {
+                throw new IllegalStateException("failed to preview Team session resource", e);
             }
-            try { resource.put("truncated", java.nio.file.Files.size(path) > bytes.length); }
-            catch (java.io.IOException ignored) { resource.put("truncated", false); }
             Map<String, Object> data = memberData(route.runtime, route.member, client);
             data.put("resource", resource);
             return TeamCommandResult.success(requestId, "OK",
@@ -2083,21 +2120,6 @@ public final class TeamManager implements AutoCloseable {
         }
     }
 
-    private static boolean isSafeRasterImage(String contentType) {
-        return "image/png".equals(contentType) || "image/jpeg".equals(contentType)
-                || "image/gif".equals(contentType) || "image/webp".equals(contentType);
-    }
-
-    private static boolean isTextResource(byte[] bytes, String contentType) {
-        if (contentType.startsWith("text/") || contentType.contains("json")
-                || contentType.contains("xml") || contentType.contains("javascript")) {
-            return true;
-        }
-        int sample = Math.min(bytes.length, 4096);
-        for (int i = 0; i < sample; i++) if (bytes[i] == 0) return false;
-        return true;
-    }
-
     public TeamCommandResult deliverTalkTo(TeamTalkToDeliverCommand command) {
         return handleTalkToDelivery(command, false);
     }
@@ -2186,7 +2208,7 @@ public final class TeamManager implements AutoCloseable {
                             command.getTargetTeamMemberId(), command.getContent(),
                             command.getDepth(), command.getCascadeId(),
                             command.getParentMessageId(), command.getCascadeStartedAt(),
-                            command.getCascadeIds(),
+                            command.getCascadeIds(), command.isChannelRequest(), command.isSeparateTurn(),
                             command.getAuthPrincipalId() == null
                                     || command.getAuthPrincipalId().trim().isEmpty() ? null
                                     : new AuthPrincipalContext(
@@ -3059,7 +3081,7 @@ public final class TeamManager implements AutoCloseable {
                     && route.member.getState() == TeamMemberState.ERROR
                     ? clientRegistry.get(route.team.getTeamId(),
                             route.member.getTeamMemberId()).orElse(null)
-                    : requireReadyClient(route);
+                    : requireReadyClient(route, null);
             }
             publishMemberState(route.runtime, route.member.getTeamMemberId(),
                     com.mola.cmd.proxy.app.acp.team.model.TeamMemberState.STARTING, null);
@@ -3157,9 +3179,19 @@ public final class TeamManager implements AutoCloseable {
                         "Team member client is not available"));
     }
 
-    private AcpClient requireReadyClient(MemberRoute route)
+    private void requireExpectedMemberSession(String expectedSessionId, AcpClient client)
+            throws MemberRouteException {
+        if (expectedSessionId != null && !expectedSessionId.trim().isEmpty()
+                && !expectedSessionId.equals(client.getSessionId())) {
+            throw new MemberRouteException(
+                    TeamErrorCode.VALIDATION_ERROR, "Team member session has changed");
+        }
+    }
+
+    private AcpClient requireReadyClient(MemberRoute route, String expectedSessionId)
             throws MemberRouteException {
         AcpClient client = requireExistingClient(route);
+        requireExpectedMemberSession(expectedSessionId, client);
         if (client.getState() == AbstractAcpClient.State.SLEEP
                 || client.getState() == AbstractAcpClient.State.ERROR) {
             try {

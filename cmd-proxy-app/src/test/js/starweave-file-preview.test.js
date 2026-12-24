@@ -172,5 +172,5 @@ test('runs a new session action for every ready team member and blocks stale ros
     ]}]
     await batch.runTeamBatchAction('starting-team', 'newSession')
     assert.equal(calls.length, 0)
-    assert.equal(messages.at(-1), '无法新建会话：请等待所有团队成员进入 READY')
+    assert.equal(messages.at(-1), '请等待所有成员就绪后再新建会话')
 })

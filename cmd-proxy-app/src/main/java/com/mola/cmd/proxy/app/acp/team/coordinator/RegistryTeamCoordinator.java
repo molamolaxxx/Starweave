@@ -22,6 +22,7 @@ public final class RegistryTeamCoordinator implements AutoCloseable, MixedTeamCo
     private final RegistryManager registry;
     private final CoordinationStore store;
     private final MixedTeamCoordinator coordinator;
+    private final MainAgentRouter mainAgents;
     private final OkHttpClient http = new OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS).writeTimeout(120, TimeUnit.SECONDS)
             .retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false).build();
@@ -47,6 +48,7 @@ public final class RegistryTeamCoordinator implements AutoCloseable, MixedTeamCo
         this.registry = registry; this.store = new CoordinationStore(directory);
         this.clientSender = clientSender;
         this.coordinator = new MixedTeamCoordinator(store, this);
+        this.mainAgents = new MainAgentRouter(coordinator, this);
         this.streamProjection = new TeamStreamProjection(store);
         for (int i = 0; i < clientDelivery.length; i++) {
             final int stripe = i;
@@ -63,13 +65,25 @@ public final class RegistryTeamCoordinator implements AutoCloseable, MixedTeamCo
         worker.scheduleWithFixedDelay(this::tickSafely, 200, 500, TimeUnit.MILLISECONDS);
         clientProjector.scheduleWithFixedDelay(this::projectClientsSafely, 200, 500, TimeUnit.MILLISECONDS);
     }
+    private JSONObject mainRequest(String home, String owner, String operation, JSONObject payload) {
+        Map<String,String> names = new LinkedHashMap<>();
+        names.put(registry.localInstanceId(), registry.settings().getString("displayName"));
+        for (RemoteEnvironmentRegistry.Entry peer : registry.teamPeers()) {
+            if (names.put(peer.sourceInstanceId, peer.name) != null)
+                throw new CoordinationException("UNAUTHORIZED", "实例身份冲突");
+        }
+        return mainAgents.execute(home, owner, operation, payload, names);
+    }
     public JSONObject request(String owner, String operation, JSONObject payload) {
         if (closed) throw new CoordinationException("COORDINATOR_UNAVAILABLE", "团队协调器已停止");
         String home = registry.localInstanceId();
         validateOwner(owner, home, TeamCoordinationBridge.participant().describe());
+        if (registry.isCenterEnabled() && MainAgentRouter.handles(operation))
+            return mainRequest(home, owner, operation, payload);
         if (registry.isCenterEnabled()) return coordinator.execute(owner, home, operation, payload);
         JSONObject connection = registry.teamCenterConnection();
         if (connection == null) {
+            if (MainAgentRouter.LIST.equals(operation)) return MixedTeamCoordinator.object("agents", new JSONArray());
             // Local source discovery and local teams do not require a center.
             if ("sources".equals(operation)) return coordinator.sources(owner, home);
             if ("list".equals(operation)) return MixedTeamCoordinator.object("teams", new JSONArray());
@@ -92,6 +106,7 @@ public final class RegistryTeamCoordinator implements AutoCloseable, MixedTeamCo
                 return MixedTeamCoordinator.object("accepted", true);
             }
             String owner = request.getString("ownerChatterId");
+            if (MainAgentRouter.handles(operation)) return mainRequest(home, owner, operation, request.getJSONObject("payload"));
             JSONObject descriptor = describeParticipants().get(home);
             if (descriptor == null) throw new CoordinationException("TEAM_NOT_READY", "发起环境当前不可达");
             validateOwner(owner, home, descriptor);
@@ -165,6 +180,12 @@ public final class RegistryTeamCoordinator implements AutoCloseable, MixedTeamCo
         store.save("bindings", teamId, binding);
         bindings.put(teamId, MixedTeamCoordinator.copy(binding));
     }
+    @Override public JSONObject describeParticipant(String instance) {
+        if (registry.localInstanceId().equals(instance)) return TeamCoordinationBridge.participant().describe();
+        RemoteEnvironmentRegistry.Entry peer = peer(instance);
+        return post("http://127.0.0.1:" + peer.port + PARTICIPANT_PATH, peer.lease,
+                MixedTeamCoordinator.object("operation", "describe"));
+    }
     @Override public Map<String, JSONObject> describeParticipants() {
         Map<String, JSONObject> result = new LinkedHashMap<>();
         for (JSONObject saved : store.list("discovery")) {
@@ -194,6 +215,7 @@ public final class RegistryTeamCoordinator implements AutoCloseable, MixedTeamCo
         return post("http://127.0.0.1:" + peer.port + PARTICIPANT_PATH, peer.lease, request);
     }
     private JSONObject localCommand(String operation, JSONObject payload, boolean localCenter) {
+        if (MainAgentRouter.RECEIVE.equals(operation) && !payload.containsKey("teamId")) return TeamCoordinationBridge.participant().mainInbound(payload);
         String teamId = payload.getString("teamId");
         if (teamId == null) return TeamCoordinationBridge.participant().command(operation, payload);
         // Local serialization contains no network calls. Persist deletion intent even

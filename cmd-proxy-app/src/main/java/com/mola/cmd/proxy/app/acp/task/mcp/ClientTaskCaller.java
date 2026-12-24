@@ -20,7 +20,7 @@ public final class ClientTaskCaller implements TaskCaller {
     @Override public JSONObject publish(TaskService service,JSONObject request) {
         return service.publish(request, identity(),
                 request.getString("assignee_ref") == null ? null : () -> targetResolver.apply(request.getString("assignee_ref")),
-                client.getActiveTaskId(), sessionLink());
+                client.getActiveTaskId(), sessionLink(), client.taskPublisherChannel());
     }
     @Override public boolean canClaim() { try { identity();claimPolicy.run();return true; } catch(TaskException unavailable) { return false; } }
     @Override public JSONObject identity() {

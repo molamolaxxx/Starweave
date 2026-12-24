@@ -8,6 +8,8 @@ public final class TeamTalkToDeliverCommand {
     private java.util.List<String> cascadeIds;
     private String parentMessageId;
     private long cascadeStartedAt;
+    private boolean channelRequest;
+    private boolean separateTurn;
     private String ownerChatterId;
     private String teamId;
     private String senderTeamMemberId;
@@ -41,6 +43,8 @@ public final class TeamTalkToDeliverCommand {
     public java.util.List<String> getCascadeIds() { return cascadeIds; }
     public String getParentMessageId() { return parentMessageId; }
     public long getCascadeStartedAt() { return cascadeStartedAt; }
+    public boolean isChannelRequest() { return channelRequest; }
+    public boolean isSeparateTurn() { return separateTurn; }
     public String getOwnerChatterId() { return ownerChatterId; }
     public String getTeamId() { return teamId; }
     public String getSenderTeamMemberId() { return senderTeamMemberId; }

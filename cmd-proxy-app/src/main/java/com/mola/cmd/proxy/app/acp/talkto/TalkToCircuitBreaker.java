@@ -7,7 +7,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /** Bounded, server-owned admission control for causal TalkTo cascades. */
 public final class TalkToCircuitBreaker {
-    public static final int MAX_HOPS = 5;
+    public static final int MAX_HOPS = 32;
     public static final int MAX_MESSAGES = 12;
     public static final int MAX_MESSAGES_PER_SENDER = 5;
     public static final int MAX_MESSAGES_PER_EDGE = 5;

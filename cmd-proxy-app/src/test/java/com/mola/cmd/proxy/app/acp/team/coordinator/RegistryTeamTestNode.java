@@ -28,7 +28,7 @@ public final class RegistryTeamTestNode {
         field.setAccessible(true); RegistryManager registry = (RegistryManager) field.get(server);
         AcpRobotParam robot = new AcpRobotParam(); robot.setName("Agent"); robot.setEnabled(true);
         robot.setWorkDir(CmdProxyHome.resolve("workspace").toString());
-        robot.setTeamSharedWithChatterIds(Arrays.asList("starweave-center", "starweave-remote", "user"));
+        robot.setSharedWithInstanceIds(Arrays.asList("center", "remote"));
         java.nio.file.Files.createDirectories(CmdProxyHome.resolve("workspace"));
         String localGroup = StarweaveIdentity.identity(instance, "Agent").getLogicalId();
         String shared = TeamSharedSourceIds.groupId(instance, "acp-Agent");
@@ -62,11 +62,11 @@ public final class RegistryTeamTestNode {
                 new TeamMemberSourceDescriptor(StarweaveIdentity.ownerId(instance), localGroup, "acp-Agent", "Agent", "Agent", "", "", false),
                 new TeamMemberSourceDescriptor("user", localGroup, "acp-Agent", "Agent", "Agent", "", "", false));
         List<RemoteTeamMemberSourceDescriptor> remote = Arrays.asList(
-                new RemoteTeamMemberSourceDescriptor("starweave-center", instance, shared, "acp-Agent", "Agent", "Agent", "", ""),
-                new RemoteTeamMemberSourceDescriptor("starweave-remote", instance, shared, "acp-Agent", "Agent", "Agent", "", ""),
-                new RemoteTeamMemberSourceDescriptor("user", instance, shared, "acp-Agent", "Agent", "Agent", "", ""));
+                new RemoteTeamMemberSourceDescriptor("center", instance, shared, "acp-Agent", "Agent", "Agent", "", ""),
+                new RemoteTeamMemberSourceDescriptor("remote", instance, shared, "acp-Agent", "Agent", "Agent", "", ""));
         TeamTransportDescriptor descriptor = TeamTransportDescriptor.readyForBusiness(instance, sources, remote);
         TeamCoordinationBridge.installParticipant(manager, () -> descriptor);
+        MainAgentProbe probe = new MainAgentProbe(instance, robot);
         StarweaveTeamApiBridge.install(manager, instance, () -> Collections.singletonList(sources.get(0)),
                 new StarweaveTeamGateway(instance, descriptor.getTransportGroup()));
         manager.recoverPersistedDefinitions(descriptor.getTransportGroup());
@@ -76,6 +76,7 @@ public final class RegistryTeamTestNode {
         registry.configure(settings);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> { manager.close(); server.stop(); }));
         System.out.println("TEST_NODE_READY " + instance + " " + port);
+        if (System.in.read() == 1) probe.runProbe();
         new java.util.concurrent.CountDownLatch(1).await();
     }
     private static final class TestClient extends AcpClient {

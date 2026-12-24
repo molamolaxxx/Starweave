@@ -62,6 +62,7 @@ public abstract class AbstractAcpClient implements Closeable {
     protected BufferedWriter writer;
     protected BufferedReader reader;
     protected String sessionId;
+    protected volatile boolean audioPromptSupported;
     protected volatile double contextUsagePercentage = -1;
 
     /** initialize 后暂存的 OAuth methodId，用于 session/new 失败时的认证回退 */
@@ -130,10 +131,12 @@ public abstract class AbstractAcpClient implements Closeable {
                 if (pendingOAuthMethodId != null) {
                     logger.info("session/new 失败，回退到 OAuth 认证 (methodId={})，请查看 stderr 日志中的登录 URL", pendingOAuthMethodId);
                     authenticate(pendingOAuthMethodId);
-                    try {
-                        Thread.sleep(5000);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
+                    if (!agentProvider.waitsForLoginCompletion()) {
+                        try {
+                            Thread.sleep(5000);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
                     }
                     createSession();
                 } else {
@@ -144,6 +147,11 @@ public abstract class AbstractAcpClient implements Closeable {
             state.set(State.READY);
             logger.info("ACP Client 就绪，sessionId={}, groupId={}", sessionId, groupId);
         } catch (IOException e) {
+            if (agentProvider instanceof com.mola.cmd.proxy.app.acp.acpclient.agent.CodexNativeProvider) {
+                closeCurrentProcess();
+            } else if (agentProvider.closeInputAfterSessionClose()) {
+                closeCurrentSessionGracefully(State.STARTING);
+            }
             state.set(State.ERROR);
             throw e;
         }
@@ -234,14 +242,20 @@ public abstract class AbstractAcpClient implements Closeable {
      * 配置失败时直接中止启动，避免 robot 配置的模型与实际运行模型不一致。
      */
     protected void applyInitialSessionConfigOptions(String sessionId) throws IOException {
+        String model = agentProvider.getInitialSessionModel(robotParamRef);
         Map<String, String> configOptions =
                 agentProvider.getInitialSessionConfigOptions(robotParamRef);
-        if (configOptions == null || configOptions.isEmpty()) {
+        boolean selectModel = model != null && !model.trim().isEmpty();
+        if (!selectModel && (configOptions == null || configOptions.isEmpty())) {
             return;
         }
         if (sessionId == null || sessionId.trim().isEmpty()) {
             throw new IOException("无法应用 ACP session 配置：sessionId 为空");
         }
+        if (selectModel) {
+            applyInitialSessionModel(sessionId, model.trim());
+        }
+        if (configOptions == null) return;
 
         for (Map.Entry<String, String> entry : configOptions.entrySet()) {
             String configId = entry.getKey();
@@ -251,19 +265,42 @@ public abstract class AbstractAcpClient implements Closeable {
                 continue;
             }
 
-            JsonObject params = new JsonObject();
-            params.addProperty("sessionId", sessionId);
-            params.addProperty("configId", configId.trim());
-            params.addProperty("value", requestedValue.trim());
-
-            JsonObject response = sendRequest("session/set_config_option", params);
-            String appliedValue = extractAppliedConfigValue(response, configId.trim());
-            if (appliedValue == null) {
-                throw new IOException("ACP session 配置响应中缺少 configId=" + configId);
-            }
-            logger.info("ACP session 配置成功, provider={}, configId={}, requested={}, applied={}, sessionId={}",
-                    agentProvider.getName(), configId.trim(), requestedValue.trim(), appliedValue, sessionId);
+            applySessionConfigOption(sessionId, configId.trim(), requestedValue.trim());
         }
+    }
+
+    private void applyInitialSessionModel(String sessionId, String model) throws IOException {
+        try {
+            applySessionConfigOption(sessionId, "model", model);
+            return;
+        } catch (AcpRequestException error) {
+            if (!error.isMethodNotFound()) throw error;
+        }
+        JsonObject params = new JsonObject();
+        params.addProperty("sessionId", sessionId);
+        params.addProperty("modelId", model);
+        JsonObject response = sendRequest("session/set_model", params);
+        JsonElement result = response.get("result");
+        if (result == null || !result.isJsonObject()) {
+            throw new IOException("ACP session/set_model 返回了无效的结果");
+        }
+        logger.info("ACP session 模型设置成功, provider={}, modelId={}, sessionId={}",
+                agentProvider.getName(), model, sessionId);
+    }
+
+    private void applySessionConfigOption(String sessionId, String configId, String value) throws IOException {
+        JsonObject params = new JsonObject();
+        params.addProperty("sessionId", sessionId);
+        params.addProperty("configId", configId);
+        params.addProperty("value", value);
+
+        JsonObject response = sendRequest("session/set_config_option", params);
+        String appliedValue = extractAppliedConfigValue(response, configId);
+        if (appliedValue == null) {
+            throw new IOException("ACP session 配置响应中缺少 configId=" + configId);
+        }
+        logger.info("ACP session 配置成功, provider={}, configId={}, requested={}, applied={}, sessionId={}",
+                agentProvider.getName(), configId, value, appliedValue, sessionId);
     }
 
     /**
@@ -331,10 +368,14 @@ public abstract class AbstractAcpClient implements Closeable {
      */
     private void closeCurrentSessionGracefully(State previousState) {
         Process currentProcess = process;
+        boolean closeInput = agentProvider.closeInputAfterSessionClose();
+        String closeMethod = agentProvider.getSessionCloseMethod();
+        boolean hasCloseMethod = closeMethod != null && !closeMethod.trim().isEmpty();
         boolean closeSent = false;
 
         if (currentProcess != null && currentProcess.isAlive()
-                && writer != null && sessionId != null && !sessionId.trim().isEmpty()) {
+                && writer != null && sessionId != null && !sessionId.trim().isEmpty()
+                && (hasCloseMethod || !closeInput)) {
             JsonObject params = new JsonObject();
             params.addProperty("sessionId", sessionId);
             try {
@@ -346,23 +387,23 @@ public abstract class AbstractAcpClient implements Closeable {
                     sendJson(cancelNotification);
                     logger.info("关闭 BUSY client 前已发送 session/cancel, sessionId={}", sessionId);
                 }
-                String closeMethod = agentProvider.getSessionCloseMethod();
-                if (closeMethod != null && !closeMethod.trim().isEmpty()) {
+                if (hasCloseMethod) {
                     sendJson(buildRequest(closeMethod.trim(), params));
                     closeSent = true;
                     logger.info("已发送 {}, sessionId={}, logicalId={}",
                             closeMethod.trim(), sessionId, clientIdentity.getLogicalId());
-                }
-                if (agentProvider.closeInputAfterSessionClose()) {
-                    closeProcessInput();
                 }
             } catch (IOException e) {
                 logger.warn("发送 session close 失败，将进入进程关闭兜底, sessionId={}", sessionId, e);
             }
         }
 
+        if (closeInput) {
+            closeProcessInput();
+        }
+
         if (currentProcess != null && currentProcess.isAlive()
-                && (closeSent || agentProvider.closeInputAfterSessionClose())
+                && (closeSent || closeInput)
                 && awaitProcessExit(currentProcess, gracefulShutdownTimeoutMillis())) {
             closeProcessStreams();
             clearProcessReferences();
@@ -579,7 +620,8 @@ public abstract class AbstractAcpClient implements Closeable {
         try {
             Process embedded = useFallbackCommand ? null
                     : agentProvider.openEmbeddedRuntime(robotParamRef, pb.environment());
-            startedProcess = embedded != null ? embedded : pb.start();
+            startedProcess = embedded != null ? embedded : useFallbackCommand ? pb.start()
+                    : agentProvider.startPreparedProcess(pb, workspacePath, robotParamRef);
         } catch (IOException | RuntimeException e) {
             preparedRuntimeLease.close();
             throw e;
@@ -643,8 +685,10 @@ public abstract class AbstractAcpClient implements Closeable {
         clientInfo.addProperty("version", CLIENT_VERSION);
         params.add("clientInfo", clientInfo);
 
+        pendingOAuthMethodId = null;
         JsonObject response = sendRequest("initialize", params);
         JsonObject result = response.getAsJsonObject("result");
+        audioPromptSupported = supportsAudioPrompt(result);
         logger.info("ACP initialize 完成: {}", result);
 
         // Codex-ACP 兼容：如果 init 响应包含 authMethods，按策略处理认证
@@ -654,6 +698,16 @@ public abstract class AbstractAcpClient implements Closeable {
                 authenticate(methodId);
             }
         }
+    }
+
+    static boolean supportsAudioPrompt(JsonObject result) {
+        JsonElement node = result;
+        for (String key : new String[]{"agentCapabilities", "promptCapabilities", "audio"}) {
+            if (node == null || !node.isJsonObject()) return false;
+            node = node.getAsJsonObject().get(key);
+        }
+        return node != null && (node.isJsonObject()
+                || (node.isJsonPrimitive() && node.getAsJsonPrimitive().isBoolean() && node.getAsBoolean()));
     }
 
     /**
@@ -708,6 +762,7 @@ public abstract class AbstractAcpClient implements Closeable {
         JsonObject request = buildRequest(method, params);
         String id = request.get("id").getAsString();
         sendJson(request);
+        JsonElement targetSession = params != null ? params.get("sessionId") : null;
 
         while (true) {
             String line = reader.readLine();
@@ -724,15 +779,54 @@ public abstract class AbstractAcpClient implements Closeable {
                 continue;
             }
 
-            if (!resp.has("id")) continue;
+            if (handleAgentRequest(resp)) continue;
+            if (!resp.has("id")) {
+                if (targetSession != null && "session/update".equals(stringField(resp, "method"))) {
+                    JsonObject notification = resp.getAsJsonObject("params");
+                    if (notification != null && targetSession.equals(notification.get("sessionId"))) {
+                        JsonObject update = notification.getAsJsonObject("update");
+                        if (update != null && "config_option_update".equals(stringField(update, "sessionUpdate"))) {
+                            recordSessionConfigUpdate(targetSession.getAsString(), update);
+                        }
+                    }
+                }
+                continue;
+            }
             if (id.equals(resp.get("id").getAsString())) {
                 if (resp.has("error")) {
-                    throw new IOException("ACP JSON-RPC error: " + resp.get("error"));
+                    throw new AcpRequestException(resp.get("error"));
                 }
                 AgentModelCatalog.getInstance().recordAcpResponse(robotParamRef, resp);
                 return resp;
             }
         }
+    }
+
+    private static final class AcpRequestException extends IOException {
+        private final boolean methodNotFound;
+
+        private AcpRequestException(JsonElement error) {
+            super("ACP JSON-RPC error: " + error);
+            methodNotFound = error.isJsonObject()
+                    && new JsonPrimitive(-32601).equals(error.getAsJsonObject().get("code"));
+        }
+
+        private boolean isMethodNotFound() {
+            return methodNotFound;
+        }
+    }
+
+    protected void recordSessionConfigUpdate(String targetSessionId, JsonObject update) {
+        String currentModel = AgentModelCatalog.getInstance().recordAcpConfigUpdate(robotParamRef, update);
+        if (currentModel != null) {
+            logger.info("ACP session 报告当前模型, provider={}, modelId={}, sessionId={}",
+                    agentProvider.getName(), currentModel, targetSessionId);
+        }
+    }
+
+    private static String stringField(JsonObject object, String name) {
+        JsonElement value = object.get(name);
+        return value != null && value.isJsonPrimitive() ? value.getAsString() : null;
     }
 
     protected JsonObject buildRequest(String method, JsonObject params) {
@@ -746,7 +840,7 @@ public abstract class AbstractAcpClient implements Closeable {
 
     protected void sendJson(JsonObject json) throws IOException {
         String text = gson.toJson(json);
-        logger.debug("acp输入 {}", redactSensitiveJson(json));
+        if (logger.isDebugEnabled()) logger.debug("acp输入 {}", redactSensitiveJson(json));
         synchronized (writer) {
             writer.write(text);
             writer.newLine();
@@ -769,7 +863,7 @@ public abstract class AbstractAcpClient implements Closeable {
      */
     protected void sendJsonInBackground(JsonObject json, java.util.concurrent.atomic.AtomicReference<IOException> writeError) {
         String text = gson.toJson(json);
-        logger.debug("acp输入(async) {}", redactSensitiveJson(json));
+        if (logger.isDebugEnabled()) logger.debug("acp输入(async) {}", redactSensitiveJson(json));
         Thread writeThread = new Thread(() -> {
             try {
                 synchronized (writer) {
@@ -808,6 +902,10 @@ public abstract class AbstractAcpClient implements Closeable {
             return;
         }
         JsonObject object = element.getAsJsonObject();
+        if (object.has("data") && object.has("type") && object.get("type").isJsonPrimitive()
+                && ("audio".equals(object.get("type").getAsString()) || "image".equals(object.get("type").getAsString()))) {
+            object.addProperty("data", "[REDACTED]");
+        }
         if (object.has("name") && object.get("name").isJsonPrimitive()
                 && isSensitiveJsonKey(object.get("name").getAsString()) && object.has("value")) {
             object.addProperty("value", "[REDACTED]");
@@ -880,15 +978,12 @@ public abstract class AbstractAcpClient implements Closeable {
 
             // prompt response — turn 结束（JSON-RPC Response 没有 method 字段，排除 Request 误匹配）
             if (!msg.has("method") && msg.has("id") && requestId.equals(msg.get("id").getAsString())) {
+                if (msg.has("error")) throw new AcpPromptResponseException(msg.get("error"));
                 drainLateChunksSync(fullResponse);
                 return fullResponse.toString();
             }
 
-            // session/request_permission — 自动 allow
-            if (msg.has("method") && "session/request_permission".equals(msg.get("method").getAsString())) {
-                autoAllowPermission(msg);
-                continue;
-            }
+            if (handleAgentRequest(msg)) continue;
 
             // session/update — 拼接文本
             if (msg.has("method") && "session/update".equals(msg.get("method").getAsString())) {
@@ -900,6 +995,24 @@ public abstract class AbstractAcpClient implements Closeable {
         }
     }
 
+    protected boolean handleAgentRequest(JsonObject msg) throws IOException {
+        String method = stringField(msg, "method");
+        if (method == null || !msg.has("id")) return false;
+        if ("session/request_permission".equals(method)) {
+            autoAllowPermission(msg);
+        } else {
+            JsonObject error = new JsonObject();
+            error.addProperty("code", -32601);
+            error.addProperty("message", "Method not found");
+            JsonObject response = new JsonObject();
+            response.addProperty("jsonrpc", JSONRPC_VERSION);
+            response.add("id", msg.get("id"));
+            response.add("error", error);
+            sendJson(response);
+        }
+        return true;
+    }
+
     /**
      * 按 Provider/Robot 策略回复 permission 请求。
      */
@@ -909,7 +1022,7 @@ public abstract class AbstractAcpClient implements Closeable {
 
         logger.info("收到 permission 请求: {}", gson.toJson(msg));
 
-        AgentProvider.PermissionPolicy policy = agentProvider.getPermissionPolicy(robotParamRef);
+        AgentProvider.PermissionPolicy policy = agentProvider.getPermissionPolicy(robotParamRef, msg);
         String selectedOptionId = null;
         JsonObject params = msg.getAsJsonObject("params");
         if (params != null && params.has("options") && params.get("options").isJsonArray()) {
@@ -1005,6 +1118,7 @@ public abstract class AbstractAcpClient implements Closeable {
                 continue;
             }
 
+            if (handleAgentRequest(msg)) continue;
             String text = extractAgentMessageText(msg);
             if (text != null) {
                 fullResponse.append(text);

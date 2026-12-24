@@ -1595,7 +1595,7 @@ Failures 0、Errors 0、Skipped 0，`BUILD SUCCESS`。
 可来自多个 cmd-proxy，remote-only 禁止。cmd-proxy fragment 只包含本实例 local
 members，同时持久化同一份 1～10 人全局 `roster`。
 
-- B 侧以 `AcpRobotParam.teamSharedWithChatterIds` 为 standing allowlist，remote source
+- B 侧以 `AcpRobotParam.sharedWithInstanceIds` 保存获授权的 Starweave 环境实例 ID，remote source
   group 为 `team-shared-{instanceId}-{sourceRobotId}`，不写普通 `visibleChatterIds`；
 - discovery capability 为 `mixedTeamFragment/mixedTeamTalkToDeliver`，远程来源置于
   独立 `remoteTeamMemberSources`；

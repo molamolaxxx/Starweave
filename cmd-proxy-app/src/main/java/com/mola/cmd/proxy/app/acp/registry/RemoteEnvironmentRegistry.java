@@ -32,28 +32,72 @@ public final class RemoteEnvironmentRegistry {
     public synchronized Entry register(String nodeId, String sourceInstanceId, String name) throws IOException {
         if (nodeId == null || !nodeId.matches("[a-zA-Z0-9-]{1,80}")) throw new IllegalArgumentException("无效的节点身份");
         if (sourceInstanceId == null || sourceInstanceId.isEmpty() || sourceInstanceId.length() > 240) throw new IllegalArgumentException("无效的实例身份");
-        if (name == null || name.length() > 120) throw new IllegalArgumentException("无效的环境名称");
+        if (name == null) throw new IllegalArgumentException("无效的环境名称");
+        name = name.trim();
+        if (name.isEmpty()) name = sourceInstanceId;
+        if (name.length() > 120) throw new IllegalArgumentException("无效的环境名称");
+        candidates();
+
         Entry entry = null;
-        for (Entry value : entries.values()) if (nodeId.equals(value.nodeId)) { entry = value; break; }
+        Set<String> superseded = new HashSet<>();
+        for (Entry value : entries.values()) {
+            if (nodeId.equals(value.nodeId)) {
+                entry = value;
+            } else if (name.equals(value.name == null ? "" : value.name.trim())) {
+                if (value.online) throw new NameConflict(name);
+                superseded.add(value.id);
+            }
+        }
+
         // 幂等注册返回同一租约；客户端遗失连接时，等待租约过期或显式注销后再替换。
-        if (entry != null && !entry.lease.isEmpty() && clock.getAsLong() - entry.lastHeartbeat < LEASE_MILLIS) {
-            if (!sourceInstanceId.equals(entry.sourceInstanceId)) throw new IllegalArgumentException("节点身份已由另一个实例使用");
-            entry.name = name; persist(); return copy(entry);
-        }
+        long now = clock.getAsLong();
+        boolean activeLease = entry != null && !entry.lease.isEmpty() && now - entry.lastHeartbeat < LEASE_MILLIS;
+        if (activeLease && !sourceInstanceId.equals(entry.sourceInstanceId))
+            throw new IllegalArgumentException("节点身份已由另一个实例使用");
+
+        Entry registered;
         if (entry == null) {
-            if (entries.size() >= 100) throw new IllegalArgumentException("远程环境数量已达上限");
-            entry = new Entry(); entry.id = "remote-" + UUID.randomUUID(); entry.nodeId = nodeId;
-            entry.port = allocatePort(); entries.put(entry.id, entry);
+            if (entries.size() - superseded.size() >= 100) throw new IllegalArgumentException("远程环境数量已达上限");
+            // A different node gets a fresh routing identity so existing requests and realtime messages cannot follow it.
+            registered = new Entry();
+            registered.id = "remote-" + UUID.randomUUID();
+            registered.nodeId = nodeId;
+            registered.port = allocatePort();
+        } else {
+            registered = copy(entry);
         }
-        entry.sourceInstanceId = sourceInstanceId; entry.name = name;
-        entry.runId = ""; entry.lease = UUID.randomUUID().toString(); entry.lastHeartbeat = clock.getAsLong(); entry.online = false;
-        persist(); return copy(entry);
+        registered.sourceInstanceId = sourceInstanceId;
+        registered.name = name;
+        if (!activeLease) {
+            registered.runId = "";
+            registered.lease = UUID.randomUUID().toString();
+            registered.lastHeartbeat = now;
+            registered.lastVerified = 0;
+            registered.online = false;
+        }
+
+        Map<String, Entry> updated = new LinkedHashMap<>(entries);
+        updated.keySet().removeAll(superseded);
+        updated.put(registered.id, registered);
+        persist(updated.values());
+        entries.clear();
+        entries.putAll(updated);
+        return copy(registered);
     }
     public synchronized Entry heartbeat(String id, String lease) {
         Entry entry = authorized(id, lease); entry.lastHeartbeat = clock.getAsLong(); return copy(entry);
     }
     public synchronized void unregister(String id, String lease) throws IOException {
         Entry entry = authorized(id, lease); entry.lease = ""; entry.online = false; entry.lastHeartbeat = 0; persist();
+    }
+    public synchronized void removeOffline(String id) throws IOException {
+        if (id == null || !id.matches("remote-[a-f0-9-]{36}")) throw new IllegalArgumentException("无效的远程环境标识");
+        Entry entry = entries.get(id);
+        if (entry == null) return;
+        candidates();
+        if (entry.online) throw new IllegalStateException("目标环境已上线，无法移除");
+        persist(id);
+        entries.remove(id);
     }
     public synchronized void clearOnline() {
         for (Entry entry : entries.values()) entry.online = false;
@@ -142,13 +186,28 @@ public final class RemoteEnvironmentRegistry {
         throw new IOException("没有可用的内部代理端口");
     }
     private void persist() throws IOException {
+        persist(entries.values());
+    }
+    private void persist(String excludedId) throws IOException {
+        List<Entry> kept = new ArrayList<>(entries.values());
+        kept.removeIf(entry -> entry.id.equals(excludedId));
+        persist(kept);
+    }
+    private void persist(Collection<Entry> entries) throws IOException {
         List<Entry> records = new ArrayList<>();
-        for (Entry entry : entries.values()) { Entry saved = copy(entry); saved.lease = ""; saved.runId = ""; saved.online = false; records.add(saved); }
+        for (Entry entry : entries) {
+            Entry saved = copy(entry); saved.lease = ""; saved.runId = ""; saved.online = false; records.add(saved);
+        }
         store.write("environments.json", JSON.toJSONString(records, true));
     }
     private static Entry copy(Entry entry) { return JSON.parseObject(JSON.toJSONString(entry), Entry.class); }
     public static boolean equal(String a, String b) {
         return a != null && b != null && MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
+    }
+    static final class NameConflict extends IllegalArgumentException {
+        NameConflict(String name) {
+            super("环境名「" + name + "」已被在线节点占用");
+        }
     }
     public static final class Entry {
         public String id, nodeId, sourceInstanceId, name, lease = "", runId = "";

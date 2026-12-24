@@ -1,8 +1,8 @@
 package com.mola.cmd.proxy.app.acp.team.protocol;
 
-/** Instance-scoped projection of a robot explicitly shared with another owner. */
+/** Instance-scoped projection of a robot explicitly shared with another Starweave instance. */
 public final class RemoteTeamMemberSourceDescriptor {
-    private final String granteeOwnerChatterId;
+    private final String granteeInstanceId;
     private final String participantInstanceId;
     private final String sourceGroupId;
     private final String sourceRobotId;
@@ -10,13 +10,21 @@ public final class RemoteTeamMemberSourceDescriptor {
     private final String displayName;
     private final String avatar;
     private final String remark;
+    private final boolean onlyTeamMember;
 
-    public RemoteTeamMemberSourceDescriptor(String granteeOwnerChatterId,
+    public RemoteTeamMemberSourceDescriptor(String granteeInstanceId,
                                             String participantInstanceId,
                                             String sourceGroupId, String sourceRobotId,
                                             String robotName, String displayName,
                                             String avatar, String remark) {
-        this.granteeOwnerChatterId = requireText(granteeOwnerChatterId, "granteeOwnerChatterId");
+        this(granteeInstanceId, participantInstanceId, sourceGroupId, sourceRobotId, robotName, displayName, avatar, remark, false);
+    }
+
+    public RemoteTeamMemberSourceDescriptor(String granteeInstanceId, String participantInstanceId,
+                                            String sourceGroupId, String sourceRobotId, String robotName,
+                                            String displayName, String avatar, String remark, boolean onlyTeamMember) {
+        this.onlyTeamMember = onlyTeamMember;
+        this.granteeInstanceId = requireText(granteeInstanceId, "granteeInstanceId");
         this.participantInstanceId = requireText(participantInstanceId, "participantInstanceId");
         this.sourceGroupId = requireText(sourceGroupId, "sourceGroupId");
         this.sourceRobotId = requireText(sourceRobotId, "sourceRobotId");
@@ -26,7 +34,7 @@ public final class RemoteTeamMemberSourceDescriptor {
         this.remark = remark == null ? "" : remark;
     }
 
-    public String getGranteeOwnerChatterId() { return granteeOwnerChatterId; }
+    public String getGranteeInstanceId() { return granteeInstanceId; }
     public String getParticipantInstanceId() { return participantInstanceId; }
     public String getSourceGroupId() { return sourceGroupId; }
     public String getSourceRobotId() { return sourceRobotId; }

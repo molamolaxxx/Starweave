@@ -3,6 +3,8 @@ package com.mola.cmd.proxy.app.acp.task.service;
 import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
+import com.google.gson.Gson;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelDeliveryContext;
 import com.mola.cmd.proxy.app.acp.task.attachment.TaskAttachmentStore;
 import com.mola.cmd.proxy.app.acp.task.model.TaskException;
 import com.mola.cmd.proxy.app.acp.task.store.TaskRepository;
@@ -17,6 +19,7 @@ import static com.mola.cmd.proxy.app.acp.task.store.TaskRepository.*;
 
 /** Shared task authority for REST and MCP operations. */
 public final class TaskService implements AutoCloseable {
+    private static final Gson GSON = new Gson();
     public static final String ADMIN_REF = "admin";
     public static final String PENDING_CONFIRMATION = "PENDING_CONFIRMATION";
     private final TaskNotifications notifications = new TaskNotifications();
@@ -31,8 +34,8 @@ public final class TaskService implements AutoCloseable {
     public TaskRepository getRepository(){return repository;}
     public TaskAttachmentStore getAttachments(){return attachments;}
     public JSONObject create(JSONObject request){ return createInternal(request, null); }
-    private JSONObject createInternal(JSONObject request, JSONObject publisher){return createInternal(request,publisher,null,null,null,null);}
-    private JSONObject createInternal(JSONObject request,JSONObject publisher,JSONObject publishFingerprint,java.util.function.Supplier<JSONObject> targetSupplier,String sourceTaskId,JSONObject sourceSession){
+    private JSONObject createInternal(JSONObject request, JSONObject publisher){return createInternal(request,publisher,null,null,null,null,null);}
+    private JSONObject createInternal(JSONObject request,JSONObject publisher,JSONObject publishFingerprint,java.util.function.Supplier<JSONObject> targetSupplier,String sourceTaskId,JSONObject sourceSession,ChannelDeliveryContext publisherChannel){
         fields(request,"name","contentMarkdown","attachmentIds","target","creatorName","requestId");
         JSONObject fingerprint=new JSONObject(new java.util.LinkedHashMap<>(request));if(publisher!=null)fingerprint.remove("creatorName");if(publishFingerprint!=null)fingerprint=publishFingerprint;
         final JSONObject key=fingerprint;
@@ -52,6 +55,10 @@ public final class TaskService implements AutoCloseable {
             t.put("attachments",attachmentMetadata(c,request.getJSONArray("attachmentIds")));
             if (isAdminTarget(target)) notification[0] = assignAdmin(t);
             save(c,t,target==null?"PUBLISHED":"CREATED",t.getString("creatorName"));
+            if (publisherChannel != null) {
+                execute(c, "UPDATE task SET publisher_channel_context=? WHERE id=?",
+                        GSON.toJson(publisherChannel), t.getString("id"));
+            }
             linkContent(c,t);
             if(target!=null && !isAdmin(t)) event(c,t,"TASK_CREATED");
             return detail(c,t,new JSONObject());}));
@@ -63,6 +70,12 @@ public final class TaskService implements AutoCloseable {
         return publish(request, publisher, resolveTarget, sourceTaskId, null);
     }
     public JSONObject publish(JSONObject request,JSONObject publisher,java.util.function.Supplier<JSONObject> resolveTarget,String sourceTaskId,JSONObject sourceSession) {
+        return publish(request, publisher, resolveTarget, sourceTaskId, sourceSession, null);
+    }
+
+    public JSONObject publish(JSONObject request, JSONObject publisher,
+                              java.util.function.Supplier<JSONObject> resolveTarget, String sourceTaskId,
+                              JSONObject sourceSession, ChannelDeliveryContext publisherChannel) {
         fields(request,"name","contentMarkdown","attachmentIds","requestId","assignee_ref");
         if(publisher==null||!ownerInstanceId.equals(publisher.getString("instanceId")))throw new TaskException("CALLER_NOT_ELIGIBLE","发布者不属于当前环境",403);
         if(request.containsKey("assignee_ref"))required(request.getString("assignee_ref"),"assignee_ref",200);
@@ -79,8 +92,25 @@ public final class TaskService implements AutoCloseable {
         }
         final JSONObject selected=target;
         JSONObject body=new JSONObject(new java.util.LinkedHashMap<>(request));body.remove("assignee_ref");body.put("creatorName",displayName(publisher));
-        return createInternal(body,publisher,fingerprint,selected==null?null:()->selected,sourceTaskId,sourceSession);
+        return createInternal(body,publisher,fingerprint,selected==null?null:()->selected,sourceTaskId,sourceSession,publisherChannel);
     }
+    /** The private route is available only for a persisted publisher completion event. */
+    public ChannelDeliveryContext publisherCompletionChannel(String eventId) {
+        if (eventId == null) return null;
+        return repository.transaction(c -> {
+            try (PreparedStatement query = c.prepareStatement(
+                    "SELECT t.publisher_channel_context FROM task t JOIN task_outbox e ON e.task_id=t.id"
+                            + " WHERE e.event_id=? AND e.event_type='TASK_STATUS_CHANGED'"
+                            + " AND json_extract(e.payload,'$.recipientRole')='PUBLISHER'"
+                            + " AND json_extract(e.payload,'$.status')='COMPLETED'")) {
+                query.setString(1, eventId);
+                try (ResultSet rows = query.executeQuery()) {
+                    return rows.next() ? GSON.fromJson(rows.getString(1), ChannelDeliveryContext.class) : null;
+                }
+            }
+        });
+    }
+
     public static boolean isAdminTarget(JSONObject target) {
         return target != null && "ADMIN".equals(target.getString("type"));
     }

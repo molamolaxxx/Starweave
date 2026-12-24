@@ -39,6 +39,10 @@ public final class CompositeAcpResponseListener implements AcpResponseListener {
         call(() -> primary.onScheduleEvent(type, detail, expanded));
         call(() -> projection.onScheduleEvent(type, detail, expanded));
     }
+    @Override public void onObservationInput(String content, String name, String summary) {
+        call(() -> primary.onObservationInput(content, name, summary));
+        call(() -> projection.onObservationInput(content, name, summary));
+    }
     @Override public void onTalkToEvent(String type, String robot, String content) {
         call(() -> primary.onTalkToEvent(type, robot, content));
         call(() -> projection.onTalkToEvent(type, robot, content));

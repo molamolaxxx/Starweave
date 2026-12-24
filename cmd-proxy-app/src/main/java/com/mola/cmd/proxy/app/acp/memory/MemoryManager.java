@@ -8,6 +8,9 @@ import com.mola.cmd.proxy.app.acp.memory.model.MemoryEntry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.mola.cmd.proxy.app.acp.acpclient.MemoryPromptState;
+import com.google.gson.*;
+import java.nio.file.*;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.locks.ReentrantLock;
@@ -45,7 +48,7 @@ public class MemoryManager implements MemoryManagerBridge {
         this.config = config;
         this.locks = locks;
         String effectiveRobotName = config.isRobotScope() ? ownerRobot.getName() : null;
-        this.fileStore = new MemoryFileStore(config.getBaseDir(), effectiveRobotName);
+        this.fileStore = new MemoryFileStore(config.getBaseDir(), effectiveRobotName, config.isWriteEnabled());
         this.loader = new MemoryLoader(fileStore, config);
         this.extractor = executionRobot == null ? null : new MemoryExtractor(
                 config, fileStore, executionRobot, executionWorkDir, locks);
@@ -70,6 +73,65 @@ public class MemoryManager implements MemoryManagerBridge {
         } finally {
             lock.unlock();
         }
+    }
+
+    @Override
+    public String buildMemoryPrompt(String workspace, String query, MemoryPromptState state, boolean full) {
+        if (!canReadMemory() || (!full && !config.isDynamicRecallEnabled())) return "";
+        if (full) {
+            ReentrantLock lock = locks.lockFor(fileStore, workspace);
+            lock.lock();
+            try {
+                checkAndTriggerDream(workspace);
+            } finally {
+                lock.unlock();
+            }
+        }
+        return loader.buildMemoryPrompt(workspace, query, state, full);
+    }
+
+    @Override public boolean canReadMemory() { return config.isReadEnabled(); }
+
+    @Override
+    public String memoryTool(String workspace, String tool, JsonObject args) throws Exception {
+        if (!canReadMemory()) throw new IllegalStateException("Memory disabled");
+        ReentrantLock lock = locks.lockFor(fileStore, workspace);
+        lock.lock();
+        try {
+            if ("memory_search".equals(tool)) {
+                String query = args.get("query").getAsString().trim();
+                if (query.isEmpty() || query.length() > 2000) throw new IllegalArgumentException("Invalid query");
+                int limit = args.has("limit") ? Math.max(1, Math.min(20, args.get("limit").getAsInt())) : 5;
+                JsonArray result = new JsonArray();
+                for (MemoryEntry entry : loader.search(workspace, query, limit)) {
+                    JsonObject row = new JsonObject();
+                    row.addProperty("id", entry.getId());
+                    row.addProperty("title", entry.getTitle());
+                    row.addProperty("summary", entry.getSummary());
+                    result.add(row);
+                }
+                return result.toString();
+            }
+            if (!"memory_read".equals(tool)) throw new IllegalArgumentException("Unknown memory tool");
+            String id = args.get("id").getAsString();
+            Path root = Paths.get(fileStore.getIndexPath(workspace)).getParent().resolve("memories").toAbsolutePath().normalize();
+            for (MemoryEntry entry : fileStore.listMemories(workspace)) {
+                if (!id.equals(entry.getId()) || entry.getFile() == null) continue;
+                Path path = Paths.get(entry.getFile()).toAbsolutePath().normalize();
+                if (!root.equals(path.getParent()) || Files.isSymbolicLink(root) || Files.isSymbolicLink(path)) break;
+                String detail = fileStore.readDetailBody(entry);
+                JsonObject result = new JsonObject();
+                result.addProperty("id", entry.getId());
+                result.addProperty("title", entry.getTitle());
+                result.addProperty("detail", detail);
+                JsonArray sources = new JsonArray();
+                for (String ref : fileStore.readSessionRefs(entry)) sources.add(ref);
+                result.add("session_refs", sources);
+                onMemoryAccessed(workspace, entry.getFile());
+                return result.toString();
+            }
+            throw new IllegalArgumentException("Unknown memory id");
+        } finally { lock.unlock(); }
     }
 
     @Override
@@ -164,6 +226,37 @@ public class MemoryManager implements MemoryManagerBridge {
         }
     }
 
+    public java.util.Map<String, Object> health(String workspace) {
+        java.util.Map<String, Object> health = new java.util.LinkedHashMap<>();
+        if (!config.isReadEnabled()) return health;
+        try {
+            List<MemoryEntry> entries = listMemories(workspace);
+            long pinned = entries.stream().filter(MemoryEntry::isPinned).count();
+            health.put("total", entries.size());
+            health.put("pinned", pinned);
+            health.put("missing", entries.stream().filter(e -> e.getFile() == null
+                    || !Files.isRegularFile(Paths.get(e.getFile()), LinkOption.NOFOLLOW_LINKS)).count());
+        } catch (RuntimeException failure) {
+            health.put("error", true);
+        }
+        return health;
+    }
+
+    public void setPinned(String workspace, String id, boolean pinned) {
+        if (!config.isWriteEnabled()) throw new IllegalStateException("未开启记忆写入");
+        ReentrantLock lock = locks.lockFor(fileStore, workspace);
+        lock.lock();
+        try {
+            com.mola.cmd.proxy.app.acp.memory.model.MemoryIndex index = fileStore.loadIndex(workspace);
+            MemoryEntry entry = index.getMemories().stream().filter(e -> e.getId().equals(id)).findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException("记忆不存在"));
+            if (entry.isPinned() == pinned) return;
+            entry.setRetention(pinned ? "PINNED" : "PERSISTENT");
+            entry.setRevision(entry.getRevision() + 1);
+            fileStore.saveIndex(workspace, index);
+        } finally { lock.unlock(); }
+    }
+
     // ==================== 记忆管理 ====================
 
     /**
@@ -194,23 +287,6 @@ public class MemoryManager implements MemoryManagerBridge {
         lock.lock();
         try {
             return fileStore.listMemories(workspacePath);
-        } finally {
-            lock.unlock();
-        }
-    }
-
-    /**
-     * 清理过期的 project 类型记忆。
-     *
-     * @param workspacePath 当前工作目录
-     * @return 清理的记忆数量
-     */
-    public int cleanExpiredMemories(String workspacePath) {
-        ReentrantLock lock = locks.lockFor(fileStore, workspacePath);
-        lock.lock();
-        try {
-            return fileStore.cleanExpiredMemories(
-                    workspacePath, config.getProjectExpireDays());
         } finally {
             lock.unlock();
         }
@@ -284,7 +360,7 @@ public class MemoryManager implements MemoryManagerBridge {
      * 检查并触发自动整理。
      */
     private void checkAndTriggerDream(String workspacePath) {
-        if (dreamer == null) return;
+        if (!config.isWriteEnabled() || dreamer == null) return;
         try {
             if (dreamer.shouldDream(workspacePath)) {
                 logger.info("满足自动整理条件，触发 Memory Dream, workspacePath={}", workspacePath);

@@ -10,6 +10,7 @@ import com.mola.cmd.proxy.app.acp.channel.model.ChannelOutboundTarget;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnContext;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnProgress;
 import com.mola.cmd.proxy.app.acp.channel.wecom.WeComProtocol;
+import com.mola.cmd.proxy.app.acp.starweave.StarweaveSessionApiBridge;
 import com.mola.cmd.proxy.app.acp.talkto.ExternalTalkToContactProvider;
 import com.mola.cmd.proxy.app.acp.talkto.ExternalTalkToGateway;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToRequest;
@@ -26,6 +27,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -37,6 +40,8 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
     private static final Logger logger = LoggerFactory.getLogger(ChannelTalkToGateway.class);
     private static final String PREFIX = "channel:";
     private static final String THINKING_PLACEHOLDER = "<think></think>";
+    private static final String CONTINUING_NOTICE = "仍在处理中，完成后会在本会话发送结果。";
+    private static final long STREAM_NOTICE_DELAY_NANOS = TimeUnit.SECONDS.toNanos(9 * 60 + 30);
     private static final int MAX_STREAM_CONTENT_BYTES = 20_480;
     private static final long DEFAULT_TTL_MS = 24L * 60L * 60L * 1000L;
     private static final int DEFAULT_MAX_ROUTES = 10_000;
@@ -47,6 +52,12 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
     private final SecureRandom random = new SecureRandom();
     private final long ttlMs;
     private final int maxRoutes;
+    private final long streamNoticeDelayNanos;
+    private final ScheduledThreadPoolExecutor streamNotices = new ScheduledThreadPoolExecutor(1, task -> {
+        Thread thread = new Thread(task, "wecom-stream-notice");
+        thread.setDaemon(true);
+        return thread;
+    });
     private final ThreadPoolExecutor progressSender = new ThreadPoolExecutor(4, 4, 30,
             TimeUnit.SECONDS, new ArrayBlockingQueue<>(DEFAULT_MAX_ROUTES), task -> {
                 Thread thread = new Thread(task, "wecom-turn-progress");
@@ -71,10 +82,18 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
     ChannelTalkToGateway(Map<String, ChannelAdapter> adapters,
                          Map<String, ChannelConfig> configs,
                          long ttlMs, int maxRoutes) {
+        this(adapters, configs, ttlMs, maxRoutes, STREAM_NOTICE_DELAY_NANOS);
+    }
+
+    ChannelTalkToGateway(Map<String, ChannelAdapter> adapters,
+                         Map<String, ChannelConfig> configs,
+                         long ttlMs, int maxRoutes, long streamNoticeDelayNanos) {
         this.adapters = adapters;
         this.configs = configs;
         this.ttlMs = ttlMs;
         this.maxRoutes = maxRoutes;
+        this.streamNoticeDelayNanos = streamNoticeDelayNanos;
+        streamNotices.setRemoveOnCancelPolicy(true);
         progressSender.allowCoreThreadTimeOut(true);
     }
 
@@ -92,7 +111,7 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         if (routes.size() >= maxRoutes) {
             routes.entrySet().stream()
                     .min(Comparator.comparingLong(entry -> entry.getValue().createdAt))
-                    .ifPresent(entry -> routes.remove(entry.getKey(), entry.getValue()));
+                    .ifPresent(entry -> removeRoute(entry.getKey(), entry.getValue()));
         }
         byte[] bytes = new byte[18];
         random.nextBytes(bytes);
@@ -115,7 +134,12 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         boolean authorized = senderGroupId != null && (contextOwner.isEmpty()
                 ? senderGroupId.equals(bindingOwnerKey(binding))
                 : senderGroupId.equals(contextOwner)
-                    && bindingAllowsOwner(binding, contextOwner));
+                    && (bindingAllowsOwner(binding, contextOwner)
+                        || (binding != null && binding.isCreateConversationReplica()
+                            && ChannelBinding.TYPE_MAIN.equals(binding.getType())
+                            && StarweaveSessionApiBridge.ownsChannelReplica(
+                                    contextOwner, binding.getGroupId(), context.getChannelId(),
+                                    context.getChatType(), context.getConversationAddress()))));
         if (config == null || !config.isEnabled()
                 || !authorized) {
             return null;
@@ -124,17 +148,17 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         if (!("group".equals(chatType) || "single".equals(chatType))) return null;
         String address = trim(context.getConversationAddress());
         if (address.isEmpty()) return null;
+        ChannelReplyRoute restoredRoute = new ChannelReplyRoute(null, null,
+                "group".equals(chatType) ? context.getSenderId() : address,
+                "group".equals(chatType) ? address : "", chatType, System.currentTimeMillis() + ttlMs);
+        if (!config.isConversationAllowed(restoredRoute)) return null;
         if (binding.usesConversationMapping()) {
             com.mola.cmd.proxy.app.acp.channel.model.ChannelConversationMapping mapping =
                     binding.findConversationMapping(chatType, address);
             if (mapping == null || !senderGroupId.equals("team:" + trim(binding.getTeamId())
                     + ":" + trim(mapping.getTeamMemberId()))) return null;
         }
-        long expiresAt = System.currentTimeMillis() + ttlMs;
-        ChannelReplyRoute route = new ChannelReplyRoute(null, null,
-                "group".equals(chatType) ? context.getSenderId() : address,
-                "group".equals(chatType) ? address : "", chatType, expiresAt);
-        String replyTarget = createRoute(context.getChannelId(), route,
+        String replyTarget = createRoute(context.getChannelId(), restoredRoute,
                 senderGroupId, true);
         return ChannelTurnContext.owned(context.getChannelId(), replyTarget, chatType,
                 address, context.getSenderId(), context.getSenderDisplayName(), senderGroupId);
@@ -142,7 +166,12 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
 
     public void discard(String target) {
         RouteEntry entry = routes.remove(target);
-        if (entry != null) updateProgress(entry, ChannelTurnProgress.FAILED);
+        if (entry != null) {
+            updateProgress(entry, ChannelTurnProgress.FAILED);
+            synchronized (entry) {
+                entry.cancelStreamNotice();
+            }
+        }
     }
 
     @Override
@@ -187,7 +216,8 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
     private void scheduleProgress(RouteEntry entry) {
         if (entry.progress == null || entry.progressFinished || entry.preciseConsumed || entry.preciseInFlight
                 || entry.progressScheduled || trim(entry.route.getRequestId()).isEmpty()) return;
-        if (entry.progressOpened && progressEnabled && !entry.hideProgress && !entry.progress.isTerminal()) return;
+        if (entry.progressOpened && progressEnabled && !entry.hideProgress
+                && !entry.progress.isTerminal() && !entry.streamNoticeDue()) return;
         ChannelAdapter adapter = adapters.get(entry.channelId);
         if (!(adapter instanceof ChannelAdapter.TurnProgress)) return;
         if (progressEnabled && !entry.progress.isTerminal() && entry.streamId == null) {
@@ -215,19 +245,28 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
                 boolean finish;
                 synchronized (entry) {
                     boolean hidden = entry.hideProgress || !progressEnabled;
-                    finish = hidden || entry.progress.isTerminal();
+                    boolean closeForDuration = !hidden && !entry.progress.isTerminal() && entry.streamNoticeDue();
+                    finish = hidden || entry.progress.isTerminal() || closeForDuration;
                     if (entry.progressFinished || entry.progressAdapter != adapters.get(entry.channelId)
                             || (finish ? !entry.progressOpened : entry.progressOpened)) {
                         entry.progressScheduled = false;
                         return;
                     }
-                    entry.progressOpened = true;
-                    entry.progressFinished = finish;
-                    content = !finish ? THINKING_PLACEHOLDER
-                            : entry.progress == ChannelTurnProgress.CANCELLED ? "" : entry.streamReplyContent;
+                    if (finish) {
+                        entry.progressFinished = true;
+                        entry.cancelStreamNotice();
+                        entry.useMarkdownReply = closeForDuration;
+                        content = entry.progress == ChannelTurnProgress.CANCELLED ? "" : entry.streamReplyContent;
+                        if (closeForDuration) content = continuingContent(content);
+                    } else {
+                        entry.progressOpened = true;
+                        scheduleStreamNotice(entry);
+                        content = THINKING_PLACEHOLDER;
+                    }
                 }
                 ChannelSendResult result = sendStreamFrame(entry, content, finish);
                 if (!result.isSuccess()) {
+                    if (isExpiredStream(result)) markStreamExpired(entry);
                     logger.warn("WeCom stream send failed, channelId={}, finish={}, reason={}",
                             entry.channelId, finish, result.getError());
                 }
@@ -235,6 +274,26 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         } finally {
             entry.sendLock.unlock();
         }
+    }
+
+    // Called once per stream with the entry monitor held, just before the first frame.
+    private void scheduleStreamNotice(RouteEntry entry) {
+        entry.streamNoticeAtNanos = System.nanoTime() + streamNoticeDelayNanos;
+        try {
+            entry.streamNoticeTask = streamNotices.schedule(() -> {
+                synchronized (entry) {
+                    scheduleProgress(entry);
+                }
+            }, streamNoticeDelayNanos, TimeUnit.NANOSECONDS);
+        } catch (RejectedExecutionException e) {
+            if (!streamNotices.isShutdown()) throw e;
+        }
+    }
+
+    private static String continuingContent(String content) {
+        if (content.isEmpty()) return CONTINUING_NOTICE;
+        String combined = content + "\n\n" + CONTINUING_NOTICE;
+        return combined.getBytes(StandardCharsets.UTF_8).length <= MAX_STREAM_CONTENT_BYTES ? combined : content;
     }
 
     private ChannelSendResult sendStreamFrame(RouteEntry entry, String content, boolean finish) {
@@ -267,7 +326,7 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
             return deliverProactive(request, senderGroupId);
         }
         if (entry.expiresAt <= System.currentTimeMillis()) {
-            routes.remove(target, entry);
+            removeRoute(target, entry);
             return failure("回复路由已过期。");
         }
         if (!system && entry.ownerKey != null && !entry.ownerKey.equals(senderGroupId)) {
@@ -277,13 +336,20 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         try {
             if (routes.get(target) != entry) return failure("回复上下文已结束。");
             if (entry.expiresAt <= System.currentTimeMillis()) {
-                routes.remove(target, entry);
+                removeRoute(target, entry);
                 return failure("回复路由已过期。");
             }
             ChannelAdapter adapter = adapters.get(entry.channelId);
             if (adapter == null) return failure("信道当前不可用。");
+            // Complete a due close before routing a reply, even when the progress worker is queued.
+            boolean noticeDue;
+            synchronized (entry) {
+                noticeDue = !entry.progressFinished && entry.streamNoticeDue();
+            }
+            if (noticeDue) sendProgress(entry);
             boolean precise;
             boolean stream;
+            boolean markdownReply;
             synchronized (entry) {
                 if (entry.progress == ChannelTurnProgress.CANCELLED) {
                     return failure("回复轮次已取消。");
@@ -291,10 +357,15 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
                 stream = !system && entry.streamId != null && adapter == entry.progressAdapter
                         && progressEnabled && !entry.hideProgress && !entry.progressFinished
                         && !entry.progress.isTerminal();
-                if (stream) entry.progressOpened = true;
+                if (stream && !entry.progressOpened) {
+                    entry.progressOpened = true;
+                    scheduleStreamNotice(entry);
+                }
+                markdownReply = entry.useMarkdownReply;
                 precise = !entry.preciseConsumed && entry.streamId == null;
                 if (precise) entry.preciseInFlight = true;
             }
+            if (markdownReply) return deliverMarkdownReply(entry, adapter, request.getContent());
             if (stream) return deliverStreamReply(entry, request.getContent());
             if (precise) {
                 try {
@@ -325,7 +396,34 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         if (result.isSuccess()) {
             return "[talkTo 结果]\n已发送到当前会话。";
         }
+        if (isExpiredStream(result)) {
+            markStreamExpired(entry);
+            return deliverMarkdownReply(entry, adapters.get(entry.channelId), content);
+        }
         return failure("信道流式回复失败：" + safeError(result.getError()));
+    }
+
+    private static boolean isExpiredStream(ChannelSendResult result) {
+        return safeError(result.getError()).startsWith("errcode=846608,");
+    }
+
+    private static void markStreamExpired(RouteEntry entry) {
+        synchronized (entry) {
+            entry.progressFinished = true;
+            entry.useMarkdownReply = true;
+            entry.cancelStreamNotice();
+        }
+    }
+
+    private String deliverMarkdownReply(RouteEntry entry, ChannelAdapter adapter, String content) {
+        if (adapter == null || adapter != entry.progressAdapter) return failure("信道当前不可用。");
+        try {
+            ChannelSendResult result = entry.progressAdapter.sendMarkdownReply(entry.route, content);
+            if (result.isSuccess()) return "[talkTo 结果]\n已发送到当前会话。";
+            return failure("信道回复失败：" + safeError(result.getError()));
+        } catch (RuntimeException e) {
+            return failure("信道回复失败：" + safeError(e.getMessage()));
+        }
     }
 
     private String deliverFirstReply(RouteEntry entry, ChannelAdapter adapter, String content) {
@@ -380,8 +478,7 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         ProactiveTarget resolved = findProactiveTarget(targetId);
         if (resolved == null) return failure("主动推送目标不存在或未启用。");
         ChannelConfig config = resolved.config;
-        if (senderGroupId == null
-                || !bindingAllowsOwner(config.getBinding(), senderGroupId)) {
+        if (!allowsProactiveSender(config.getBinding(), senderGroupId)) {
             return failure("当前 ACP 不是该信道绑定的 client。");
         }
         String chatId = trim(resolved.target.getChatId());
@@ -406,7 +503,7 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         List<ExternalTalkToContact> result = new ArrayList<>();
         for (ChannelConfig config : configs.values()) {
             if (!config.isEnabled()
-                    || !bindingAllowsOwner(config.getBinding(), groupId)) continue;
+                    || !allowsProactiveSender(config.getBinding(), groupId)) continue;
             for (ChannelOutboundTarget target : config.effectiveOutboundTargets()) {
                 if (!usable(target)) continue;
                 result.add(new ExternalTalkToContact(PREFIX + trim(target.getId()),
@@ -422,7 +519,7 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         if (groupId == null) return false;
         for (ChannelConfig config : configs.values()) {
             if (config != null && config.isEnabled()
-                    && bindingAllowsOwner(config.getBinding(), groupId)) {
+                    && allowsProactiveSender(config.getBinding(), groupId)) {
                 return true;
             }
         }
@@ -431,13 +528,24 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
 
     public void clear() {
         routes.clear();
+        streamNotices.shutdownNow();
         progressSender.shutdownNow();
     }
     int routeCount() { cleanupExpired(); return routes.size(); }
 
     private void cleanupExpired() {
         long now = System.currentTimeMillis();
-        routes.entrySet().removeIf(entry -> entry.getValue().expiresAt <= now);
+        routes.forEach((target, entry) -> {
+            if (entry.expiresAt <= now) removeRoute(target, entry);
+        });
+    }
+
+    private void removeRoute(String target, RouteEntry entry) {
+        if (routes.remove(target, entry)) {
+            synchronized (entry) {
+                entry.cancelStreamNotice();
+            }
+        }
     }
 
     private static String failure(String message) {
@@ -513,6 +621,13 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         return trim(binding.getGroupId());
     }
 
+    private static boolean allowsProactiveSender(ChannelBinding binding, String groupId) {
+        return groupId != null && binding != null
+                && (bindingAllowsOwner(binding, groupId)
+                    || (ChannelBinding.TYPE_MAIN.equals(binding.getType())
+                        && StarweaveSessionApiBridge.isReplicaOf(groupId, binding.getGroupId())));
+    }
+
     private static boolean bindingAllowsOwner(ChannelBinding binding, String ownerKey) {
         if (binding == null) return false;
         if (!ChannelBinding.TYPE_TEAM_MEMBER.equals(binding.getType())
@@ -548,8 +663,22 @@ public final class ChannelTalkToGateway implements ExternalTalkToGateway, Extern
         private boolean progressOpened;
         private boolean progressFinished;
         private boolean hideProgress;
+        private boolean useMarkdownReply;
         private String streamId;
         private ChannelAdapter.TurnProgress progressAdapter;
+        private long streamNoticeAtNanos;
+        private ScheduledFuture<?> streamNoticeTask;
+
+        private boolean streamNoticeDue() {
+            return streamNoticeTask != null && System.nanoTime() - streamNoticeAtNanos >= 0;
+        }
+
+        private void cancelStreamNotice() {
+            if (streamNoticeTask != null) {
+                streamNoticeTask.cancel(false);
+                streamNoticeTask = null;
+            }
+        }
 
         private RouteEntry(String channelId, ChannelReplyRoute route,
                            long createdAt, long expiresAt, String ownerKey,

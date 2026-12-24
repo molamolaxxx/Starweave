@@ -10,10 +10,8 @@ public class MemoryConfig {
     private boolean writeEnabled = true;
     private String baseDir = com.mola.cmd.proxy.app.utils.CmdProxyHome.pathOf("memory");
     private int extractIntervalTurns = 5;
-    private int indexMaxLines = 200;
-    private int maxEntriesPerProject = 30;
+    private int capacity = 2000;
 
-    private int projectExpireDays = 30;
     private int subClientTimeout = 120;
 
     /** 记忆隔离级别："workspace"（默认，同工作区共享）或 "robot"（按 robot name 隔离） */
@@ -33,6 +31,23 @@ public class MemoryConfig {
     private int dreamMinHours = 24;
     private int dreamMinSessions = 5;
 
+    private boolean dynamicRecallEnabled = true;
+    public boolean isDynamicRecallEnabled() { return dynamicRecallEnabled; }
+    public void setDynamicRecallEnabled(boolean value) { dynamicRecallEnabled = value; }
+
+    private int recallTokenBudget = 2000;
+    public int getRecallTokenBudget() { return recallTokenBudget; }
+    public void setRecallTokenBudget(int value) { recallTokenBudget = value; }
+
+    // Persisted so that explicitly choosing 10 after upgrading survives later restarts.
+    private int recallPolicyVersion = 2;
+    public int getRecallPolicyVersion() { return recallPolicyVersion; }
+    public void setRecallPolicyVersion(int value) { recallPolicyVersion = value; }
+
+    private int recallLimit = 20;
+    public int getRecallLimit() { return recallLimit; }
+    public void setRecallLimit(int value) { recallLimit = value; }
+
     public boolean isReadEnabled() { return readEnabled; }
     public void setReadEnabled(boolean readEnabled) { this.readEnabled = readEnabled; }
 
@@ -48,16 +63,8 @@ public class MemoryConfig {
     public int getExtractIntervalTurns() { return extractIntervalTurns; }
     public void setExtractIntervalTurns(int extractIntervalTurns) { this.extractIntervalTurns = extractIntervalTurns; }
 
-    public int getIndexMaxLines() { return indexMaxLines; }
-    public void setIndexMaxLines(int indexMaxLines) { this.indexMaxLines = indexMaxLines; }
-
-    public int getMaxEntriesPerProject() { return maxEntriesPerProject; }
-    public void setMaxEntriesPerProject(int maxEntriesPerProject) { this.maxEntriesPerProject = maxEntriesPerProject; }
-
-
-
-    public int getProjectExpireDays() { return projectExpireDays; }
-    public void setProjectExpireDays(int projectExpireDays) { this.projectExpireDays = projectExpireDays; }
+    public int getCapacity() { return capacity > 0 ? capacity : 2000; }
+    public void setCapacity(int capacity) { this.capacity = capacity; }
 
     public int getSubClientTimeout() { return subClientTimeout; }
     public void setSubClientTimeout(int subClientTimeout) { this.subClientTimeout = subClientTimeout; }

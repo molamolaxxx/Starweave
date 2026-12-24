@@ -8,13 +8,26 @@ import com.mola.cmd.proxy.app.acp.acpclient.AcpClientIdentity;
 import com.mola.cmd.proxy.app.acp.acpclient.AcpClientRegistry;
 import com.mola.cmd.proxy.app.acp.acpclient.MainSessionApplicationService;
 import com.mola.cmd.proxy.app.acp.acpclient.PromptOptions;
+import com.mola.cmd.proxy.app.acp.channel.ChannelAdapter;
+import com.mola.cmd.proxy.app.acp.channel.ChannelManager;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelBinding;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelConfig;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelOutboundTarget;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelReplyRoute;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelSendResult;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelStatus;
+import com.mola.cmd.proxy.app.acp.talkto.TalkToContextInjector;
 import com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToRequest;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.IOException;
+import java.io.StringReader;
+import java.io.StringWriter;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -22,7 +35,10 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,6 +54,76 @@ public class StarweaveSessionManagerTest {
 
     @Rule
     public final TemporaryFolder temporary = new TemporaryFolder();
+
+    @Test
+    public void mainAndReplicaPersistObservationBeforeTheirOwnReply() throws Exception {
+        AcpClientRegistry registry = registry(new FakeFactory());
+        AcpRobotParam robot = robot("Robot");
+        robot.setObservationEnabled(true);
+        Path path = temporary.newFolder("observation-events").toPath();
+        StarweaveSessionManager manager = new StarweaveSessionManager("instance-test", registry,
+                name -> "Robot".equals(name) ? robot : null,
+                (groupId, client, configuredRobot) -> { },
+                new StarweaveSessionIndex(temporary.newFolder("observation-index")
+                        .toPath().resolve("sessions.json")),
+                new StarweaveSessionEventStore(64, path));
+        try {
+            JSONObject main = manager.open("Robot");
+            JSONObject replica = manager.createReplica("Robot", "observation-replica");
+            for (JSONObject target : Arrays.asList(main, replica)) {
+                String groupId = target.getString("groupId");
+                String sessionId = target.getString("sessionId");
+                long generation = target.getLongValue("generation");
+                String prompt = "<observation-events>\n事件 ID：" + groupId
+                        + "\n事件 ID：second-event\n</observation-events>";
+                FakeClient client = (FakeClient) registry.getClient(groupId);
+                client.send("占用会话", null);
+                try {
+                    assertFalse(registry.sendObservation(groupId, prompt, "巡检", ""));
+                } finally {
+                    client.completePrompt();
+                }
+                client.scriptObservationReply();
+                JSONArray before = manager.events(groupId, sessionId, 0);
+                long cursor = before.isEmpty() ? 0
+                        : before.getJSONObject(before.size() - 1).getLongValue("eventSeq");
+                assertTrue(registry.sendObservation(groupId, prompt, "巡检", ""));
+                List<JSONObject> turn = new ArrayList<>();
+                for (int i = 0; i < 3 && turn.size() < 3; i++) {
+                    JSONArray batch = manager.awaitEventBatch(groupId, sessionId, cursor,
+                            generation, 5000).getJSONArray("events");
+                    assertFalse("observation turn did not finish", batch.isEmpty());
+                    for (int j = 0; j < batch.size(); j++) {
+                        JSONObject event = batch.getJSONObject(j);
+                        cursor = event.getLongValue("eventSeq");
+                        turn.add(event);
+                    }
+                }
+                assertEquals(3, turn.size());
+                JSONObject input = turn.get(0);
+                assertEquals("USER_MESSAGE_ACCEPTED", input.getString("type"));
+                assertEquals("OBSERVATION", input.getJSONObject("payload").getString("source"));
+                assertEquals(prompt, input.getJSONObject("payload").getString("content"));
+                assertEquals("ASSISTANT_MESSAGE_DELTA", turn.get(1).getString("type"));
+                assertEquals("TURN_COMPLETED", turn.get(2).getString("type"));
+                assertEquals(input.getString("turnId"), turn.get(1).getString("turnId"));
+                assertEquals("观测台 · 巡检", manager.status(groupId).getString("latestInput"));
+
+                StarweaveSessionEventStore reopened = new StarweaveSessionEventStore(64, path);
+                JSONArray history = reopened.historyPage(groupId, sessionId, null, 20)
+                        .getJSONArray("events");
+                List<JSONObject> inputs = new ArrayList<>();
+                for (int i = 0; i < history.size(); i++) {
+                    JSONObject event = history.getJSONObject(i);
+                    if ("USER_MESSAGE_ACCEPTED".equals(event.getString("type"))) inputs.add(event);
+                }
+                assertEquals(1, inputs.size());
+                assertEquals(prompt, inputs.get(0).getJSONObject("payload").getString("content"));
+            }
+        } finally {
+            registry.closeAllForShutdown();
+        }
+    }
 
     @Test public void rawDownloadPreservesBytesAndAuthenticationThroughCenterProxy() throws Exception {
         AcpClientRegistry registry = registry(new FakeFactory());
@@ -79,7 +165,11 @@ public class StarweaveSessionManagerTest {
                 input.put("generation", opened.getLongValue("generation"));
                 // PNG above both old preview limits must survive the HTTP envelope and proxy unchanged.
                 byte[] png = new byte[2 * 1024 * 1024 + 128];
-                byte[] signature = new byte[] {(byte)137,80,78,71,13,10,26,10};System.arraycopy(signature,0,png,0,signature.length);
+                java.io.ByteArrayOutputStream encoded = new java.io.ByteArrayOutputStream();
+                javax.imageio.ImageIO.write(new java.awt.image.BufferedImage(1, 1,
+                        java.awt.image.BufferedImage.TYPE_INT_ARGB), "png", encoded);
+                byte[] validPng = encoded.toByteArray();
+                System.arraycopy(validPng, 0, png, 0, validPng.length);
                 Path image = temporary.getRoot().toPath().resolve("image.png");Files.write(image,png);
                 JSONObject imageInput = JSONObject.parseObject(input.toJSONString());imageInput.put("target",image.toString());
                 okhttp3.Request imageRequest = request.newBuilder().url(url.replace("file-download","file-preview")).header("Cookie",cookie)
@@ -669,6 +759,275 @@ public class StarweaveSessionManagerTest {
         registry.closeAllForShutdown();
     }
 
+    @Test public void activeReplicasDiscoverAndSendToTheirSourceAgentsProactiveTargets() throws Exception {
+        AcpClientRegistry registry = registry(new FakeFactory());
+        AcpRobotParam robot = robot("Robot"), other = robot("Other");
+        String instance = "instance-test";
+        String primary = StarweaveIdentity.groupId(instance, robot.getName());
+        StarweaveSessionManager manager = new StarweaveSessionManager(instance, registry,
+                name -> robot.getName().equals(name) ? robot : other.getName().equals(name) ? other : null,
+                (group, client, configured) -> { },
+                new StarweaveSessionIndex(temporary.newFolder().toPath().resolve("sessions.json")),
+                new StarweaveSessionEventStore(64), new StarweaveUploadStore(),
+                () -> Arrays.asList(robot, other));
+
+        ChannelBinding binding = new ChannelBinding();
+        binding.setType(ChannelBinding.TYPE_MAIN);
+        binding.setInstanceId(instance);
+        binding.setGroupId(primary);
+        ChannelConfig config = new ChannelConfig();
+        config.setId("wecom");
+        config.setType(ChannelConfig.TYPE_WECOM_WS);
+        config.setEnabled(true);
+        config.setBotId("test-bot");
+        config.setSecret("test-secret");
+        config.setBinding(binding);
+        config.setOutboundTargets(Collections.singletonList(
+                new ChannelOutboundTarget("alerts", "configured-chat", "测试通知")));
+        List<String> delivered = new ArrayList<>();
+        ChannelAdapter adapter = new ChannelAdapter() {
+            @Override public String getChannelId() { return config.getId(); }
+            @Override public ChannelStatus getStatus() { return ChannelStatus.CONNECTED; }
+            @Override public void start() { }
+            @Override public void stop() { }
+            @Override public ChannelSendResult send(ChannelReplyRoute route, String text) {
+                throw new AssertionError("Expected a configured proactive target");
+            }
+            @Override public ChannelSendResult sendProactive(String chatId, String text) {
+                delivered.add(chatId);
+                return ChannelSendResult.success("proactive");
+            }
+        };
+        TalkToDispatcher dispatcher = new TalkToDispatcher(Collections.emptyMap(), registry, Collections.emptyMap());
+        StarweaveSessionApiBridge.install(manager);
+        try (ChannelManager channels = new ChannelManager(Collections.singletonList(config),
+                instance, registry, dispatcher, (configured, bridge) -> adapter)) {
+            JSONObject manual = manager.createReplica(robot.getName(), "manual");
+            String channelReplica = manager.openChannelReplica(primary, "wecom", "group",
+                    "inbound-chat", "Original chat").getString("groupId");
+            String outsider = manager.createReplica(other.getName(), "outsider").getString("groupId");
+            assertNull(registry.getClient(primary));
+            channels.start();
+
+            TalkToRequest request = new TalkToRequest("channel:alerts", "Result", 0);
+            String owner = StarweaveIdentity.ownerId(instance);
+            for (String group : Arrays.asList(primary, manual.getString("groupId"), channelReplica)) {
+                TalkToContextInjector injector = new TalkToContextInjector(dispatcher, group);
+                assertTrue(injector.buildContext(Collections.emptyList(), Collections.emptyMap(), "Robot")
+                        .contains("target: channel:alerts"));
+                String result = dispatcher.deliver(request, "Robot", owner, group, Collections.emptyList());
+                assertTrue(result, result.contains("已通过外部信道主动发送"));
+            }
+            assertEquals(Arrays.asList("configured-chat", "configured-chat", "configured-chat"), delivered);
+
+            String deleted = manual.getString("groupId");
+            manager.delete(deleted, manual.getString("sessionId"), manual.getLongValue("generation"));
+            for (String group : Arrays.asList(outsider, deleted)) {
+                assertFalse(dispatcher.hasEnabledChannelForGroup(group));
+                assertTrue(dispatcher.contactsForGroup(group).isEmpty());
+                String result = dispatcher.deliver(request, "Robot", owner, group, Collections.emptyList());
+                assertTrue(result, result.contains("当前 ACP 不是该信道绑定的 client"));
+            }
+            assertEquals(3, delivered.size());
+        } finally {
+            StarweaveSessionApiBridge.clear(manager);
+            registry.closeAllForShutdown();
+        }
+    }
+
+    @Test public void replicasShareConfigurationAndKeepSeparateHistoryAcrossRestart() throws Exception {
+        AcpClientRegistry firstRegistry = registry(new FakeFactory());
+        Path path = temporary.newFolder("replicas").toPath().resolve("sessions.json");
+        AcpRobotParam source = robot("Robot");
+        source.setModel("shared-model");
+        StarweaveSessionManager first = new StarweaveSessionManager("instance-test", firstRegistry,
+                name -> "Robot".equals(name) ? source : null, (group, client, config) -> {},
+                new StarweaveSessionIndex(path), new StarweaveSessionEventStore(64));
+        JSONObject primary = first.open("Robot");
+        JSONObject manual = first.createReplica("Robot", "replica-request");
+        String manualGroup = manual.getString("groupId");
+        assertEquals(1, manual.getIntValue("replicaNumber"));
+        assertEquals("manual", manual.getString("source"));
+        assertEquals("Robot", manual.getString("robotName"));
+        assertEquals("Robot[1]", firstRegistry.getClient(manualGroup).getRobotParam().getName());
+        assertEquals("shared-model", firstRegistry.getClient(manualGroup).getRobotParam().getModel());
+        assertNotEquals(firstRegistry.getClient(primary.getString("groupId")).getQueryNamespaceKey(),
+                firstRegistry.getClient(manualGroup).getQueryNamespaceKey());
+        assertEquals(manualGroup, first.createReplica("Robot", "replica-request").getString("groupId"));
+        assertTrue(first.send(manualGroup, "修复构建脚本", manual.getString("sessionId"),
+                manual.getLongValue("generation"), "REJECT").getBooleanValue("accepted"));
+        firstRegistry.closeAllForShutdown();
+
+        AcpClientRegistry secondRegistry = registry(new FakeFactory());
+        StarweaveSessionManager second = new StarweaveSessionManager("instance-test", secondRegistry,
+                name -> "Robot".equals(name) ? source : null, (group, client, config) -> {},
+                new StarweaveSessionIndex(path), new StarweaveSessionEventStore(64));
+        try {
+            assertEquals(2, second.recoverActiveSessions().getIntValue("recoveredCount"));
+            assertEquals("修复构建脚本", second.status(manualGroup).getString("title"));
+            assertEquals(manualGroup, second.open("Robot[1]").getString("groupId"));
+            assertEquals(2, second.createReplica("Robot", "next").getIntValue("replicaNumber"));
+        } finally {
+            secondRegistry.closeAllForShutdown();
+        }
+    }
+
+    @Test public void replicaNumberUsesLiveMaximumAndPreservesDeletedChatReservation() throws Exception {
+        Path path = temporary.newFolder("replica-numbering").toPath().resolve("replicas.json");
+        StarweaveReplicaStore store = new StarweaveReplicaStore(path);
+        StarweaveReplicaStore.Replica first = store.allocate("Robot", null, "first", null, name -> false);
+        StarweaveReplicaStore.Replica second = store.allocate("Robot", null, "second", null, name -> false);
+        StarweaveReplicaStore.Replica chat = store.allocate("Robot", "wecom-chat", null, null, name -> false);
+        store.delete(second);
+        store.delete(chat);
+
+        StarweaveReplicaStore restored = new StarweaveReplicaStore(path);
+        StarweaveReplicaStore.Replica replacement = restored.allocate("Robot", null, "replacement", null, name -> false);
+        assertEquals(first.number + 1, replacement.number);
+        assertEquals(second.address, replacement.address);
+        assertNotEquals(second.id, replacement.id);
+        assertEquals(4, restored.allocate("Robot", null, "fourth", null, name -> false).number);
+        StarweaveReplicaStore.Replica rebuiltChat = restored.allocate("Robot", "wecom-chat", null, null, name -> false);
+        assertEquals(chat.address, rebuiltChat.address);
+        assertNotEquals(chat.id, rebuiltChat.id);
+    }
+
+    @Test public void concurrentWeComMessagesShareReplicaAndDeletionKeepsOnlyItsNumber() throws Exception {
+        AcpClientRegistry registry = registry(new FakeFactory());
+        StarweaveSessionManager manager = manager(registry);
+        String primary = manager.open("Robot").getString("groupId");
+        ExecutorService threads = Executors.newFixedThreadPool(2);
+        try {
+            CountDownLatch latch = new CountDownLatch(1);
+            java.util.concurrent.Callable<JSONObject> open = () -> {
+                latch.await();
+                return manager.openChannelReplica(primary, "wecom", "group", "same-id", "研发群");
+            };
+            Future<JSONObject> first = threads.submit(open);
+            Future<JSONObject> second = threads.submit(open);
+            latch.countDown();
+            JSONObject group = first.get();
+            String removedGroup = group.getString("groupId");
+            assertEquals(removedGroup, second.get().getString("groupId"));
+            assertEquals("研发群", group.getString("title"));
+            JSONObject single = manager.openChannelReplica(primary, "wecom", "single", "same-id", "张三");
+            assertEquals(2, single.getIntValue("replicaNumber"));
+            assertFalse(manager.ownsChannelReplica(removedGroup, primary, "wecom", "single", "same-id"));
+            manager.delete(removedGroup, group.getString("sessionId"), group.getLongValue("generation"));
+            assertFalse(manager.isActiveReplica(removedGroup));
+            JSONObject replacement = open.call();
+            assertEquals(1, replacement.getIntValue("replicaNumber"));
+            assertNotEquals(removedGroup, replacement.getString("groupId"));
+            assertNotEquals(group.getString("sessionId"), replacement.getString("sessionId"));
+            assertEquals(replacement.getString("groupId"), manager.open("Robot[1]").getString("groupId"));
+            assertEquals(3, manager.createReplica("Robot", "new-manual").getIntValue("replicaNumber"));
+        } finally {
+            threads.shutdownNow();
+            registry.closeAllForShutdown();
+        }
+    }
+
+    @Test public void replyAndTaskIdentitiesDoNotFollowAReusedWeComAddress() throws Exception {
+        AcpClientRegistry registry = registry(new FakeFactory());
+        AcpRobotParam robot = robot("Robot");
+        AcpRobotParam other = robot("无会话智能体");
+        AcpRobotParam disabled = robot("Disabled");
+        disabled.setEnabled(false);
+        AcpRobotParam teamOnly = robot("Team Only");
+        teamOnly.setOnlyTeamMember(true);
+        Map<String, AcpRobotParam> robots = new java.util.concurrent.ConcurrentHashMap<>();
+        Map<String, AcpRobotParam> taskRobots = new java.util.concurrent.ConcurrentHashMap<>();
+        Map<String, String> routes = new java.util.concurrent.ConcurrentHashMap<>();
+        String owner = StarweaveIdentity.ownerId("instance-test");
+        TalkToDispatcher dispatcher = new TalkToDispatcher(robots, registry, routes);
+        StarweaveSessionManager manager = new StarweaveSessionManager("instance-test", registry,
+                name -> "Robot".equals(name) ? robot : "无会话智能体".equals(name) ? other : null, (group, client, runtime) -> {
+                    robots.put(runtime.getName(), runtime);
+                    routes.put("STARWEAVE:" + owner + ":" + runtime.getName(), group);
+                    taskRobots.put(group, runtime);
+                }, new StarweaveSessionIndex(temporary.newFolder("routing").toPath().resolve("sessions.json")),
+                new StarweaveSessionEventStore(64), new StarweaveUploadStore(),
+                () -> java.util.Arrays.asList(robot, other, disabled, teamOnly));
+        manager.onReplicaDeleted(taskRobots::remove);
+        dispatcher.setStarweaveSessionStarter(manager::open);
+        dispatcher.setStarweaveReplicaAddress(manager::hasReplicaAddress);
+        try {
+            String primary = StarweaveIdentity.groupId("instance-test", robot.getName());
+            String otherPrimary = StarweaveIdentity.groupId("instance-test", other.getName());
+            com.mola.cmd.proxy.app.acp.channel.DefaultChannelBindingResolver channel =
+                    new com.mola.cmd.proxy.app.acp.channel.DefaultChannelBindingResolver(registry, dispatcher, null);
+            com.mola.cmd.proxy.app.acp.channel.model.ChannelBinding binding =
+                    new com.mola.cmd.proxy.app.acp.channel.model.ChannelBinding();
+            binding.setType("MAIN");
+            binding.setGroupId(primary);
+            com.mola.cmd.proxy.app.acp.channel.model.ChannelEvent event =
+                    new com.mola.cmd.proxy.app.acp.channel.model.ChannelEvent("wecom", "msg-1",
+                            "user", "用户", "你好",
+                            new com.mola.cmd.proxy.app.acp.channel.model.ChannelReplyRoute(
+                                    "req", "msg-1", "user", "chat", "group", 0));
+            StarweaveSessionApiBridge.install(manager);
+            assertTrue(binding.isCreateConversationReplica());
+            assertEquals(2, StarweaveSessionApiBridge.channelAgents().size());
+            assertEquals(primary, StarweaveSessionApiBridge.channelAgents().getJSONObject(0).getString("groupId"));
+            assertEquals(0, manager.list().size());
+            String oldGroup = channel.resolve(binding, event).getSenderKey();
+            assertNotEquals(primary, oldGroup);
+            assertTrue(StarweaveSessionApiBridge.ownsChannelReplica(oldGroup, primary, "wecom", "group", "chat"));
+            assertNull(registry.getClient(primary));
+            assertEquals(1, manager.list().size());
+            assertEquals(oldGroup, channel.resolve(binding, event).getSenderKey());
+            binding.setCreateConversationReplica(false);
+            binding.setGroupId(otherPrimary);
+            assertNull(registry.getClient(otherPrimary));
+            assertEquals(otherPrimary, channel.resolve(binding, event).getSenderKey());
+            binding.setGroupId(primary);
+            assertEquals(primary, channel.resolve(binding, event).getSenderKey());
+            JSONObject defaultSession = manager.status(primary);
+            manager.delete(primary, defaultSession.getString("sessionId"), defaultSession.getLongValue("generation"));
+            binding.setCreateConversationReplica(true);
+            assertEquals(oldGroup, channel.resolve(binding, event).getSenderKey());
+            binding.setCreateConversationReplica(false);
+            assertEquals(primary, channel.resolve(binding, event).getSenderKey());
+            binding.setCreateConversationReplica(true);
+            assertEquals(oldGroup, channel.resolve(binding, event).getSenderKey());
+
+            com.mola.cmd.proxy.app.acp.task.dispatch.LocalTaskExecutionDirectory tasks =
+                    new com.mola.cmd.proxy.app.acp.task.dispatch.LocalTaskExecutionDirectory(
+                            "instance-test", owner, taskRobots, null, null);
+            JSONObject target = new JSONObject();
+            target.put("groupId", oldGroup);
+            target.put("agentId", "acp-Robot[1]");
+            assertEquals(oldGroup, tasks.resolveAgent(target).getString("groupId"));
+            JSONObject old = manager.status(oldGroup);
+            manager.delete(oldGroup, old.getString("sessionId"), old.getLongValue("generation"));
+            String newGroup = channel.resolve(binding, event).getSenderKey();
+            assertNotEquals(oldGroup, newGroup);
+            assertNull(tasks.resolveAgent(target));
+            try (com.mola.cmd.proxy.app.acp.task.service.TaskService taskService =
+                         new com.mola.cmd.proxy.app.acp.task.service.TaskService(
+                                 temporary.newFolder("old-task").toPath(), "instance-test");
+                 com.mola.cmd.proxy.app.acp.task.dispatch.LocalTaskDeliveryAdapter adapter =
+                         new com.mola.cmd.proxy.app.acp.task.dispatch.LocalTaskDeliveryAdapter(taskService,
+                                 (recipient, card, prompt) -> { throw new AssertionError("deleted recipient"); },
+                                 recipient -> !manager.isActiveReplica(recipient.getString("groupId")))) {
+                assertEquals(com.mola.cmd.proxy.app.acp.task.dispatch.TaskDeliveryAdapter.DeliveryResult.Status.DISCARD,
+                        adapter.deliver(target, new JSONObject(), "old task").getStatus());
+            }
+            com.mola.cmd.proxy.app.acp.talkto.model.TalkToTrace trace =
+                    com.mola.cmd.proxy.app.acp.talkto.model.TalkToTrace.root();
+            trace.setLocalReplyGroup("Robot[1]", oldGroup);
+            String stale = dispatcher.deliver(new TalkToRequest("Robot[1]", "old reply", 0)
+                    .withParentTrace(trace), "Robot", owner, primary, java.util.Collections.emptyList());
+            assertTrue(stale, stale.contains("原发送会话已不可用"));
+            String fresh = dispatcher.deliver(new TalkToRequest("Robot[1]", "fresh", 0),
+                    "Robot", owner, primary, java.util.Collections.emptyList());
+            assertFalse(fresh, fresh.contains("发送失败"));
+        } finally {
+            StarweaveSessionApiBridge.clear(manager);
+            registry.closeAllForShutdown();
+        }
+    }
+
     private StarweaveSessionManager manager(AcpClientRegistry registry) throws Exception {
         AcpRobotParam robot = robot("Robot");
         return new StarweaveSessionManager("instance-test", registry,
@@ -780,6 +1139,16 @@ public class StarweaveSessionManagerTest {
         }
 
         private void markError() { state.set(State.ERROR); }
+
+        private void scriptObservationReply() {
+            writer = new BufferedWriter(new StringWriter());
+            reader = new BufferedReader(new StringReader(
+                    "{\"method\":\"session/update\",\"params\":{\"update\":{"
+                    + "\"sessionUpdate\":\"agent_message_chunk\","
+                    + "\"content\":{\"type\":\"text\",\"text\":\"已处理\"}}}}\n"
+                    + "{\"id\":\"" + idCounter.get()
+                    + "\",\"result\":{\"stopReason\":\"end_turn\"}}\n"));
+        }
 
         private void sleepWithExpiredSession() throws Exception {
             com.mola.cmd.proxy.app.acp.AutoNewSessionConfig config =

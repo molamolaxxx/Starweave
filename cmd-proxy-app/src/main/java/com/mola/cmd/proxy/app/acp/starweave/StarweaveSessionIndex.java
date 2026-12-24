@@ -35,6 +35,8 @@ public final class StarweaveSessionIndex {
         load();
     }
 
+    Path replicaPath() { return path.resolveSibling(path.getFileName() + ".replicas"); }
+
     public synchronized Entry get(String groupId) {
         Entry entry = entries.get(requireText(groupId, "groupId"));
         return entry == null ? null : entry.copy();

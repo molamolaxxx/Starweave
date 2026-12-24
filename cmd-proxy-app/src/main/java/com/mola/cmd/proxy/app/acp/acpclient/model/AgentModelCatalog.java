@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -53,24 +54,42 @@ public final class AgentModelCatalog {
         JsonObject result = object(response, "result");
         LinkedHashMap<String, ModelEntry> models = new LinkedHashMap<>();
         JsonArray configOptions = result == null ? null : array(result, "configOptions");
-        if (configOptions != null) {
-            for (JsonElement element : configOptions) {
-                if (!element.isJsonObject()) continue;
-                JsonObject option = element.getAsJsonObject();
-                String id = string(option, "id");
-                String category = string(option, "category");
-                if (!"model".equalsIgnoreCase(category)
-                        && (id == null || !id.toLowerCase(java.util.Locale.ROOT).contains("model"))) {
-                    continue;
-                }
-                collectOptions(option.get("options"), models);
-            }
-        }
+        collectModelOptions(configOptions, models);
         collectLegacyModels(result == null ? null : result.get("models"), models);
         collectLegacyModels(result == null ? null : result.get("availableModels"), models);
         if (!models.isEmpty()) {
             replaceLive(catalogKey(robot), new ArrayList<>(models.values()), "acp");
         }
+    }
+
+    /** Refresh model choices from a config_option_update and return the reported selection. */
+    public synchronized String recordAcpConfigUpdate(AcpRobotParam robot, JsonObject update) {
+        LinkedHashMap<String, ModelEntry> models = new LinkedHashMap<>();
+        String currentModel = collectModelOptions(array(update, "configOptions"), models);
+        if (robot != null && !models.isEmpty()) {
+            replaceLive(catalogKey(robot), new ArrayList<>(models.values()), "acp");
+        }
+        return currentModel;
+    }
+
+    private static String collectModelOptions(JsonArray configOptions, LinkedHashMap<String, ModelEntry> models) {
+        if (configOptions == null) return null;
+        String currentModel = null;
+        for (JsonElement element : configOptions) {
+            if (!element.isJsonObject()) continue;
+            JsonObject option = element.getAsJsonObject();
+            String id = string(option, "id");
+            String category = string(option, "category");
+            if (!"model".equalsIgnoreCase(category)
+                    && (id == null || !id.toLowerCase(Locale.ROOT).contains("model"))) {
+                continue;
+            }
+            collectOptions(option.get("options"), models);
+            if ("model".equalsIgnoreCase(category) || "model".equalsIgnoreCase(id)) {
+                currentModel = string(option, "currentValue");
+            }
+        }
+        return currentModel;
     }
 
     public synchronized boolean isFresh(JSONObject request) {
@@ -135,8 +154,12 @@ public final class AgentModelCatalog {
                     JSONObject item = (JSONObject) value;
                     String id = trim(item.getString("id"));
                     if (id == null) continue;
-                    JSONObject liveItem = modelJson(id,
-                            trim(item.getString("name")) == null ? id : item.getString("name"),
+                    String name = item.getString("name");
+                    // Older persisted Codex catalogs included a capability label before the effort.
+                    if (name != null && "CODEX".equalsIgnoreCase(request.getString("provider"))) {
+                        name = name.replaceFirst(" · 音频(?= · |$)", "");
+                    }
+                    JSONObject liveItem = modelJson(id, trim(name) == null ? id : name,
                             trim(item.getString("source")) == null ? "live" : item.getString("source"));
                     merged.put(id, liveItem);
                 }
@@ -264,7 +287,7 @@ public final class AgentModelCatalog {
 
     private static String catalogKey(JSONObject request) {
         return historyKey(request) + "|" + catalogScope(
-                request.getString("provider"), request.getString("workDir"));
+                request.getString("provider"), request.getString("workDir"), request.getString("kiroAgentEngine"));
     }
 
     private static String catalogKey(AcpRobotParam robot) {
@@ -273,15 +296,20 @@ public final class AgentModelCatalog {
                         ? robot.getDeepSeekBaseUrl() : com.mola.cmd.proxy.app.acp.acpclient.agent.AgentProviderType.isPi(robot.getAgentProvider()) && robot.getEmbeddedPi() != null
                         ? robot.getEmbeddedPi().getBaseUrl() : null,
                 robot.getCodexHome(), robot.getDshHome())
-                + "|" + catalogScope(robot.getAgentProvider(), robot.getWorkDir());
+                + "|" + catalogScope(robot.getAgentProvider(), robot.getWorkDir(), robot.getKiroAgentEngine());
     }
 
-    private static String catalogScope(String provider, String workDir) {
-        return sharesLiveCatalogAcrossWorkspaces(provider) ? "shared" : value(workDir);
+    private static String catalogScope(String provider, String workDir, String kiroAgentEngine) {
+        if (sharesLiveCatalogAcrossWorkspaces(provider)) return "shared";
+        if ("KIRO_CLI".equalsIgnoreCase(provider)) {
+            String engine = value(kiroAgentEngine).toLowerCase(Locale.ROOT);
+            if ("v2".equals(engine) || "v3".equals(engine)) return value(workDir) + "|" + engine;
+        }
+        return value(workDir);
     }
 
     private static boolean sharesLiveCatalogAcrossWorkspaces(String provider) {
-        return "CODEX_ACP".equalsIgnoreCase(provider);
+        return "CODEX_ACP".equalsIgnoreCase(provider) || "CODEX".equalsIgnoreCase(provider);
     }
 
     private static String endpoint(JSONObject request) {

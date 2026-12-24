@@ -135,10 +135,10 @@ flowchart TB
 | 引擎 | 说明 |
 |---|---|
 | **内嵌引擎 · 星核** | 新建智能体默认引擎（`JAVA_PI_ACP`）；Java 8 引擎在当前 JVM 内运行，填写兼容 API 地址、模型与独立密钥即可使用 |
-| **内嵌引擎 · Pi** | 保留原 Node Pi 引擎，用于对照和回退；Pi 与依赖随 JAR 分发 |
 | **Kiro CLI** | 兼容 ACP 的本地 CLI 智能体 |
 | **OpenCode** | 按工作目录隔离，可搜索可手输的模型目录 |
 | **Claude Agent · ACP** | Claude Code 的 ACP 桥接 |
+| **[Codex](docs/codex-native.md)** | Java 直连 Codex CLI，可独立选择版本，按模型能力接收本轮图片和音频 |
 | **Codex · ACP** | OpenAI Codex 的 ACP 桥接（按 Codex Home 跨工作目录共享模型目录） |
 | **DeepSeek Harness · ACP** | DeepSeek Harness，内置标准 / PTC / 极简 / 创造多套预设 |
 
@@ -148,9 +148,6 @@ OpenAI 兼容服务；模型需支持流式 Chat Completions 和工具调用。�
 
 星核运行在 Starweave 的 JVM 内，模型与 Agent 循环无需额外启动 Node 或独立 Agent 进程；Shell 工具和 stdio MCP 按需启动各自的子进程。
 详见 [星核引擎说明](docs/java-pi-engine.md)。
-
-原 Node Pi 当前支持 **Linux x64 / Windows x64 / macOS x64 与 ARM64（Apple Silicon）**，运行时需要系统 **Node.js 22.19.0+**；
-无需单独安装 Pi 或 npm 依赖。它同样接入团队、记忆、调度、观测和外部信道。
 
 **浏览器里也能运行星核。** Chrome / Edge 插件在浏览器扩展中运行 Agent，提供标签页、页面、鼠标键盘、文件上传等 17 类浏览器工具；宿主文件、Shell 和 MCP 调用交给 Starweave 代理执行。
 安装、配置与工具说明见 [浏览器星核插件使用文档](browser-agent/README.md)。
@@ -198,7 +195,7 @@ TalkTo 是另一条通道——**异步、双向、非阻塞**：
 | 通信链存活时间 | **2 小时** |
 | 重复内容窗口 | 60 秒去重 |
 
-还支持跨环境通信与混合队伍。MolaChat 跨 chatter 路由可使用 `{chatterId}:{robotName}`；
+Starweave Main 通过注册中心发现和联系已授权的远程智能体。`list_agents` 返回环境名，调用 `talk_to` 时将其传入 `environment`，并将 `agent` 传入 `target`。省略环境名时只在本地投递。
 通过 Starweave 注册中心创建的混合队伍则由运行时提供成员地址与路由，无需手工拼接目标。
 
 ---
@@ -229,7 +226,7 @@ TalkTo 是另一条通道——**异步、双向、非阻塞**：
 | 实例成员总数 | 100 |
 
 还支持**本机 + 多个远程实例混选组队**：至少一个本机成员，由 Starweave 注册中心协调创建、跨实例通信和重启恢复，
-**无需启动 MolaChat**。MolaChat 仍可作为客户端使用同一机制；共享给其用户 chatterId 的远程 Agent 继续按授权显示，同名智能体也不会串线。
+**无需启动 MolaChat**。远程共享按 Starweave 环境实例授权，旧 Chatter ID 授权已失效。
 
 ---
 
@@ -507,7 +504,8 @@ Starweave 以一个常驻 MCP Server 的名义（名称 `acp-harness-runtime`）
 
 | 工具 | 作用 |
 |---|---|
-| `talk_to` | 向其他智能体异步发送消息 |
+| `list_agents` | 查询当前范围内的智能体和环境名 |
+| `talk_to` | 向其他智能体异步发送消息，默认本地 |
 | `dispatch_subagent` | 并行派发一个或多个子智能体任务 |
 | `schedule_task` | 创建周期 / 一次性定时任务 |
 | `manage_schedule` | 查询、取消、修改定时任务 |
@@ -530,7 +528,6 @@ Starweave 以一个常驻 MCP Server 的名义（名称 `acp-harness-runtime`）
 - **JDK 8+**（推荐 JDK 17）
 - **Maven 3.6+**
 - 默认「内嵌引擎 · 星核」在 JVM 内运行，模型与 Agent 循环无需 Node.js
-- 使用「内嵌引擎 · Pi」时需安装 **Node.js 22.19.0+** 并加入 PATH；Pi 源码与依赖已包含在 JAR 中
 - 使用其他 npm 系引擎（OpenCode / Claude / Codex / DeepSeek Harness）时需 **Node.js 22+**
 
 ### 1. 先构建依赖：my-rpc
@@ -574,6 +571,20 @@ cmd-proxy-app/target/cmd-proxy-app-1.0.0-jar-with-dependencies.jar
 ```bash
 java -jar cmd-proxy-app/target/cmd-proxy-app-1.0.0-jar-with-dependencies.jar acp
 ```
+
+#### 应用更新
+
+在「系统设置 → 应用更新地址」填写一个可信的 HTTP 或 HTTPS 下载目录。手动和自动检查共用这个地址，每次检查只访问一个源。留空恢复默认值，保存后下次检查生效。客户端先读取 `cmd-proxy.jar.md5`，内容变化时再下载同目录的 `cmd-proxy.jar` 并校验。
+
+默认值对应 `acpConfig.json` 的顶层字段：
+
+```json
+{
+  "appUpdateUrl": "https://gitee.com/molamolaxxx/cmd-proxy-releases/releases/download/latest"
+}
+```
+
+也可以配置中心服务器的 `/download` 完整目录地址。建议使用证书有效且域名匹配的 HTTPS。HTTP 下的 MD5 只能检查传输一致性，不能验证发布者身份。更新地址独立于 `--remote-host` 和 npm 镜像源。客户端无需 Gitee 令牌。
 
 #### 常用启动参数
 
@@ -709,8 +720,7 @@ cmd-proxy/
 │       ├── java/.../app/acp/   # Java 侧实现，与 Kotlin 协同
 │       │   ├── observation/   #   观测脚本、变化事件与通知
 │       │   ├── registry/      #   注册中心与内嵌 TLS 反向隧道
-│       │   └── acpclient/     #   引擎 Provider（含星核与原 Node Pi）
-│       ├── resources/embedded/pi/ # Pi 适配层与捆绑运行资源
+│       │   └── acpclient/     #   引擎 Provider（含星核）
 │       └── resources/configui/ # 控制台前端（HTML / CSS / JS）
 └── docs/                       # 设计文档与插图
 ```
@@ -724,7 +734,7 @@ cmd-proxy/
 
 - **协作与通信**
   - [TalkTo 设计](docs/acp-talkto-design.md)
-  - [跨实例 TalkTo](docs/acp-cross-chatter-talkto-design.md)
+  - [跨环境 TalkTo](docs/starweave-main-talkto.md)
   - [Fast Team 可行性分析](docs/fast-team-feasibility-analysis.md) · [队长模式](docs/fast-team-captain-mode-requirements.md) · [本机+远程混合](docs/fast-team-remote-mixed-mvp.md)
   - [子智能体派发](docs/acp-subagent-dispatch-design.md)
 - **记忆与调度**
@@ -732,7 +742,7 @@ cmd-proxy/
   - [定时任务](docs/acp-schedule-task-design.md)
   - [会话查询 MCP](docs/acp-session-query-mcp.md) · [观测台](docs/observation-console.md)
 - **引擎与远程环境**
-  - [星核 Java 引擎](docs/java-pi-engine.md) · [原 Node Pi 引擎](docs/embedded-pi-engine.md)
+  - [星核 Java 引擎](docs/java-pi-engine.md)
   - [浏览器星核插件](browser-agent/README.md)
   - [远程星核 SDK、JVM 工具与资源同步](docs/remote-starcore-sdk.md)
   - [注册中心](docs/registry-center.md) · [混合队伍协调](docs/registry-mixed-team-refactor.md) · [实时事件链路](docs/registry-team-realtime.md)

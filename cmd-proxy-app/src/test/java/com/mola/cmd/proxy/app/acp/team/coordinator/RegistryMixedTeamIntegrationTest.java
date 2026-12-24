@@ -25,7 +25,14 @@ public class RegistryMixedTeamIntegrationTest {
         try {
             await(() -> request(centerPort, "GET", "/api/registry/settings", null).getString("serverStatus").equals("RUNNING"), 20000);
             remote = start("remote", remotePort, "http://127.0.0.1:" + centerPort, remoteHome);
-            await(() -> sources(centerPort).size() >= 3, 45000);
+            // One local source and one peer. A self-grant must not duplicate the local agent.
+            await(() -> sources(centerPort).size() == 2, 45000);
+            remote.getOutputStream().write(1);
+            remote.getOutputStream().flush();
+            await(() -> {
+                String log = new String(java.nio.file.Files.readAllBytes(remoteHome.resolve("node.log")), StandardCharsets.UTF_8);
+                return log.contains("MAIN_LIST_OK") && log.contains("MAIN_REPLY_OK");
+            }, 15000);
             assertEquals("UNAUTHORIZED", request(centerPort, "POST", RegistryTeamCoordinator.CENTER_PATH,
                     object("operation", "sources")).getString("code"));
             assertEquals("UNAUTHORIZED", request(remotePort, "POST", RegistryTeamCoordinator.PARTICIPANT_PATH,
@@ -125,7 +132,7 @@ public class RegistryMixedTeamIntegrationTest {
             await(() -> team(centerPort, teamId) == null, 20000);
 
             // The initiating home may itself be a remote registry participant.
-            await(() -> sources(remotePort).size() >= 3, 20000);
+            await(() -> sources(remotePort).size() == 2, 20000);
             JSONObject fromRemote = object("requestId", "remote-home-create"); fromRemote.put("name", "Remote home team");
             JSONArray reversed = new JSONArray();
             for (Object value : sources(remotePort)) {

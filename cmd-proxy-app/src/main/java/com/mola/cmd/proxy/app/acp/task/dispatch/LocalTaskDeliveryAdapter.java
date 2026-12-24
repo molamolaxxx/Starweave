@@ -21,26 +21,34 @@ public final class LocalTaskDeliveryAdapter implements TaskDeliveryAdapter, Auto
     private final TaskRepository receiptStore;
     private final TaskService taskAuthority;
     private final TaskPromptSink promptSink;
+    private final java.util.function.Predicate<JSONObject> recipientDeleted;
     private final String workerId = "task-receiver-" + java.util.UUID.randomUUID();
     private final ScheduledExecutorService recoveryExecutor;
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
 
     public LocalTaskDeliveryAdapter(TaskRepository receiptStore, TaskPromptSink promptSink) {
-        this(receiptStore, null, promptSink);
+        this(receiptStore, null, promptSink, recipient -> false);
     }
 
     /** Production constructor enables stale/terminal receipt suppression against current state. */
     public LocalTaskDeliveryAdapter(TaskService taskService, TaskPromptSink promptSink) {
+        this(taskService, promptSink, recipient -> false);
+    }
+
+    public LocalTaskDeliveryAdapter(TaskService taskService, TaskPromptSink promptSink,
+                                    java.util.function.Predicate<JSONObject> recipientDeleted) {
         this(Objects.requireNonNull(taskService, "taskService").getRepository(),
-                taskService, promptSink);
+                taskService, promptSink, recipientDeleted);
     }
 
     private LocalTaskDeliveryAdapter(TaskRepository receiptStore, TaskService taskAuthority,
-                                     TaskPromptSink promptSink) {
+                                     TaskPromptSink promptSink,
+                                     java.util.function.Predicate<JSONObject> recipientDeleted) {
         this.receiptStore = Objects.requireNonNull(receiptStore, "receiptStore");
         this.taskAuthority = taskAuthority;
         this.promptSink = Objects.requireNonNull(promptSink, "promptSink");
+        this.recipientDeleted = Objects.requireNonNull(recipientDeleted, "recipientDeleted");
         this.recoveryExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "starweave-task-receipt-recovery");
             thread.setDaemon(true);
@@ -65,6 +73,9 @@ public final class LocalTaskDeliveryAdapter implements TaskDeliveryAdapter, Auto
 
     @Override
     public DeliveryResult deliver(JSONObject assignee, JSONObject card, String agentPrompt) {
+        if (assignee != null && recipientDeleted.test(assignee)) {
+            return DeliveryResult.discard("目标会话已删除");
+        }
         String eventId = card == null ? null : card.getString("eventId");
         JSONObject payload = payload(assignee, card, agentPrompt);
         JSONObject accepted = receiptStore.acceptReceipt(eventId, payload, taskAuthority != null);
@@ -87,7 +98,15 @@ public final class LocalTaskDeliveryAdapter implements TaskDeliveryAdapter, Auto
                     if (receiptStore.completeReceipt(eventId, leaseToken)) completed++;
                     continue;
                 }
-                if (payload != null && promptSink.submit(payload.getJSONObject("assignee"),
+                JSONObject recipient = payload == null ? null : payload.getJSONObject("assignee");
+                if (recipient != null && recipientDeleted.test(recipient)) {
+                    if (receiptStore.completeReceipt(eventId, leaseToken)) {
+                        completed++;
+                        logger.info("Starweave task delivery discarded: deleted recipient, eventId={}", eventId);
+                    }
+                    continue;
+                }
+                if (payload != null && promptSink.submit(recipient,
                         payload.getJSONObject("card"), payload.getString("agentPrompt"))) {
                     if (receiptStore.completeReceipt(eventId, leaseToken)) completed++;
                 } else {

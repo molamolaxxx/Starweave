@@ -56,6 +56,11 @@ public final class LifecycleGuardedAcpResponseListener implements AcpResponseLis
     }
 
     @Override
+    public void onObservationInput(String content, String name, String summary) {
+        forward("onObservationInput", () -> delegate.onObservationInput(content, name, summary));
+    }
+
+    @Override
     public void onTalkToEvent(String eventType, String robotName, String content) {
         forward("onTalkToEvent", () -> delegate.onTalkToEvent(eventType, robotName, content));
     }

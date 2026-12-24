@@ -28,13 +28,14 @@ var currentDirPath='';
 var dirTargetInputId='dWorkDir';
 var dlgSubAgents=[];
 var dlgContacts=[];
-var dlgTeamSharedOwners=[];
+var dlgSharedInstanceIds=[];
 var providerReleaseCache={};
 var resourceState={robotIndex:-1,kind:'',selectedId:'',nodes:[]};
 var resourceDream={robot:'',available:false,running:false,pending:false,timer:null};
 // 多环境：环境列表、当前选中环境、未保存标记
 var instances=[];
 var curInstance=null;
+var instanceListRequest=0,environmentRemovalPending=false;
 // 环境切换拥有页面锁；操作计数覆盖确认、提交和后续状态同步。
 var environmentGate={switching:false,loading:false,recoveryRequired:false,target:null,operations:0,version:0,reads:new Set(),requests:new Set(),loadErrors:[]};
 function environmentOperationPending(){return environmentGate.operations>0||Object.keys(itemRefreshRuntime.robots||{}).length>0||Object.keys(itemRefreshRuntime.channels||{}).length>0||Object.keys(itemToggleRuntime.robots||{}).length>0||Object.keys(itemToggleRuntime.channels||{}).length>0||(typeof registryBusy!=='undefined'&&registryBusy)}
@@ -49,6 +50,7 @@ function installEnvironmentGuards(){
 // 在所有业务脚本加载后安装，保持既有全局入口和脚本加载顺序。
 var operations='saveRobot deleteRobot toggleRobot refreshRobot applyRobotConfig saveConfig refreshService reloadService applyGlobalProxy addChatterId toggleChannelEnabled saveChannelDialog deleteChannel refreshChannel applyChannelConfig deleteExternalTaskApi deleteAgentGateway openStarweaveAgentSession startStarweaveSession newStarweaveSession restoreStarweaveSession deleteStarweaveSession cancelStarweaveSession uploadStarweaveFiles sendStarweaveMessage retryChatMessage deliverChatMessage runTeamBatchAction createStarweaveTeam saveStarweaveTeamEdit deleteStarweaveTeam newTeamSession restoreTeamSession cancelTeamSession uploadTeamSessionFiles sendTeamSessionMessage submitAgentImport triggerAgentMemoryDream installSelectedProviderVersion saveTask deleteTask updateTaskStatus submitTaskComment retryTaskDelivery uploadTaskFiles saveScheduleTask deleteScheduleTask saveMcpAuth configureRegistry'.split(' ');
 operations.push('createWorkDirectory','createPickerDirectory');
+operations.push('updateMemoryEmbeddingIndex');
 operations.push('saveObservation','deleteObservation','toggleObservation','testObservationDraft','retryObservationEvent');
 operations.forEach(function(name){var original=window[name];if(typeof original!=='function')return;window[name]=async function(){if(environmentGate.switching||environmentGate.recoveryRequired){showSnackbar(environmentGate.switching?'环境正在切换，请稍候':'环境状态待确认，请重新选择环境');return false}environmentGate.operations+=1;syncEnvironmentGate();try{return await original.apply(this,arguments)}finally{environmentGate.operations-=1;syncEnvironmentGate()}}});
 var reads='loadConfig loadInstances loadChannelStatus loadItemRefreshStatus loadTeamSharingStatus loadChannelBindingTargets loadMcpAuth loadRegistrySettings loadStarweaveSessions loadStarweaveTeams loadStarweaveSnapshot loadOlderStarweaveHistory loadTeamSessionSnapshot loadOlderTeamSessionHistory refreshTeamSessionHistory refreshTeamSessionContextUsage loadTaskCount loadTasks loadScheduleCount loadSchedules loadScheduleExecutions refreshChannelStatuses pollStarweaveTeamStates refreshChannelBindingTargets loadAgentGatewayRuntime loadRobotModels loadProviderVersions browseDir loadStarweaveResources previewStarweaveResource loadTeamSessionResources previewTeamSessionResource openAgentResource reloadAgentResource loadAgentResourceContent showRemoteResourceConflicts viewRemoteResourceConflict exportAgentResources refreshChannelKnownTargets checkAgentMemoryDream openTaskEdit loadTaskTargets loadMoreTaskComments loadMoreTaskHistory openTaskHistory viewTaskHistory openFileLinkPreview'.split(' ');
@@ -164,9 +166,9 @@ else if(primary.indexOf(query)>=0)total+=20000;
 return total;
 }
 function robotSearchText(r){
-var contacts=(r.contacts||[]).map(function(v){return [v.name,v.remark,v.chatterId].join(' ')}).join(' ');
+var contacts=(r.contacts||[]).map(function(v){return [v.name,v.remark].join(' ')}).join(' ');
 var subs=(r.subAgents||[]).map(function(v){return [v.name,v.description].join(' ')}).join(' ');
-var owners=(r.teamSharedWithChatterIds||[]).join(' ');
+var owners=(r.sharedWithInstanceIds||[]).map(sharedEnvironmentName).join(' ');
 var roles=[r.onlySubAgent?'仅子agent sub agent':'',r.onlyTeamMember?'仅team member':'',(!r.onlySubAgent&&!r.onlyTeamMember)?'主acp main':''];
 return [r.name,r.signature,r.workDir,r.agentProvider,r.model,r.dshAgentPreset,(r._dshProfileBundles||[]).join(' '),r.httpProxy,r.noProxy,contacts,subs,owners,roles.join(' ')].join(' ');
 }
@@ -180,9 +182,9 @@ return [ch.id,ch.type,ch.botId,ch.wsUrl,b.type,b.groupId,b.teamId,b.teamMemberId
 }
 function pathBaseName(path){var parts=String(path||'').replace(/[\/\\]+$/,'').split(/[\/\\]+/);return parts.length?parts[parts.length-1]:''}
 function robotSearchFields(r){
-var contacts=(r.contacts||[]).map(function(v){return [v.name,v.remark,v.chatterId].join(' ')}).join(' ');
+var contacts=(r.contacts||[]).map(function(v){return [v.name,v.remark].join(' ')}).join(' ');
 var subs=(r.subAgents||[]).map(function(v){return [v.name,v.description].join(' ')}).join(' ');
-var owners=(r.teamSharedWithChatterIds||[]).join(' ');
+var owners=(r.sharedWithInstanceIds||[]).map(sharedEnvironmentName).join(' ');
 var roles=[r.onlySubAgent?'仅子agent sub agent':'',r.onlyTeamMember?'仅team member':'',(!r.onlySubAgent&&!r.onlyTeamMember)?'主acp main':''].join(' ');
 return [{value:r.name,weight:700},{value:pathBaseName(r.workDir),weight:110},{value:r.signature,weight:60},{value:r.workDir,weight:55},{value:r.agentProvider,weight:8},{value:r.model,weight:8},{value:r.dshAgentPreset,weight:8},{value:(r._dshProfileBundles||[]).join(' '),weight:6},{value:subs,weight:5},{value:owners,weight:5},{value:roles,weight:4},{value:contacts,weight:2},{value:r.httpProxy,weight:1},{value:r.noProxy,weight:1}];
 }
@@ -292,12 +294,20 @@ try{
 function apiRequestMutates(path,opts){
 var method=String(opts&&opts.method||'GET').toUpperCase();
 if(method==='GET'||method==='HEAD'||path.indexOf('/file-preview')>=0||path.indexOf('/file-download')>=0)return false;
+if(method==='POST'&&['/api/agent-resources/memory-recall','/api/memory-embedding/test'].includes(path.split('?')[0]))return false;
 if(method==='POST'&&path.split('?')[0]==='/api/starweave/v1/teams/member'){
 try{var action=JSON.parse(opts.body||'{}').action;if(['history','context','listSessions'].indexOf(action)>=0)return false}catch(ignore){}
 }
 return true;
 }
 
+function sharingInstanceId(inst){
+return inst&&(inst.remote?inst.sourceInstanceId:inst.instanceId)||'';
+}
+function sharedEnvironmentName(id){
+var inst=instances.find(function(item){return sharingInstanceId(item)===id});
+return inst?(envName(inst)||id):id;
+}
 function envName(inst){
 if(inst.displayName)return inst.displayName;
 var h=(inst.home||'').replace(/[\/\\]+$/,'');
@@ -309,11 +319,14 @@ function rememberedEnvironment(){try{return localStorage.getItem('starweave-envi
 function rememberEnvironment(id){try{localStorage.setItem('starweave-environment',id)}catch(e){}}
 
 async function loadInstances(manual){
-if(environmentGate.switching)return;
+if(environmentGate.switching||environmentRemovalPending)return;
+var request=++instanceListRequest,next;
 try{
 var r=await api('/api/instances',null,true);
-instances=await r.json();
-}catch(e){instances=[];showSnackbar('环境列表加载失败:'+e.message)}
+next=await r.json();
+}catch(e){if(request!==instanceListRequest)return;next=[];showSnackbar('环境列表加载失败:'+e.message)}
+if(request!==instanceListRequest)return;
+instances=next;
 if(!instances.length){renderEnvTabs();if(typeof syncTaskNotificationStreams==='function')syncTaskNotificationStreams();return}
 var want=(location.hash.match(/instance=([^&]+)/)||[])[1];
 try{want=want?decodeURIComponent(want):''}catch(e){want=''}
@@ -332,10 +345,14 @@ if(manual)showSnackbar('环境列表已刷新（'+instances.length+' 个）');
 function setEnvMenuOpen(open){
 var menu=document.getElementById('envMenu'),trigger=document.getElementById('envTrigger');if(!menu||!trigger)return;
 menu.classList.toggle('open',open);trigger.setAttribute('aria-expanded',String(open));
+document.body.classList.toggle('env-menu-open',open);
 if(open){menu.style.transform='';var bounds=menu.getBoundingClientRect(),shift=0;if(bounds.right>window.innerWidth-10)shift=window.innerWidth-10-bounds.right;if(bounds.left+shift<10)shift=10-bounds.left;menu.style.transform='translateX('+shift+'px)'}
 }
 function toggleEnvMenu(){if(environmentGate.switching||environmentOperationPending()){showSnackbar(environmentGate.switching?'环境正在切换，请稍候':'当前操作完成后可切换环境');return}setEnvMenuOpen(!document.getElementById('envMenu').classList.contains('open'))}
-document.addEventListener('click',function(event){var picker=document.getElementById('envPicker'),menu=document.getElementById('envMenu');if(picker&&!picker.contains(event.target)&&menu&&!menu.contains(event.target))setEnvMenuOpen(false)});
+document.addEventListener('click',function(event){
+if(event.target.closest&&event.target.closest('#confirmDialog,#registryAccessDialog'))return;
+var picker=document.getElementById('envPicker'),menu=document.getElementById('envMenu');if(picker&&!picker.contains(event.target)&&menu&&!menu.contains(event.target))setEnvMenuOpen(false);
+});
 document.addEventListener('keydown',function(event){if(event.key==='Escape'&&document.getElementById('envMenu').classList.contains('open')){setEnvMenuOpen(false);document.getElementById('envTrigger').focus()}});
 window.addEventListener('resize',function(){var menu=document.getElementById('envMenu');if(menu&&menu.classList.contains('open'))setEnvMenuOpen(true)});
 
@@ -351,12 +368,54 @@ var cls='env-tab'+(active?' active':'');
 var badge=inst.remote?'<span class="env-badge">'+(inst.online===false?'离线':'远程')+'</span>':inst.self?'<span class="env-badge">本机</span>'
 :(inst.configUiPort>0?'':'<span class="env-badge ro">只读</span>');
 var meta=inst.remote?(inst.online===false?'目标环境离线':(inst.sourceInstanceId||'已连接')):((inst.configUiPort>0?':'+inst.configUiPort:'配置页未开启')+' · '+((inst.robotNames&&inst.robotNames.length)||0)+' robots');
-return '<button type="button" class="'+cls+'" onclick="switchInstance(instances['+index+'].instanceId)" title="'+esc(inst.home)+'"'+(active?' aria-current="true"':'')+'>'
-+'<span class="env-tab-name">'+esc(envName(inst))+badge+'</span>'
-+'<span class="env-tab-meta">'+esc(meta)+'</span></button>';
+var remove=inst.removable?'<button type="button" class="env-remove" onclick="removeOfflineEnvironment(this)" data-instance-id="'+esc(inst.instanceId)+'" title="移除离线环境" aria-label="移除离线环境 '+esc(envName(inst))+'"><span class="material-icons" aria-hidden="true">delete_outline</span></button>':'';
+return '<div class="env-row"><button type="button" class="'+cls+'" onclick="switchInstance(instances['+index+'].instanceId)" title="'+esc(inst.home)+'"'+(active?' aria-current="true"':'')+'>'
++'<span class="env-tab-name"><span class="env-tab-label">'+esc(envName(inst))+'</span>'+badge+'</span>'
++'<span class="env-tab-meta">'+esc(meta)+'</span></button>'+remove+'</div>';
 }).join('');
 trigger.title='当前环境：'+label+'；点击切换运行环境';
 syncEnvironmentGate();
+}
+
+async function removeOfflineEnvironment(button){
+if(environmentRemovalPending||environmentGate.switching||environmentOperationPending())return;
+var id=button.dataset.instanceId,inst=instances.find(function(item){return item.instanceId===id&&item.removable});
+if(!inst)return;
+var active=curInstance&&curInstance.instanceId===id,draftRevision=configEditRevision,refresh=false;
+environmentRemovalPending=true;instanceListRequest+=1;
+environmentGate.operations+=1;syncEnvironmentGate();
+try{
+var message='移除「'+envName(inst)+'」在中心的登记记录。节点重新连接时可以再次注册。';
+if(active)message+=' 移除后将返回中心环境。'+(dirty?'当前环境未保存的修改会丢失。':'');
+if(!await showConfirm(message,{title:'移除离线环境？',confirmText:'移除',danger:true}))return;
+setEnvMenuOpen(true);
+await runButtonAction(button,'移除中…',async function(){
+if(!await ensureRegistryEnvironmentAccess('@local',true))return;
+var controller=new AbortController(),timeout=setTimeout(function(){controller.abort()},15000);
+try{
+var response=await registryRawFetch('/api/registry/environments/remove',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({environmentId:id}),signal:controller.signal});
+if(!response.ok){
+refresh=response.status===409;
+var result=await response.json().catch(function(){return {}});
+throw new Error(result.error||'移除失败（HTTP '+response.status+'）');
+}
+if(active&&(!dirty||configEditRevision===draftRevision)){
+clearDirty();rememberEnvironment('');
+history.replaceState(null,'',location.pathname+location.search);
+location.reload();return;
+}
+instances=instances.filter(function(item){return item.instanceId!==id});
+renderEnvTabs();
+if(typeof syncTaskNotificationStreams==='function')syncTaskNotificationStreams();
+showSnackbar('已移除 '+envName(inst));
+}finally{clearTimeout(timeout)}
+});
+}catch(e){showSnackbar(e.name==='AbortError'?'移除请求超时，请刷新环境列表后重试':e.message)}
+finally{
+environmentRemovalPending=false;environmentGate.operations-=1;syncEnvironmentGate();
+if(refresh)await loadInstances(false);
+if(!button.isConnected)document.getElementById('envTrigger').focus();
+}
 }
 
 async function switchInstance(id){
@@ -521,7 +580,7 @@ try{
 var r=await api('/api/channels/binding-targets');
 if(!r.ok){var message='';try{var error=await r.json();message=error&&(error.message||error.error)||''}catch(ignore){}throw new Error('HTTP '+r.status+(message?'：'+message:''))}
 var next=await r.json();if(stale())return null;
-if(!next||typeof next!=='object'||Array.isArray(next)||(next.sessions&&!Array.isArray(next.sessions))||(next.teams&&!Array.isArray(next.teams)))throw new Error('绑定目标数据无效');
+if(!next||typeof next!=='object'||Array.isArray(next)||(next.sessions&&!Array.isArray(next.sessions))||(next.agents&&!Array.isArray(next.agents))||(next.teams&&!Array.isArray(next.teams)))throw new Error('绑定目标数据无效');
 next.sessions=next.sessions||[];next.teams=next.teams||[];
 channelBindingTargets=next;channelBindingTargetError='';return true;
 }catch(e){if(stale())return null;channelBindingTargetError=e.name==='AbortError'?'请求超时或已取消':(e.message||'请求失败');return false}
@@ -547,9 +606,14 @@ function renderConfig(){
 document.getElementById('cfgPort').value=config.configUi.port||currentPort();
 document.getElementById('cfgHttpThreadPoolSize').value=config.configUi.httpThreadPoolSize==null?32:config.configUi.httpThreadPoolSize;
 document.getElementById('cfgEnabled').checked=config.configUi.enabled!==false;
+var registryInput=document.getElementById('cfgNpmRegistry');
+if(registryInput)registryInput.value=config.npmRegistry||registryInput.placeholder;
+var updateInput=document.getElementById('cfgAppUpdateUrl');
+if(updateInput)updateInput.value=config.appUpdateUrl||updateInput.placeholder;
 document.getElementById('cfgTalkToBusyMode').value=config.talkTo&&config.talkTo.busyMode==='INTERRUPT'?'INTERRUPT':'QUEUE';
 var weComProgressToggle=document.getElementById('cfgWeComProgressEnabled');
 if(weComProgressToggle)weComProgressToggle.checked=config.weComProgressEnabled!==false;
+if(typeof renderMemoryEmbedding==='function')renderMemoryEmbedding();
 document.getElementById('globalProxy').checked=isAllConfiguredProxiesEnabled();
 document.getElementById('robotCount').textContent=config.robots.length;
 document.getElementById('channelCount').textContent=config.channels.length+config.externalTaskApis.length+config.agentGateways.length;

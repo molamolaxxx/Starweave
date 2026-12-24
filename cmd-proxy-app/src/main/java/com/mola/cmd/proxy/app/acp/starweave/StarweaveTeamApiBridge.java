@@ -82,6 +82,11 @@ public final class StarweaveTeamApiBridge {
             }
             localData.put("teams", localTeams);
         }
+        for (int i = 0; i < localTeams.size(); i++) {
+            JSONObject team = localTeams.getJSONObject(i);
+            team.put("rosterEditable",
+                    current.manager.canUpdateLocalRoster(team.getString("teamId")));
+        }
         if (current.gateway != null) {
             try {
                 JSONObject data = current.gateway.query("list", new JSONObject(true));

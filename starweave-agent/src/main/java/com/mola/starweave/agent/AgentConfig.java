@@ -7,7 +7,7 @@ import java.util.*;
 /** Immutable robot-scoped configuration. No global model credentials or JVM proxy mutations. */
 public final class AgentConfig {
     public final String baseUrl, apiKey, model;
-    public final Path agentDir;
+    public final Path agentDir, resourceDir;
     public final int contextWindow, maxTokens;
     public final Map<String, String> environment;
     public final AgentToolPolicy toolPolicy;
@@ -17,6 +17,11 @@ public final class AgentConfig {
     }
     public AgentConfig(String baseUrl, String apiKey, String model, Path agentDir,
                        int contextWindow, int maxTokens, Map<String, String> environment, AgentToolPolicy toolPolicy) {
+        this(baseUrl, apiKey, model, agentDir, contextWindow, maxTokens, environment, toolPolicy, agentDir);
+    }
+    public AgentConfig(String baseUrl, String apiKey, String model, Path agentDir,
+                       int contextWindow, int maxTokens, Map<String, String> environment,
+                       AgentToolPolicy toolPolicy, Path resourceDir) {
         this.toolPolicy = java.util.Objects.requireNonNull(toolPolicy, "toolPolicy");
         URI uri = URI.create(baseUrl.trim());
         if ((!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme()))
@@ -28,6 +33,7 @@ public final class AgentConfig {
             throw new IllegalArgumentException("上下文窗口必须大于最大输出 Token 数并保留 512 Token");
         this.baseUrl = baseUrl.trim().replaceAll("/+$", ""); this.apiKey = apiKey.trim(); this.model = model.trim();
         this.agentDir = agentDir.toAbsolutePath().normalize(); this.contextWindow = contextWindow; this.maxTokens = maxTokens;
+        this.resourceDir = resourceDir.toAbsolutePath().normalize();
         this.environment = Collections.unmodifiableMap(new HashMap<>(environment));
     }
     String redact(String text) { return text == null ? "请求失败" : text.replace(apiKey, "[REDACTED]"); }

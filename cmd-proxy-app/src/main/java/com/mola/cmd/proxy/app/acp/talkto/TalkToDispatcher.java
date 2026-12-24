@@ -1,5 +1,7 @@
 package com.mola.cmd.proxy.app.acp.talkto;
 
+import com.mola.cmd.proxy.app.acp.talkto.model.TalkToTrace;
+
 import com.mola.cmd.proxy.app.acp.AcpRobotParam;
 import com.mola.cmd.proxy.app.acp.acpclient.AbstractAcpClient;
 import com.mola.cmd.proxy.app.acp.acpclient.AcpClient;
@@ -16,17 +18,18 @@ import com.mola.cmd.proxy.app.acp.talkto.model.ExternalTalkToContact;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToMessage;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToBatchMessage;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToRequest;
-import com.mola.cmd.proxy.client.provider.CmdReceiver;
-import com.mola.cmd.proxy.client.resp.CmdResponseContent;
+import com.alibaba.fastjson.JSONObject;
+import com.mola.cmd.proxy.app.acp.starweave.StarweaveIdentity;
+import com.mola.cmd.proxy.app.acp.team.coordinator.CoordinationException;
+import com.mola.cmd.proxy.app.acp.team.coordinator.TeamCoordinationBridge;
+import com.mola.cmd.proxy.app.acp.talkto.model.RemoteMainMessage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.util.HashMap;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -102,6 +105,22 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
         this.starweaveSessionStarter = starter;
     }
 
+    private volatile java.util.function.Predicate<String> starweaveReplicaAddress = target -> false;
+
+    public void setStarweaveReplicaAddress(java.util.function.Predicate<String> lookup) {
+        starweaveReplicaAddress = java.util.Objects.requireNonNull(lookup);
+    }
+
+    public void removeInbox(String groupId) {
+        inboxes.remove(groupId);
+    }
+
+    private boolean isStarweaveReplicaTarget(String target, String senderGroupId) {
+        AcpClient sender = senderGroupId == null ? null : clientRegistry.getClient(senderGroupId);
+        return sender != null && sender.getClientIdentity().isStarweave()
+                && starweaveReplicaAddress.test(target);
+    }
+
     public void setInterruptWhenBusy(boolean enabled) { interruptWhenBusy = enabled; }
 
     public boolean isInterruptWhenBusy() { return interruptWhenBusy; }
@@ -126,7 +145,7 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
 
     /**
      * 执行消息投递。
-     * 根据 target 在通讯录中的配置判断走本地投递还是跨 chatter 投递。
+     * 处理本地 Agent 和外部信道目标。
      *
      * @param request         解析出的 talkTo 请求
      * @param senderName      发送方 robot 名称
@@ -148,33 +167,15 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
                           AuthPrincipalContext authPrincipalContext) {
         String target = request.getTarget();
 
-        // 外部端点必须先于包含冒号的跨 chatter 兼容格式判断。
+        // 信道回复目标优先。
         for (ExternalTalkToGateway gateway : externalGateways) {
             if (gateway.supports(target)) {
                 return gateway.deliver(request, senderName, senderGroupId);
             }
         }
 
-        // 查找通讯录中是否有该 target 的远程配置
-        ContactRef remoteContact = findRemoteContact(target, contacts);
-        if (remoteContact != null) {
-            return deliverCrossChatter(remoteContact, request, senderName, senderChatterId,
-                    authPrincipalContext, senderGroupId);
-        }
-
-        // 如果 target 包含冒号（"chatterId:robotName" 格式），说明是跨 chatter 回复场景
-        // 即使通讯录中没有配置，也走跨 chatter 投递
-        if (target.contains(":")) {
-            int colonIdx = target.indexOf(':');
-            String targetChatterId = target.substring(0, colonIdx).trim();
-            String targetRobotName = target.substring(colonIdx + 1).trim();
-            if (!targetChatterId.isEmpty() && !targetRobotName.isEmpty()) {
-                ContactRef adhocRemote = new ContactRef(targetRobotName, "");
-                adhocRemote.setChatterId(targetChatterId);
-                adhocRemote.setRemote(true);
-                return deliverCrossChatter(adhocRemote, request, senderName, senderChatterId,
-                        authPrincipalContext, senderGroupId);
-            }
+        if (isStarweaveReplicaTarget(target, senderGroupId)) {
+            return deliverLocal(request, senderName, senderChatterId, senderGroupId, authPrincipalContext);
         }
 
         // 本地投递
@@ -258,17 +259,9 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
         }
 
         // 2. 防循环：短时间重复检测
-        String dedupKey = (senderGroupId == null ? senderName : senderGroupId)
-                + "→" + target + ":" + content.hashCode();
-        Long lastSent = recentMessages.get(dedupKey);
-        long now = System.currentTimeMillis();
-        if (lastSent != null && (now - lastSent) < DEDUP_WINDOW_MS) {
-            logger.warn("talkTo 短时间重复: key={}", dedupKey);
-            return "[talkTo 结果]\n发送失败：短时间内向 " + target + " 发送了相同内容，已阻止重复发送。";
-        }
 
         // 3. 校验目标 robot 存在
-        if (!robotRegistry.containsKey(target)) {
+        if (!robotRegistry.containsKey(target) && !isStarweaveReplicaTarget(target, senderGroupId)) {
             return "[talkTo 结果]\n发送失败：robot '" + target + "' 不存在。请检查名称是否正确。";
         }
 
@@ -313,6 +306,19 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
         }
 
         // 5. 获取目标 client
+        TalkToTrace parent = request.getParentTrace();
+        String pinnedGroup = parent == null ? null : parent.getLocalReplyGroup(target);
+        if (pinnedGroup != null && !pinnedGroup.equals(targetGroupId)) {
+            return "[talkTo 结果]\n发送失败：原发送会话已不可用。";
+        }
+        String dedupKey = (senderGroupId == null ? senderName : senderGroupId)
+                + "→" + targetGroupId + ":" + content.hashCode();
+        Long lastSent = recentMessages.get(dedupKey);
+        long now = System.currentTimeMillis();
+        if (lastSent != null && (now - lastSent) < DEDUP_WINDOW_MS) {
+            return "[talkTo 结果]\n发送失败：短时间内向 " + target + " 发送了相同内容，已阻止重复发送。";
+        }
+
         AcpClient targetClient = clientRegistry.getClient(targetGroupId);
         if (targetClient == null) {
             return "[talkTo 结果]\n发送失败：robot '" + target + "' 的 client 不存在。";
@@ -332,9 +338,14 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
         cleanExpiredDedup();
 
         // 7. 构造消息
+        TalkToTrace deliveryTrace = circuit.getTrace();
+        if (senderGroupId != null && senderGroupId.startsWith("starweave-replica-")) {
+            deliveryTrace.setLocalReplyGroup(senderName, senderGroupId);
+        }
         TalkToMessage message = new TalkToMessage(senderName, content,
-                circuit.getTrace().getHopCount(), Collections.emptyList(),
-                authPrincipalContext, circuit.getTrace());
+                deliveryTrace.getHopCount(), Collections.emptyList(),
+                authPrincipalContext, deliveryTrace, senderGroupId,
+                parent != null && parent.isChannelRequest());
 
         // 8. 检查目标状态并投递
         synchronized (targetClient) {
@@ -351,6 +362,7 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
                 }
             }
             if (targetClient.getState() == AbstractAcpClient.State.READY) {
+                request.trackDelivery(deliveryTrace, "local:" + targetGroupId);
                 // 直接投递：先推送来信卡片到目标前端
                 pushIncomingMessageCard(targetClient, senderName, content);
                 sendInboundMessage(targetClient, message);
@@ -369,6 +381,7 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
                 LinkedBlockingQueue<TalkToMessage> inbox = inboxes.computeIfAbsent(
                         targetGroupId, k -> new LinkedBlockingQueue<>(INBOX_CAPACITY));
 
+                Runnable rollbackChannel = request.trackDelivery(deliveryTrace, "local:" + targetGroupId);
                 if (inbox.offer(message)) {
                     boolean interrupted = interruptForAgentMessage(targetClient, message);
                     int queueSize = inbox.size();
@@ -377,6 +390,7 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
                             + queueSize + "/" + INBOX_CAPACITY + " 条）。对方空闲后会自动收到。"
                             + queuedInterruptResult(targetClient, interrupted);
                 } else {
+                    if (rollbackChannel != null) rollbackChannel.run();
                     logger.warn("talkTo inbox 已满: {} → {}", senderName, target);
                     recentMessages.remove(dedupKey, now);
                     circuitBreaker.rollback(circuit,
@@ -404,110 +418,105 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
         return routes.get(localRouteKey(senderIdentity, senderChatterId, targetRobotName));
     }
 
-    // ==================== 跨 Chatter 投递 ====================
-
-    /**
-     * 跨 chatter 消息投递（火烧即忘）。
-     * 通过 CmdReceiver.callback 推送到 MolaChat 网关。
-     */
-    private String deliverCrossChatter(ContactRef remoteContact, TalkToRequest request,
-                                       String senderName, String senderChatterId,
-                                       AuthPrincipalContext authPrincipalContext, String senderGroupId) {
-        String target = remoteContact.getName();
-        String targetChatterId = remoteContact.getChatterId();
-        String content = request.getContent();
-        String budgetSender = senderGroupId == null ? senderName : senderGroupId;
-
-        TalkToCircuitBreaker.Admission circuit = circuitBreaker.admit(
-                request.getParentTrace(), budgetSender,
-                targetChatterId + ":" + target);
-        if (!circuit.isAccepted()) {
-            if (circuit.isCircuitOpen()
-                    && circuitBreaker.claimRelay(circuit.getTrace().getCascadeId())) {
-                relayCrossCircuit(circuit, senderName, senderChatterId, target, targetChatterId);
-            }
-            return circuit.isCircuitOpen()
-                    ? circuitOpenResult(circuit, senderName, target)
-                    : admissionRejectedResult(circuit, senderName, target);
-        }
-
-        // 2. 防循环：短时间重复检测
-        String dedupKey = senderName + "→" + target + "@" + targetChatterId + ":" + content.hashCode();
-        Long lastSent = recentMessages.get(dedupKey);
+    public String sendRemote(String environment, TalkToRequest request, String sender, String owner,
+                             String group, AuthPrincipalContext principal) {
+        String destination = environment + " / " + request.getTarget();
+        String key = group + "→remote:" + destination + ":" + request.getContent().hashCode();
         long now = System.currentTimeMillis();
-        if (lastSent != null && (now - lastSent) < DEDUP_WINDOW_MS) {
-            logger.warn("crossTalkTo 短时间重复: key={}", dedupKey);
-            circuitBreaker.rollback(circuit, budgetSender,
-                    targetChatterId + ":" + target);
-            return "[talkTo 结果]\n发送失败：短时间内向 " + target + " 发送了相同内容，已阻止重复发送。";
-        }
-
-        // 3. 记录发送记录
-        recentMessages.put(dedupKey, now);
+        Long last = recentMessages.get(key);
+        if (last != null && now - last < DEDUP_WINDOW_MS)
+            return "[talkTo 结果]\n发送失败：短时间内重复发送相同内容。";
+        TalkToCircuitBreaker.Admission admission = circuitBreaker.admit(request.getParentTrace(), group, destination);
+        if (!admission.isAccepted()) return admission.isCircuitOpen()
+                ? circuitOpenResult(admission, sender, destination)
+                : admissionRejectedResult(admission, sender, destination);
+        TalkToTrace trace = admission.getTrace();
+        JSONObject data = new JSONObject();
+        data.put("environment", environment);
+        data.put("target", request.getTarget());
+        data.put("sender", sender);
+        data.put("senderGroup", group);
+        data.put("content", request.getContent());
+        data.put("messageId", trace.getMessageId());
+        data.put("parentMessageId", trace.getParentMessageId());
+        data.put("cascadeId", trace.getCascadeId());
+        data.put("cascadeIds", trace.getCascadeIds());
+        data.put("depth", trace.getHopCount());
+        data.put("startedAt", trace.getStartedAt());
+        if (principal != null) data.put("principal", JSONObject.toJSON(principal));
+        Runnable rollbackChannel = request.trackDelivery(trace, "remote:" + destination);
+        recentMessages.put(key, now);
         cleanExpiredDedup();
-
-        // 4. 通过 CmdReceiver.callback 推送到 MolaChat 网关（火烧即忘）
         try {
-            Map<String, String> resultMap = new HashMap<>();
-            resultMap.put("targetChatterId", targetChatterId);
-            resultMap.put("targetRobotName", target);
-            resultMap.put("senderChatterId", senderChatterId);
-            resultMap.put("senderRobotName", senderName);
-            resultMap.put("content", content);
-            resultMap.put("depth", String.valueOf(circuit.getTrace().getHopCount()));
-            resultMap.put("cascadeId", circuit.getTrace().getCascadeId());
-            resultMap.put("cascadeIds", new com.google.gson.Gson().toJson(circuit.getTrace().getCascadeIds()));
-            resultMap.put("messageId", circuit.getTrace().getMessageId());
-            resultMap.put("parentMessageId", circuit.getTrace().getParentMessageId() == null
-                    ? "" : circuit.getTrace().getParentMessageId());
-            resultMap.put("cascadeStartedAt",
-                    String.valueOf(circuit.getTrace().getStartedAt()));
-            if (authPrincipalContext != null) {
-                resultMap.put("authPrincipalId", authPrincipalContext.getPrincipalId());
-                resultMap.put("authPrincipalName", authPrincipalContext.getDisplayName());
-                resultMap.put("authSourceType", authPrincipalContext.getSourceType());
-                resultMap.put("authSourceId", authPrincipalContext.getSourceId());
+            JSONObject response = TeamCoordinationBridge.request(owner, "mainTalk", data);
+            String status = response.getString("status");
+            if ("DIRECT".equals(status)) return "[talkTo 结果]\n已成功将消息发送给 " + destination + "。";
+            if ("QUEUED".equals(status)) return "[talkTo 结果]\n" + destination + " 正忙，消息已入队。";
+            if (rollbackChannel != null) rollbackChannel.run();
+            recentMessages.remove(key, now);
+            circuitBreaker.rollback(admission, group, destination);
+            return "[talkTo 结果]\n发送失败：" + response.getString("reason");
+        } catch (RuntimeException failure) {
+            if (failure instanceof CoordinationException && !"TRANSPORT_FAILED".equals(((CoordinationException) failure).getCode())) {
+                if (rollbackChannel != null) rollbackChannel.run();
+                recentMessages.remove(key, now);
+                circuitBreaker.rollback(admission, group, destination);
+                return "[talkTo 结果]\n发送失败：" + failure.getMessage();
             }
-
-            CmdResponseContent response = new CmdResponseContent(
-                    UUID.randomUUID().toString(), resultMap
-            );
-            CmdReceiver.INSTANCE.callback("crossTalkTo", "crossTalkTo", response);
-
-            logger.info("crossTalkTo 已发送: {} → {}@{}", senderName, target, targetChatterId);
-            return "[talkTo 结果]\n已成功将消息发送给 " + target
-                    + "（跨服务器）。对方会处理你的请求，你可以继续当前工作。";
-        } catch (Exception e) {
-            circuitBreaker.rollback(circuit, budgetSender,
-                    targetChatterId + ":" + target);
-            logger.error("crossTalkTo callback 发送失败", e);
-            return "[talkTo 结果]\n发送失败：网关通信异常 - " + e.getMessage();
+            return "[talkTo 结果]\n投递结果未知，请勿自动重发。";
         }
     }
 
-    private void relayCrossCircuit(TalkToCircuitBreaker.Admission admission, String sender,
-                                    String chatter, String target, String targetChatter) {
-        Map<String, String> data = new HashMap<>();
-        data.put("eventType", "TALK_TO_CIRCUIT_OPENED");
-        data.put("targetChatterId", targetChatter);
-        data.put("targetRobotName", target);
-        data.put("senderChatterId", chatter);
-        data.put("senderRobotName", sender);
-        data.put("cascadeId", admission.getTrace().getCascadeId());
-        data.put("cascadeIds", new com.google.gson.Gson().toJson(admission.getTrace().getCascadeIds()));
-        data.put("messageId", admission.getTrace().getMessageId());
-        data.put("parentMessageId", admission.getTrace().getParentMessageId() == null
-                ? "" : admission.getTrace().getParentMessageId());
-        data.put("depth", String.valueOf(admission.getTrace().getHopCount()));
-        data.put("cascadeStartedAt", String.valueOf(admission.getTrace().getStartedAt()));
-        data.put("reason", admission.getReason());
-        try {
-            CmdReceiver.INSTANCE.callback("crossTalkTo", "crossTalkTo",
-                    new CmdResponseContent(UUID.randomUUID().toString(), data));
-        } catch (RuntimeException failure) {
-            logger.warn("Cross-Chatter circuit notification failed: cascadeId={}",
-                    admission.getTrace().getCascadeId(), failure);
+    /** Called only after the registry has authenticated the center and resolved both instances. */
+    public JSONObject receiveRemote(JSONObject data, String instance) {
+        String target = data.getString("target");
+        String source = data.getString("sourceId");
+        String replyGroup = data.getString("replyGroup");
+        if (!instance.equals(data.getString("destinationId")) || instance.equals(source)
+                || !StarweaveIdentity.isValidInstanceId(source)) throw remoteDenied();
+        TalkToTrace trace = new TalkToTrace(data.getString("cascadeId"), data.getString("messageId"),
+                data.getString("parentMessageId"), data.getIntValue("depth"), data.getLongValue("startedAt"))
+                .withCascadeIds(data.getJSONArray("cascadeIds").toJavaList(String.class));
+        if (trace.getHopCount() < 1 || !circuitBreaker.canDeliver(trace)) throw remoteDenied();
+        JSONObject auth = data.getJSONObject("principal");
+        AuthPrincipalContext principal = auth == null ? null : new AuthPrincipalContext(
+                auth.getString("principalId"), auth.getString("displayName"), auth.getString("sourceType"), auth.getString("sourceId"));
+        RemoteMainMessage message = new RemoteMainMessage(data.getString("sourceEnvironment"),
+                data.getString("sender"), target, replyGroup == null ? source : null, data.getString("content"), principal, trace);
+        String group = replyGroup;
+        if (group == null) {
+            checkGrant(target, source);
+            group = StarweaveIdentity.groupId(instance, target);
+            if (clientRegistry.getClient(group) == null && starweaveSessionStarter != null) {
+                try { starweaveSessionStarter.open(target); }
+                catch (Exception failure) { throw new CoordinationException("MAIN_UNAVAILABLE", "目标会话启动失败"); }
+            }
+            checkGrant(target, source);
         }
+        AcpClient client = clientRegistry.getClient(group);
+        if (client == null || !client.getClientIdentity().isStarweave() || client.getClientIdentity().isTeam()
+                || !group.equals(client.getClientIdentity().getLogicalId())
+                || !StarweaveIdentity.ownerId(instance).equals(client.getClientIdentity().getOwnerId())
+                || !target.equals(client.getRobotParam().getName()) || !client.getRobotParam().isEnabled()) throw remoteDenied();
+        InboundDeliveryResult result = deliverInbound(group, client, message);
+        JSONObject response = new JSONObject();
+        response.put("status", result.getStatus().name());
+        response.put("reason", result.getReason());
+        return response;
+    }
+
+    private void checkGrant(String target, String source) {
+        if (!hasGrant(target, source)) throw remoteDenied();
+    }
+
+    private boolean hasGrant(String target, String source) {
+        AcpRobotParam robot = robotRegistry.get(target);
+        return robot != null && robot.isEnabled() && !robot.isOnlySubAgent() && !robot.isOnlyTeamMember()
+                && !starweaveReplicaAddress.test(target) && robot.getSharedWithInstanceIds().contains(source);
+    }
+
+    private static CoordinationException remoteDenied() {
+        return new CoordinationException("UNAUTHORIZED", "目标未授权、不可用或原回复会话已失效");
     }
 
     public void openRemoteCircuit(AcpClient target, com.mola.cmd.proxy.app.acp.talkto.model.TalkToTrace trace,
@@ -517,30 +526,6 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
         target.onTalkToCircuitOpened(circuitOpenResult(admission, "coordinator", "local-session"));
     }
 
-    /**
-     * 从通讯录中查找远程联系人配置。
-     *
-     * @param targetName 目标 robot 名称
-     * @param contacts   发送方的通讯录
-     * @return 远程联系人配置，未找到或非远程时返回 null
-     */
-    private ContactRef findRemoteContact(String targetName, List<ContactRef> contacts) {
-        if (contacts == null) return null;
-        for (ContactRef contact : contacts) {
-            if (contact.isRemote() && targetName.equals(contact.getName())) {
-                return contact;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * 将消息放入目标 robot 的 inbox（供 crossTalkToDeliver 命令处理器调用）。
-     *
-     * @param robotName 目标 robot 名称
-     * @param message   待投递的消息
-     * @return true 入队成功，false inbox 已满
-     */
     public boolean offerToInbox(String robotName, TalkToMessage message) {
         if (message == null || !canDeliverMessage(message)) return false;
         LinkedBlockingQueue<TalkToMessage> inbox = inboxes.computeIfAbsent(
@@ -667,6 +652,8 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
                     + "最终输出不会自动发送到该会话。需要回复原会话时，"
                     + "调用 talk_to 并将 target 设为“回复”，"
                     + "并按 ACP harness 的 <external-channel> 规则处理。\n";
+        } else if (!(message instanceof ChannelTalkToMessage)) {
+            prompt += "\n[信道状态] 本轮未绑定可回复的外部信道会话，target=“回复”不可用。\n";
         }
         if (message.getLocalAttachments().isEmpty()) {
             targetClient.send(prompt, null, options);
@@ -676,6 +663,10 @@ public class TalkToDispatcher implements ExternalTalkToContactProvider {
     }
 
     public boolean canDeliverMessage(TalkToMessage message) {
+        if (message instanceof RemoteMainMessage) {
+            RemoteMainMessage remote = (RemoteMainMessage) message;
+            if (remote.getRequiredGrant() != null && !hasGrant(remote.getTarget(), remote.getRequiredGrant())) return false;
+        }
         // External user turns have their own lifecycle and never consume agent-chain budgets.
         return message instanceof ChannelTalkToMessage || circuitBreaker.canDeliver(message.getTrace());
     }

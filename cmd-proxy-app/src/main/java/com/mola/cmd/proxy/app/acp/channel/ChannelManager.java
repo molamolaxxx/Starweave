@@ -263,12 +263,17 @@ public final class ChannelManager implements AutoCloseable {
             String groupId = trim(binding.getGroupId());
             if (groupId.isEmpty()) return "binding.groupId is required";
             AcpClient client = clientRegistry.getClient(groupId);
-            if (client == null) return "binding group client not found";
-            if (client.getClientIdentity().getScope() != AcpClientIdentity.Scope.MAIN) {
-                return "binding client must be MAIN";
-            }
-            if (client.getRobotParam() != null && client.getRobotParam().isOnlySubAgent()) {
-                return "binding client cannot be onlySubAgent";
+            if (client == null) {
+                if (!com.mola.cmd.proxy.app.acp.starweave.StarweaveSessionApiBridge.isPrimaryGroup(groupId)) {
+                    return "binding group client not found";
+                }
+            } else {
+                if (client.getClientIdentity().getScope() != AcpClientIdentity.Scope.MAIN) {
+                    return "binding client must be MAIN";
+                }
+                if (client.getRobotParam() != null && client.getRobotParam().isOnlySubAgent()) {
+                    return "binding client cannot be onlySubAgent";
+                }
             }
         } else if (ChannelBinding.TYPE_TEAM_MEMBER.equals(binding.getType())) {
             if (!trim(binding.getGroupId()).isEmpty()) {

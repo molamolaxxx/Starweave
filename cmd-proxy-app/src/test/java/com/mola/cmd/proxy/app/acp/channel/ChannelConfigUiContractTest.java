@@ -46,7 +46,7 @@ public class ChannelConfigUiContractTest {
         assertTrue(html.contains("userBehavior:'QUEUE'"));
         assertTrue(html.contains("value=\"RANDOM\""));
         assertTrue(html.contains("value=\"AFFINITY\""));
-        assertTrue(html.contains("单聊按 userId、群聊按 chatId"));
+        assertTrue(html.contains("按会话分配成员，优先分配空闲成员"));
         assertTrue(html.contains("function setChannelDraftMemberSelection("));
         assertTrue(html.contains("b.teamMemberSelection||'FIXED'"));
         assertTrue(html.contains("card channel-card agent-card"));

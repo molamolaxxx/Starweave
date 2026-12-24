@@ -38,3 +38,53 @@
 
 .resource-file-head>.btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;flex:0 0 auto;white-space:nowrap;text-decoration:none}
 @media(max-width:520px){.file-download-loading>span:not(.material-icons){display:none}}
+
+#resourceMemoryHealth{font-size:12px;line-height:1.5;overflow-wrap:anywhere;color:inherit}
+
+#resourceRecallButton[hidden],.memory-recall-results[hidden]{display:none}
+#memoryRecallDialog{backdrop-filter:none}
+.memory-recall-dialog{width:min(600px,calc(100% - 32px));max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px);display:flex;flex-direction:column;overflow:hidden;color:var(--sw-text)}
+.memory-recall-dialog h2,.memory-recall-dialog h3{margin:0}
+.memory-recall-body{min-height:0;overflow:auto;overscroll-behavior:contain}
+.memory-recall-body .field-group{margin-bottom:10px}
+.memory-recall-body .field-group textarea{min-height:64px;max-height:180px}
+.memory-recall-submit{display:flex;justify-content:flex-end}
+.memory-recall-results{margin-top:16px;padding-top:14px;border-top:1px solid var(--sw-border)}
+.memory-recall-results-head{display:flex;align-items:baseline;justify-content:space-between;gap:4px 12px;flex-wrap:wrap}
+.memory-recall-results-head h3{font-size:14px}
+#memoryRecallStatus{font-size:12px;color:var(--sw-muted);overflow-wrap:anywhere}
+#memoryRecallStatus.error{color:var(--sw-danger)}
+#memoryRecallList{display:grid;gap:8px;list-style:none;margin:10px 0 0;padding:0}
+#memoryRecallList:empty{display:none}
+#memoryRecallList li{min-width:0;padding:10px 12px;border:1px solid var(--sw-border);border-radius:9px;background:var(--sw-surface);overflow-wrap:anywhere}
+.memory-recall-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px}
+.memory-recall-row strong{font-size:13px;min-width:0}
+#memoryRecallList .memory-index-summary{white-space:pre-wrap}
+@media(max-width:600px){
+  .memory-resource-view .robot-dialog-header{flex-wrap:wrap;gap:4px;padding-block:8px}
+  .memory-resource-view .resource-dialog-title{flex:1 1 170px}
+  .memory-resource-view .resource-dialog-actions{flex:1 1 auto;justify-content:flex-end;flex-wrap:wrap;min-width:0}
+  #resourceRecallButton{padding:7px 8px;font-size:12px;white-space:nowrap}
+  #resourceRecallButton .material-icons{display:none}
+  .memory-recall-dialog{width:calc(100% - 20px);max-height:calc(100vh - 20px);max-height:calc(100dvh - 20px)}
+  .memory-recall-body{padding:14px 16px}
+  .memory-recall-body .field-group textarea{font-size:16px}
+}
+
+.memory-embedding-ratio{display:grid;grid-template-columns:auto minmax(70px,1fr) 4ch;align-items:center;gap:12px;max-width:600px}
+.memory-embedding-ratio input{min-width:0;width:100%;accent-color:var(--sw-primary)}
+.memory-embedding-ratio output{text-align:right;font-variant-numeric:tabular-nums;color:var(--sw-text)}
+.memory-embedding-model{margin-top:14px;border-top:1px solid var(--sw-border);padding-top:12px}
+.memory-embedding-model summary{cursor:pointer}
+.memory-embedding-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 16px;margin-top:12px}
+.memory-embedding-fields .field-group{margin:0}
+.memory-embedding-actions{display:flex;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap}
+#memoryEmbeddingSettings .card-header{gap:8px;flex-wrap:wrap}
+.memory-embedding-index-status{margin:8px 0 0;overflow-wrap:anywhere}
+#cfgEmbeddingIndexSpinner{width:14px;height:14px;margin:0;flex:none}
+#cfgEmbeddingIndexSpinner[hidden]{display:none}
+#cfgEmbeddingStatus.error,#cfgEmbeddingIndexStatus.error{color:var(--sw-danger)}
+.memory-recall-compare{margin-top:10px;display:flex;align-items:center;gap:8px;font-size:13px;color:var(--sw-muted)}
+.memory-recall-compare[hidden]{display:none}
+.memory-recall-compare select{border:1px solid var(--sw-border);border-radius:8px;padding:5px 8px;background:var(--sw-surface);color:var(--sw-text);font:inherit}
+@media(max-width:600px){.memory-embedding-fields{grid-template-columns:minmax(0,1fr)}.memory-embedding-ratio{gap:8px}}

@@ -23,6 +23,91 @@ test('both send entrypoints render an outbox before a delayed server response',a
   assert.equal(pending[0].status,'accepted');
  }
 });
+test('ordinary BUSY send uses the server interrupt policy and retains the session identity',async()=>{
+ const c=fixture(),notices=[],requests=[];
+ c.starSessions.items[0].state='BUSY';
+ c.showSnackbar=message=>notices.push(message);
+ c.fetch=async(url,options)=>{
+  requests.push(JSON.parse(options.body));
+  return {ok:true,json:async()=>({accepted:true,data:{accepted:true,code:'INTERRUPTED_PENDING'}})};
+ };
+ await c.sendStarweaveMessage();
+ assert.equal(requests.length,1);
+ assert.equal(requests[0].busyPolicy,'INTERRUPT');
+ assert.equal(requests[0].expectedSessionId,'s');
+ assert.equal(requests[0].expectedGeneration,1);
+ assert.deepEqual(notices,[]);
+});
+function busyTeamFixture(){
+ const c=fixture();
+ c.teamSession.members[0].state='BUSY';
+ c.isAgentOperable=state=>state==='READY'||state==='SLEEP';
+ c.AbortController=AbortController;
+ c.runButtonAction=async(button,label,operation)=>{
+  button.loadingLabel=label;
+  try{return await operation()}finally{button.loadingLabel=null}
+ };
+ c.renderTeamSessionDetail=()=>{
+  c.document.getElementById('teamSessionInput').disabled=!!c.teamSession.interruptingSend;
+ };
+ c.loadTeamSessionSnapshot=async()=>{};
+ return c;
+}
+test('team BUSY send waits for cancellation and authoritative readiness, and ignores a duplicate submit',async()=>{
+ const c=busyTeamFixture(),cancel=deferred(),status=deferred(),statusRequested=deferred();
+ const response=deferred(),sendRequested=deferred(),actions=[];
+ const input=c.document.getElementById('teamSessionInput'),button=c.document.getElementById('teamSessionSendBtn');
+ c.teamSessionPost=(action,body)=>{
+  actions.push(action);
+  if(action==='cancel'){
+   assert.equal(body.sessionId,'old');
+   return cancel.promise;
+  }
+  statusRequested.resolve();
+  return status.promise;
+ };
+ c.fetch=async(url,options)=>{
+  const body=JSON.parse(options.body);
+  assert.equal(body.sessionId,'old');
+  actions.push(body.action);
+  sendRequested.resolve();
+  return response.promise;
+ };
+ const sending=c.sendTeamSessionMessage();
+ await c.sendTeamSessionMessage();
+ assert.deepEqual(actions,['cancel']);
+ assert.equal(input.disabled,true);
+ assert.equal(button.loadingLabel,'发送中');
+ cancel.resolve({sessionId:'old',clientState:'BUSY',memberState:'BUSY'});
+ await statusRequested.promise;
+ assert.deepEqual(actions,['cancel','status']);
+ status.resolve({sessionId:'old',clientState:'READY',memberState:'READY'});
+ await sendRequested.promise;
+ assert.equal(input.disabled,true);
+ assert.equal(button.loadingLabel,'发送中');
+ response.resolve({ok:true,json:async()=>({accepted:true,data:{accepted:true}})});
+ await sending;
+ assert.deepEqual(actions,['cancel','status','send']);
+ assert.equal(input.disabled,false);
+ assert.equal(button.loadingLabel,null);
+});
+test('failed cancellation and switching team members never dispatch the draft',async()=>{
+ for(const outcome of ['failure','switch']){
+  const c=busyTeamFixture(),cancel=deferred(),notices=[];
+  c.showSnackbar=message=>notices.push(message);
+  c.fetch=()=>assert.fail('draft should not be sent');
+  c.teamSessionPost=()=>outcome==='failure'?Promise.reject(Error('操作失败')):cancel.promise;
+  const sending=c.sendTeamSessionMessage();
+  if(outcome==='switch'){
+   c.teamSession.teamMemberId='other';
+   cancel.resolve({sessionId:'old',clientState:'READY',memberState:'READY'});
+  }
+  await sending;
+  assert.equal(Object.keys(c.chatOutbox).length,0);
+  assert.equal(c.document.getElementById('teamSessionInput').value,'你好');
+  if(outcome==='failure')assert.match(notices[0],/消息未发送/);
+ }
+});
 test('snapshot and replay merge identical user IDs but preserve repeated text',()=>{
  const c=fixture();c.chatOutbox.a={scope:c.teamChatScope()};
  c.mergeTeamMessage({role:'USER',content:'你好',messageId:'a',revision:1});

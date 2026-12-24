@@ -27,6 +27,8 @@ public class TalkToMessage {
     private final List<String> localAttachments;
     private final AuthPrincipalContext authPrincipalContext;
     private final TalkToTrace trace;
+    private final String senderGroup;
+    private final boolean separateTurn;
 
     public TalkToMessage(String sender, String content, int depth) {
         this(sender, content, depth, Collections.emptyList(), null);
@@ -48,7 +50,15 @@ public class TalkToMessage {
                          List<String> localAttachments,
                          AuthPrincipalContext authPrincipalContext,
                          TalkToTrace trace) {
+        this(sender, content, depth, localAttachments, authPrincipalContext, trace, null, false);
+    }
+
+    public TalkToMessage(String sender, String content, int depth, List<String> localAttachments,
+                         AuthPrincipalContext authPrincipalContext, TalkToTrace trace,
+                         String senderGroup, boolean separateTurn) {
         this.sender = sender;
+        this.senderGroup = senderGroup;
+        this.separateTurn = separateTurn;
         this.content = content;
         this.trace = trace == null ? TalkToTrace.root() : trace;
         this.depth = this.trace.getHopCount();
@@ -67,7 +77,11 @@ public class TalkToMessage {
     public TalkToTrace getTrace() { return trace; }
 
     /** External channel turns and other sensitive subclasses may opt out of batching. */
-    public boolean isBatchable() { return true; }
+    public boolean isBatchable() { return !separateTurn && !trace.isChannelRequest(); }
+
+    public String channelResponderKey() {
+        return senderGroup == null ? null : "local:" + senderGroup;
+    }
 
     /**
      * 构建投递给目标 robot 的 prompt 文本。

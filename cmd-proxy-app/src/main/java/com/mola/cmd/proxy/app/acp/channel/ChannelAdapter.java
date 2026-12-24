@@ -15,5 +15,6 @@ public interface ChannelAdapter {
     interface TurnProgress {
         ChannelSendResult sendProgress(ChannelReplyRoute route, String streamId,
                                        String content, boolean finish);
+        ChannelSendResult sendMarkdownReply(ChannelReplyRoute route, String markdown);
     }
 }

@@ -444,6 +444,7 @@ public final class InstanceRegistry {
         /** 中心登记的跨主机环境。 */
         public boolean remote;
         public boolean online = true;
+        public boolean removable;
         public String displayName;
         public String sourceInstanceId;
     }

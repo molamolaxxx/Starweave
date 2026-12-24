@@ -1,5 +1,6 @@
 package com.mola.cmd.proxy.app.acp.acpclient;
 
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelDeliveryContext;
 import com.mola.cmd.proxy.app.acp.channel.model.ChannelTurnContext;
 import com.mola.cmd.proxy.app.acp.mcpauth.AuthPrincipalContext;
 import com.mola.cmd.proxy.app.acp.talkto.model.TalkToTrace;
@@ -45,6 +46,7 @@ public class PromptOptions {
     private java.util.function.BiConsumer<String, String> taskSessionRecorder;
     /** A task notification to its publisher, without execution ownership. */
     private boolean taskNotification;
+    private ChannelDeliveryContext taskPublisherChannel;
     private enum Continuation { NONE, HANDOFF, RESUME }
     private Continuation continuation = Continuation.NONE;
     private String clientMessageId;
@@ -187,6 +189,10 @@ public class PromptOptions {
     public Long getTaskContentVersion() { return taskContentVersion; }
     public boolean isTaskControl() { return taskControl; }
     public boolean isTaskNotification() { return taskNotification; }
+    ChannelDeliveryContext getTaskPublisherChannel() { return taskPublisherChannel; }
+    public void setTaskPublisherChannel(ChannelDeliveryContext channel) {
+        this.taskPublisherChannel = channel;
+    }
     public java.util.function.BiConsumer<String, String> getTaskSessionRecorder() { return taskSessionRecorder; }
     public void setTaskSessionRecorder(java.util.function.BiConsumer<String, String> recorder) {
         taskSessionRecorder = recorder;

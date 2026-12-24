@@ -114,7 +114,7 @@ public class RemoteBrowserIntegrationTest {
             com.mola.cmd.proxy.app.acp.acpclient.agent.RemoteStarcoreAgentProvider provider = new com.mola.cmd.proxy.app.acp.acpclient.agent.RemoteStarcoreAgentProvider();
             assertFalse(provider.needsInlineImages(browser));
             browser.setRemotePlatform("LINUX"); assertTrue(provider.needsInlineImages(browser));
-            assertTrue(new com.mola.cmd.proxy.app.acp.acpclient.agent.EmbeddedPiAgentProvider().needsInlineImages(browser));
+            assertTrue(new com.mola.cmd.proxy.app.acp.acpclient.agent.JavaPiAgentProvider().needsInlineImages(browser));
         } finally { transport.close(); }
     }
     @Test(timeout=20000) public void standardToolsUseConfiguredWorkspaceAndRealSkillMemoryPaths() throws Exception {

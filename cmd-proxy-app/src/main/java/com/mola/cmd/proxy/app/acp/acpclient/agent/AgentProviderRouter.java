@@ -15,12 +15,12 @@ public class AgentProviderRouter {
     private final Map<AgentProviderType, AgentProvider> providers = new EnumMap<>(AgentProviderType.class);
 
     private AgentProviderRouter() {
-        providers.put(AgentProviderType.EMBEDDED_PI_ACP, new EmbeddedPiAgentProvider());
         providers.put(AgentProviderType.JAVA_PI_ACP, new JavaPiAgentProvider());
         providers.put(AgentProviderType.REMOTE_STARCORE_ACP, new RemoteStarcoreAgentProvider());
         providers.put(AgentProviderType.KIRO_CLI, new KiroCliAgentProvider());
         providers.put(AgentProviderType.OPENCODE, new OpenCodeAgentProvider());
         providers.put(AgentProviderType.CLAUDE_AGENT_ACP, new ClaudeAgentAcpProvider());
+        providers.put(AgentProviderType.CODEX, new CodexNativeProvider());
         providers.put(AgentProviderType.CODEX_ACP, new CodexAcpProvider());
         providers.put(AgentProviderType.DEEPSEEK_HARNESS_ACP, new DeepSeekHarnessAcpProvider());
     }

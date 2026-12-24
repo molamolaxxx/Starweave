@@ -217,6 +217,50 @@ public class ChannelTalkToGatewayTest {
     }
 
     @Test
+    public void longTurnNoticeClosesTheOriginalStreamBeforeTheMarkdownReply() throws Exception {
+        ProgressAdapter adapter = new ProgressAdapter();
+        ChannelTalkToGateway gateway = new ChannelTalkToGateway(
+                Collections.singletonMap("wecom-main", adapter), Collections.emptyMap(),
+                60_000, 10, TimeUnit.MILLISECONDS.toNanos(50));
+        String target = gateway.createRoute("wecom-main", route(System.currentTimeMillis() + 60_000));
+        try {
+            gateway.updateChannelProgress(target, ChannelTurnProgress.RUNNING);
+            String[] opened = adapter.awaitProgress("req", "<think></think>", false);
+            assertEquals(opened[1], adapter.awaitProgress("req",
+                    "仍在处理中，完成后会在本会话发送结果。", true)[1]);
+
+            assertTrue(gateway.deliver(new TalkToRequest(target, "最终结果", 0), "agent", "owner")
+                    .contains("已发送到当前会话"));
+            gateway.updateChannelProgress(target, ChannelTurnProgress.COMPLETED);
+            gateway.release(target);
+            assertArrayEquals(new String[]{"req", "最终结果"}, adapter.markdownReplies.poll());
+            assertNull(adapter.progress.poll(100, TimeUnit.MILLISECONDS));
+            assertEquals(0, ((RecordingAdapter) adapter).proactiveCalls.get());
+        } finally {
+            gateway.clear();
+        }
+    }
+
+    @Test
+    public void serverRejectedExpiredStreamIsRetriedAsMarkdownAgainstTheOriginalRequest() throws Exception {
+        ProgressAdapter adapter = new ProgressAdapter();
+        ChannelTalkToGateway gateway = new ChannelTalkToGateway(Collections.singletonMap("wecom-main", adapter));
+        String target = gateway.createRoute("wecom-main", route(System.currentTimeMillis() + 60_000));
+        try {
+            gateway.updateChannelProgress(target, ChannelTurnProgress.RUNNING);
+            adapter.awaitProgress("req", "<think></think>", false);
+            adapter.streamResult = ChannelSendResult.failure("errcode=846608, errmsg=stream expired");
+
+            assertTrue(gateway.deliver(new TalkToRequest(target, "最终结果", 0), "agent", "owner")
+                    .contains("已发送到当前会话"));
+            assertArrayEquals(new String[]{"req", "最终结果"}, adapter.markdownReplies.poll());
+            assertEquals(0, ((RecordingAdapter) adapter).proactiveCalls.get());
+        } finally {
+            gateway.clear();
+        }
+    }
+
+    @Test
     public void cumulativeStreamReplyHonorsTheUtf8LimitWithoutDiscardingEarlierText() throws Exception {
         ProgressAdapter adapter = new ProgressAdapter();
         ChannelTalkToGateway gateway = new ChannelTalkToGateway(
@@ -854,11 +898,19 @@ public class ChannelTalkToGatewayTest {
     private static final class ProgressAdapter extends RecordingAdapter implements ChannelAdapter.TurnProgress {
         private final java.util.concurrent.BlockingQueue<String[]> progress =
                 new java.util.concurrent.LinkedBlockingQueue<>();
+        private final java.util.concurrent.BlockingQueue<String[]> markdownReplies =
+                new java.util.concurrent.LinkedBlockingQueue<>();
+        private volatile ChannelSendResult streamResult = ChannelSendResult.success("progress");
 
         @Override public ChannelSendResult sendProgress(ChannelReplyRoute route, String streamId,
                                                         String content, boolean finish) {
             progress.add(new String[]{route.getRequestId(), streamId, content, String.valueOf(finish)});
-            return ChannelSendResult.success("progress");
+            return streamResult;
+        }
+
+        @Override public ChannelSendResult sendMarkdownReply(ChannelReplyRoute route, String content) {
+            markdownReplies.add(new String[]{route.getRequestId(), content});
+            return ChannelSendResult.success("passive");
         }
 
         private String[] awaitProgress(String requestId, String content, boolean finish) throws Exception {

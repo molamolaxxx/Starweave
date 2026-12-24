@@ -60,36 +60,29 @@ public class TalkToContextInjector {
                 if (contact.getName() == null || contact.getName().isEmpty()) continue;
                 if (contact.getName().equals(selfName)) continue;
 
-                if (contact.isRemote()) {
-                    sb.append("- ").append(contact.getName());
-                    if (contact.getRemark() != null && !contact.getRemark().isEmpty()) {
-                        sb.append(": ").append(contact.getRemark());
-                    }
-                    sb.append("\n");
-                    hasAgentContacts = true;
-                } else {
-                    if (!robotRegistry.containsKey(contact.getName())) {
-                        logger.warn("通讯录引用 '{}' 在 robot 注册表中不存在，跳过", contact.getName());
-                        continue;
-                    }
-                    sb.append("- ").append(contact.getName());
-                    String description = ContactRemarkResolver.resolve(
-                            contact.getRemark(), robotRegistry.get(contact.getName()));
-                    if (description != null && !description.isEmpty()) {
-                        sb.append(": ").append(description);
-                    }
-                    sb.append("\n");
-                    hasAgentContacts = true;
+                if (contact.isRemote() || (contact.getChatterId() != null && !contact.getChatterId().isEmpty())) continue;
+                if (!robotRegistry.containsKey(contact.getName())) {
+                    logger.warn("通讯录引用 '{}' 在 robot 注册表中不存在，跳过", contact.getName());
+                    continue;
                 }
+                sb.append("- ").append(contact.getName());
+                String description = ContactRemarkResolver.resolve(
+                        contact.getRemark(), robotRegistry.get(contact.getName()));
+                if (description != null && !description.isEmpty()) {
+                    sb.append(": ").append(description);
+                }
+                sb.append("\n");
+                hasAgentContacts = true;
             }
         }
 
         if (hasAgentContacts) {
-            sb.append("\n发送 Agent 消息时直接调用 talk_to MCP 工具，并使用准确的 Agent target。\n");
+            sb.append("\n发送 Agent 消息时使用 talk_to MCP 工具，并填写准确的 Agent target。\n");
         } else {
             sb.append("当前未配置 Agent 联系人，但其他已注册的 Agent 仍可能向你发送消息。\n");
             sb.append("回复 Agent 来信时调用 talk_to，并使用来信中标注的发送者名称。\n");
         }
+        sb.append("跨环境联系时请使用 list_agents 中的 environment 和 agent，回复远程来信时按来信指定的 environment 和 target 调用 talk_to。\n");
         sb.append("</agent-team>\n");
 
         List<ExternalTalkToContact> externalContacts = java.util.Collections.emptyList();

@@ -69,6 +69,15 @@ public final class StarweaveAcpResponseListener implements AcpResponseListener {
     }
 
     @Override
+    public void onObservationInput(String content, String name, String summary) {
+        JSONObject payload = payload("content", content);
+        payload.put("source", "OBSERVATION");
+        payload.put("name", name);
+        payload.put("summary", summary);
+        emit("USER_MESSAGE_ACCEPTED", payload);
+    }
+
+    @Override
     public void onTalkToEvent(String eventType, String robotName, String content) {
         JSONObject payload = payload("eventType", eventType);
         payload.put("robotName", robotName);

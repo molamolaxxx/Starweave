@@ -38,6 +38,10 @@ public final class WeComProtocol {
         return respondStream(requestId, streamId, markdown, true);
     }
 
+    public static String respondMarkdown(String requestId, String markdown) {
+        return frame(RESPOND_MESSAGE, requestId, markdownBody(markdown));
+    }
+
     public static String respondStream(String requestId, String streamId, String markdown, boolean finish) {
         JsonObject stream = new JsonObject();
         stream.addProperty("id", streamId);
@@ -50,13 +54,18 @@ public final class WeComProtocol {
     }
 
     public static String sendMarkdown(String requestId, String chatId, String markdown) {
+        JsonObject body = markdownBody(markdown);
+        body.addProperty("chatid", chatId);
+        return frame(SEND_MESSAGE, requestId, body);
+    }
+
+    private static JsonObject markdownBody(String markdown) {
         JsonObject markdownBody = new JsonObject();
         markdownBody.addProperty("content", markdown);
         JsonObject body = new JsonObject();
-        body.addProperty("chatid", chatId);
         body.addProperty("msgtype", "markdown");
         body.add("markdown", markdownBody);
-        return frame(SEND_MESSAGE, requestId, body);
+        return body;
     }
 
     public static WeComFrame parse(String json) {

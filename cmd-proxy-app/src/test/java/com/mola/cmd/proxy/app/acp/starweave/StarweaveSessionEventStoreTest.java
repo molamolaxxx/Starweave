@@ -24,6 +24,98 @@ public class StarweaveSessionEventStoreTest {
     public final TemporaryFolder temporary = new TemporaryFolder();
 
     @Test
+    public void legacyEmptyRecoveryRequiresOnlyOneMatchingManualReplacement() throws Exception {
+        Path root = temporary.newFolder("legacy").toPath();
+        StarweaveSessionEventStore store = new StarweaveSessionEventStore(1, root);
+        JSONObject payload = new JSONObject();
+        payload.put("reason", "MANUAL");
+        payload.put("newSessionId", "new");
+        store.append("group", "new", 29, "SESSION_REPLACED", payload);
+        StarweaveSessionEventStore reopened = new StarweaveSessionEventStore(1, root);
+        assertTrue(reopened.isUnusedManualSession("group", "new", 29));
+        assertFalse(reopened.isUnusedManualSession("group", "new", 28));
+        assertFalse(reopened.isUnusedManualSession("group", "missing", 29));
+        reopened.append("group", "new", 29, "USER_MESSAGE", new JSONObject());
+        assertFalse(reopened.isUnusedManualSession("group", "new", 29));
+        payload.put("reason", "RESTORE");
+        payload.put("newSessionId", "old");
+        reopened.append("group", "old", 30, "SESSION_REPLACED", payload);
+        assertFalse(reopened.isUnusedManualSession("group", "old", 30));
+    }
+
+    @Test
+    public void latestInputUsesOnlyAcceptedMessagesAndTriggerSummariesAcrossRestart() throws Exception {
+        Path root = temporary.newFolder("latest-input").toPath();
+        StarweaveSessionEventStore store = new StarweaveSessionEventStore(2, root);
+        JSONObject web = new JSONObject();
+        web.put("source", "STARWEAVE");
+        web.put("content", "请查看\n最新记录");
+        store.append("group", "session", 1, "USER_MESSAGE_ACCEPTED", web);
+        assertEquals("请查看 最新记录", store.latestInput("group"));
+        JSONObject wecom = new JSONObject();
+        wecom.put("content", "企微正文");
+        wecom.put("chatId", "internal-chat-id");
+        wecom.put("senderDisplayName", "送达者");
+        store.append("group", "session", 1, "CHANNEL_MESSAGE_RECEIVED", wecom);
+        assertEquals("企微正文", store.latestInput("group"));
+        JSONObject schedule = new JSONObject();
+        schedule.put("eventType", "SCHEDULE_EXECUTE");
+        schedule.put("detail", "[定时任务触发] 任务: 每日汇总\n\n内部处理指令");
+        store.append("group", "rotated", 2, "SCHEDULE_EVENT", schedule);
+        assertEquals("定时任务 · 每日汇总", store.latestInput("group"));
+        JSONObject observation = new JSONObject();
+        observation.put("name", "磁盘");
+        observation.put("summary", "磁盘使用率超过 90%");
+        long lastActivity = store.append("group", "rotated", 2, "OBSERVATION_INPUT", observation).getTimestamp();
+        assertEquals("观测台 · 磁盘使用率超过 90%", store.latestInput("group"));
+        assertEquals(lastActivity, store.lastActivityAt("group"));
+        store.append("group", "rotated", 2, "ASSISTANT_MESSAGE_DELTA", new JSONObject());
+        web.put("source", "HISTORY");
+        store.append("group", "old", 3, "USER_MESSAGE_ACCEPTED", web);
+        store.append("group", "old", 3, "TURN_COMPLETED", web);
+        StarweaveSessionEventStore restored = new StarweaveSessionEventStore(2, root);
+        assertEquals("观测台 · 磁盘使用率超过 90%", restored.latestInput("group"));
+        assertNull(restored.latestInput("another"));
+        assertEquals(lastActivity, restored.lastActivityAt("group"));
+        assertEquals(0L, restored.lastActivityAt("another"));
+        restored.append("group", "rotated", 4, "SESSION_DELETED", new JSONObject());
+        assertNull(restored.latestInput("group"));
+        assertEquals(0L, restored.lastActivityAt("group"));
+    }
+
+    @Test
+    public void latestInputIncludesReceivedAgentMessagesAcrossRestart() throws Exception {
+        Path root = temporary.newFolder("talk-to-preview").toPath();
+        StarweaveSessionEventStore store = new StarweaveSessionEventStore(2, root);
+        JSONObject web = new JSONObject();
+        web.put("source", "STARWEAVE");
+        web.put("content", "之前的手动输入");
+        store.append("group", "session", 1, "USER_MESSAGE_ACCEPTED", web);
+
+        JSONObject talk = new JSONObject();
+        talk.put("eventType", "TALK_TO_RECEIVE");
+        talk.put("robotName", "Codex-test");
+        talk.put("content", "收到\n测试消息");
+        long activity = store.append("group", "session", 1, "TALK_TO_EVENT", talk).getTimestamp();
+        assertEquals("智能体通讯 · 收到 测试消息", store.latestInput("group"));
+
+        for (String type : new String[]{"TALK_TO_SEND", "TALK_TO_QUEUED", "TALK_TO_REJECTED"}) {
+            talk.put("eventType", type);
+            talk.put("content", "其他通信记录");
+            store.append("group", "session", 1, "TALK_TO_EVENT", talk);
+        }
+        talk.put("eventType", "TALK_TO_RECEIVE");
+        talk.put("content", "  ");
+        store.append("group", "session", 1, "TALK_TO_EVENT", talk);
+
+        StarweaveSessionEventStore restored = new StarweaveSessionEventStore(2, root);
+        assertEquals("智能体通讯 · 收到 测试消息", restored.latestInput("group"));
+        assertEquals(activity, restored.lastActivityAt("group"));
+        store.append("group", "session", 1, "USER_MESSAGE_ACCEPTED", web);
+        assertEquals("之前的手动输入", store.latestInput("group"));
+    }
+
+    @Test
     public void boundsToolHistoryAndRealtimeWithoutChangingDurableOriginal() throws Exception {
         Path root = temporary.newFolder("tool-previews").toPath();
         StarweaveSessionEventStore store = new StarweaveSessionEventStore(64, root);

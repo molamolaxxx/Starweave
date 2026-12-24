@@ -35,9 +35,9 @@ public class DreamPromptTemplate {
         sb.append(ZonedDateTime.now().format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
         sb.append("\n\n");
 
-        // 全部记忆
-        sb.append("## 全部记忆（共 ").append(index.getMemories().size()).append(" 条）\n");
-        sb.append("以下是当前项目的所有记忆条目，包含索引信息和明细内容：\n\n");
+        sb.append("## 本轮记忆（共 ").append(index.getMemories().size()).append(" 条）\n");
+        sb.append("请结合以下记忆的索引信息和明细内容，可比较列表中的任意条目。\n");
+        sb.append("标记为固定的记忆仅作为判断依据，请勿更新、删除或将其作为合并来源。\n\n");
 
         int num = 0;
         for (MemoryEntry entry : index.getMemories()) {
@@ -47,6 +47,9 @@ public class DreamPromptTemplate {
             sb.append("- type: ").append(entry.getType()).append("\n");
             sb.append("- title: ").append(entry.getTitle()).append("\n");
             sb.append("- summary: ").append(entry.getSummary()).append("\n");
+            if (entry.isPinned()) {
+                sb.append("- pinned: true\n");
+            }
             sb.append("- tags: [").append(String.join(", ", entry.getTags())).append("]\n");
             sb.append("- createdAt: ").append(entry.getCreatedAt()).append("\n");
             sb.append("- updatedAt: ").append(entry.getUpdatedAt()).append("\n");

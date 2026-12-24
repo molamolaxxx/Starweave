@@ -18,6 +18,13 @@ public final class TeamParticipant {
     public TeamParticipant(TeamManager manager, Supplier<TeamTransportDescriptor> descriptor) {
         this.manager = manager; this.descriptor = descriptor;
     }
+    private volatile java.util.function.Function<JSONObject, JSONObject> mainReceiver;
+    public void setMainReceiver(java.util.function.Function<JSONObject, JSONObject> receiver) { mainReceiver = receiver; }
+    JSONObject mainInbound(JSONObject payload) {
+        if (mainReceiver == null || !descriptor.get().isBusinessCommandsReady())
+            throw new CoordinationException("MAIN_UNAVAILABLE", "目标环境尚未开启 Main 通信");
+        return mainReceiver.apply(payload);
+    }
     public JSONObject describe() { return JSON.parseObject(GSON.toJson(descriptor.get())); }
     public JSONObject command(String operation, JSONObject payload) {
         TeamTransportDescriptor current = descriptor.get();

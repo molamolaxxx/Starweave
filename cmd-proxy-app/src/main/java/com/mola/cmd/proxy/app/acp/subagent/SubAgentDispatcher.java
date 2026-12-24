@@ -2,6 +2,7 @@ package com.mola.cmd.proxy.app.acp.subagent;
 
 import com.mola.cmd.proxy.app.acp.AcpRobotParam;
 import com.mola.cmd.proxy.app.acp.acpclient.MemoryManagerBridge;
+import com.mola.cmd.proxy.app.acp.acpclient.MemoryPromptState;
 import com.mola.cmd.proxy.app.acp.acpclient.listener.AcpResponseListener;
 import com.mola.cmd.proxy.app.acp.subagent.model.SubAgentResult;
 import com.mola.cmd.proxy.app.acp.subagent.model.SubAgentTask;
@@ -242,7 +243,7 @@ public class SubAgentDispatcher implements Closeable {
         MemoryManagerBridge memMgr = memoryManagers.get(targetRobot.getName());
         if (memMgr != null) {
             try {
-                String memoryPrompt = memMgr.buildMemoryPrompt(workDir);
+                String memoryPrompt = memMgr.buildMemoryPrompt(workDir, task.getPrompt(), new MemoryPromptState(), true);
                 if (memoryPrompt != null && !memoryPrompt.isEmpty()) {
                     sb.append(memoryPrompt).append("\n");
                 }

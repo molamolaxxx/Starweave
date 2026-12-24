@@ -26,7 +26,7 @@ test('ordinary and team history/live inputs use the left event lane and collapse
     assert.equal(variants[0], variants[1]); assert.equal(variants[1], variants[2]);
     let rendered;
     c.document.getElementById = () => ({});
-    c.starSessions = {events:[{type:'USER_MESSAGE_ACCEPTED',eventSeq:1,messageId:'notification',payload:{content}}]};
+    c.starSessions = {events:[{type:'USER_MESSAGE_ACCEPTED',eventSeq:1,payload:{source:'OBSERVATION',content}}]};
     c.starHistoryScope = () => 'session'; c.chatHistoryState = () => ({});
     c.starChatScope = () => 'session'; c.selectedStarSession = () => ({sessionId:'s'});
     c.chatHistoryStatus = () => ''; c.renderChatViewport = (box,html) => {rendered=html;};

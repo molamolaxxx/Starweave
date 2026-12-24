@@ -231,11 +231,14 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
                             + "），消息未投递，但通信链保持可用，cascadeId="
                             + circuit.getTrace().getCascadeId());
         }
-        String messageId = circuit.getTrace().getMessageId();
-        int nextDepth = circuit.getTrace().getHopCount();
+        TalkToTrace trace = circuit.getTrace();
+        String messageId = trace.getMessageId();
+        int nextDepth = trace.getHopCount();
+        boolean separateTurn = request.getParentTrace() != null && request.getParentTrace().isChannelRequest();
+        Runnable rollbackChannel = request.trackDelivery(trace, "team:" + targetMemberId);
         TeamTalkToMessage message = new TeamTalkToMessage(
                 messageId, sender.getTeamMemberId(), content, nextDepth,
-                authPrincipalContext, circuit.getTrace());
+                authPrincipalContext, trace, separateTurn);
         if (target == null || team.isMixedPlacement()) {
             long expiresAt = now + inboxTtlMillis;
             Map<String, Object> route = new LinkedHashMap<>();
@@ -252,7 +255,9 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
             route.put("cascadeId", circuit.getTrace().getCascadeId());
             route.put("cascadeIds", circuit.getTrace().getCascadeIds());
             route.put("parentMessageId", circuit.getTrace().getParentMessageId());
-            route.put("cascadeStartedAt", circuit.getTrace().getStartedAt());
+            route.put("cascadeStartedAt", trace.getStartedAt());
+            if (trace.isChannelRequest()) route.put("channelRequest", true);
+            if (separateTurn) route.put("separateTurn", true);
             route.put("createdAt", now);
             route.put("expiresAt", expiresAt);
             route.put("delivery", "ROUTE_REQUESTED");
@@ -266,6 +271,7 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
                     sender.getTeamMemberId(), sender.getAcpClientId(),
                     TeamEventType.TALK_TO_ROUTE_REQUEST, route);
             if (!eventSink.tryPublish(routeEvent)) {
+                if (rollbackChannel != null) rollbackChannel.run();
                 recentMessages.remove(dedupKey, now);
                 circuitBreaker.rollback(circuit, sender.getTeamMemberId(), targetMemberId);
                 return "[talkTo 结果]\n发送失败：跨实例路由队列繁忙，消息未提交，"
@@ -289,6 +295,7 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
                         stateObserver.onState(team.getTeamId(), target.getTeamMemberId(),
                                 TeamMemberState.READY, null);
                     } catch (IOException | RuntimeException wakeFailure) {
+                        if (rollbackChannel != null) rollbackChannel.run();
                         recentMessages.remove(dedupKey, now);
                         circuitBreaker.rollback(circuit, sender.getTeamMemberId(), targetMemberId);
                         return "[talkTo 结果]\n发送失败：目标成员恢复失败："
@@ -340,6 +347,7 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
                                 + " 条，30 分钟内有效）。对方空闲后会自动收到。"
                                 + queuedInterruptResult(targetClient, interrupted);
                     }
+                    if (rollbackChannel != null) rollbackChannel.run();
                     recentMessages.remove(dedupKey, now);
                     circuitBreaker.rollback(circuit, sender.getTeamMemberId(), targetMemberId);
                     return reject(sender, senderName, target, content, request.getDepth(),
@@ -349,6 +357,7 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
 
             }
         }
+        if (rollbackChannel != null) rollbackChannel.run();
         recentMessages.remove(dedupKey, now);
         circuitBreaker.rollback(circuit, sender.getTeamMemberId(), targetMemberId);
         return reject(sender, senderName, target, content, request.getDepth(),
@@ -479,6 +488,14 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
     public InboundDeliveryResult deliverRemoteInbound(String messageId, String senderTeamMemberId,
             String teamMemberId, String content, int depth, String cascadeId, String parentMessageId,
             long cascadeStartedAt, java.util.List<String> cascadeIds, AuthPrincipalContext authPrincipalContext) {
+        return deliverRemoteInbound(messageId, senderTeamMemberId, teamMemberId, content, depth,
+                cascadeId, parentMessageId, cascadeStartedAt, cascadeIds, false, false, authPrincipalContext);
+    }
+
+    public InboundDeliveryResult deliverRemoteInbound(String messageId, String senderTeamMemberId,
+            String teamMemberId, String content, int depth, String cascadeId, String parentMessageId,
+            long cascadeStartedAt, java.util.List<String> cascadeIds, boolean channelRequest,
+            boolean separateTurn, AuthPrincipalContext authPrincipalContext) {
         TeamDefinition team = runtime.getDefinition();
         if (findContact(team, senderTeamMemberId) == null
                 || findContact(team, teamMemberId) == null) {
@@ -495,10 +512,11 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
                 team, senderTeamMemberId);
         TalkToTrace trace = new TalkToTrace(cascadeId, messageId,
                 parentMessageId, depth, cascadeStartedAt).withCascadeIds(cascadeIds);
+        if (channelRequest) trace.markChannelRequest();
         InboundDeliveryResult result = deliverInbound(
                 teamMemberId, targetClient,
                 new TeamTalkToMessage(messageId, senderTeamMemberId, content, depth,
-                        authPrincipalContext, trace),
+                        authPrincipalContext, trace, separateTurn),
                 messageId, sender);
         if (result.getStatus() != InboundDeliveryResult.Status.REJECTED) {
             TeamMemberDefinition target = findMember(runtime.getDefinition(), teamMemberId);
@@ -924,21 +942,16 @@ public final class TeamTalkToDispatcher extends TalkToDispatcher
     private static final class TeamTalkToMessage extends TalkToMessage {
         private final String messageId;
 
-        private TeamTalkToMessage(String messageId, String sender,
-                                  String content, int depth,
-                                  AuthPrincipalContext authPrincipalContext) {
-            this(messageId, sender, content, depth, authPrincipalContext,
-                    new TalkToTrace(null, messageId, null, depth,
-                            System.currentTimeMillis()));
+        private TeamTalkToMessage(String messageId, String sender, String content, int depth,
+                                  AuthPrincipalContext authPrincipalContext, TalkToTrace trace,
+                                  boolean separateTurn) {
+            super(sender, content, depth, java.util.Collections.emptyList(),
+                    authPrincipalContext, trace, null, separateTurn);
+            this.messageId = messageId;
         }
 
-        private TeamTalkToMessage(String messageId, String sender,
-                                  String content, int depth,
-                                  AuthPrincipalContext authPrincipalContext,
-                                  TalkToTrace trace) {
-            super(sender, content, depth, java.util.Collections.emptyList(),
-                    authPrincipalContext, trace);
-            this.messageId = messageId;
+        @Override public String channelResponderKey() {
+            return "team:" + getSender();
         }
 
         @Override

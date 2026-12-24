@@ -85,7 +85,6 @@ public class SubAgentContextInjector {
         result.append("\n<available-sub-agents>\n");
         result.append("你可以通过 ACP harness 的 dispatch_subagent MCP 工具将任务委托给以下子 Agent。\n");
         result.append("当你判断某个子任务更适合由专业子 Agent 处理时，请使用此能力。\n");
-        result.append("需要委托时，请直接调用该工具。\n\n");
         result.append("## 可用子 Agent 列表\n\n");
         result.append(sb);
 

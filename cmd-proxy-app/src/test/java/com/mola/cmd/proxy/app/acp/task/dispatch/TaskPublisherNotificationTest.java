@@ -3,6 +3,7 @@ package com.mola.cmd.proxy.app.acp.task.dispatch;
 import com.alibaba.fastjson.JSON;
 import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
+import com.mola.cmd.proxy.app.acp.channel.model.ChannelDeliveryContext;
 import com.mola.cmd.proxy.app.acp.task.service.TaskService;
 import org.junit.Rule;
 import org.junit.Test;
@@ -25,13 +26,25 @@ public class TaskPublisherNotificationTest {
         AtomicInteger publisherTurns = new AtomicInteger();
         AtomicBoolean ready = new AtomicBoolean(false);
         try (TaskService service = new TaskService(path, "instance")) {
-            JSONObject task = claimed(service, publisher, worker);
+            JSONObject request = JSON.parseObject("{name:'Task',requestId:'publish'}");
+            ChannelDeliveryContext origin = new ChannelDeliveryContext(
+                    "wecom", "group", "original-chat", "original-sender", "User", "publisher");
+            JSONObject published = service.publish(request, publisher, null, null, null, origin);
+            ChannelDeliveryContext later = new ChannelDeliveryContext(
+                    "wecom", "single", "later-chat", "later-chat", "Another user", "publisher");
+            assertEquals(published.getJSONObject("task").getString("id"),
+                    service.publish(request, publisher, null, null, null, later).getJSONObject("task").getString("id"));
+            JSONObject task = service.claim(JSON.parseObject("{requestId:'claim'}"), worker, null).getJSONObject("task");
+            task = status(service, task, "IN_PROGRESS", "start").getJSONObject("task");
             JSONObject completed = status(service, task, "COMPLETED", "complete");
+            assertFalse(published.toJSONString().contains("original-chat"));
+            assertFalse(completed.toJSONString().contains("original-chat"));
             // An idempotent retry must not create another publisher event.
             status(service, task, "COMPLETED", "complete");
             JSONArray events = completed.getJSONArray("delivery");
             assertEquals(1, publisherEvents(events));
             publisherEventId = events.getJSONObject(events.size() - 2).getString("eventId");
+            assertNull(service.publisherCompletionChannel(events.getJSONObject(events.size() - 1).getString("eventId")));
             try (LocalTaskDeliveryAdapter receiver = new LocalTaskDeliveryAdapter(service,
                     (recipient, card, prompt) -> {
                         if (!"PUBLISHER".equals(card.getString("recipientRole"))) return true;
@@ -56,6 +69,12 @@ public class TaskPublisherNotificationTest {
              LocalTaskDeliveryAdapter receiver = new LocalTaskDeliveryAdapter(service, (recipient, card, prompt) -> {
                  assertEquals(publisherEventId, card.getString("eventId"));
                  assertEquals("publisher", recipient.getString("agentId"));
+                 ChannelDeliveryContext restored = service.publisherCompletionChannel(card.getString("eventId"));
+                 assertNotNull(restored);
+                 assertEquals("original-chat", restored.getConversationAddress());
+                 assertEquals("original-sender", restored.getSenderId());
+                 assertEquals("publisher", restored.getOwnerKey());
+                 assertFalse(card.toJSONString().contains("original-chat"));
                  publisherTurns.incrementAndGet();
                  return true;
              })) {
@@ -153,6 +172,7 @@ public class TaskPublisherNotificationTest {
             try (TaskDispatchService dispatch = dispatcher(service, (recipient, card, prompt) -> {
                 assertEquals(TaskService.identityKey(publisher), TaskService.identityKey(recipient));
                 assertEquals("TASK_COMMENT_ADDED", card.getString("eventType"));
+                assertNull(service.publisherCompletionChannel(card.getString("eventId")));
                 assertEquals(comment.getString("id"), card.getString("commentId"));
                 assertTrue(prompt.contains("A new comment was added"));
                 assertTrue(LocalTaskPromptSink.taskOptions(card).isTaskNotification());

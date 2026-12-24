@@ -25,7 +25,7 @@ public class EmbeddedPiModelDiscoveryTest {
         try {
             AgentModelCatalog catalog = new AgentModelCatalog(temporary.newFolder().toPath().resolve("models.json"));
             ProviderModelDiscoveryService service = new ProviderModelDiscoveryService(catalog);
-            JSONObject request = JSON.parseObject("{\"provider\":\"EMBEDDED_PI_ACP\",\"model\":\"manual-model\",\"embeddedPi\":{\"apiKey\":\"pi-key\"}}");
+            JSONObject request = JSON.parseObject("{\"provider\":\"JAVA_PI_ACP\",\"model\":\"manual-model\",\"embeddedPi\":{\"apiKey\":\"pi-key\"}}");
             request.getJSONObject("embeddedPi").put("baseUrl", "http://127.0.0.1:" + server.getAddress().getPort() + "/custom/v1/");
             JSONObject result = service.models(request, true);
             assertEquals("Bearer pi-key", authorization.get()); assertTrue(result.toJSONString().contains("private-model"));

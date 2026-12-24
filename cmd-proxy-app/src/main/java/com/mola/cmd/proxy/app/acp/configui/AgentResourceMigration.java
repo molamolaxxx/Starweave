@@ -178,6 +178,9 @@ final class AgentResourceMigration {
                         catch (AtomicMoveNotSupportedException e) { Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING); }
                     } finally { Files.deleteIfExists(temp); }
                     succeeded.add(name);
+                    if (name.equals("memory/MEMORY_INDEX.json")) {
+                        com.mola.cmd.proxy.app.acp.memory.MemoryFileStore.enqueueVectorUpdate(target);
+                    }
                     String kind = name.substring(0, name.indexOf('/'));
                     counts.put(kind, counts.getIntValue(kind) + 1);
                 } catch (Exception e) {

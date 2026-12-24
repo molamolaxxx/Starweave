@@ -11,6 +11,19 @@ public final class TalkToTrace {
     private final int hopCount;
     private final long startedAt;
     private List<String> cascadeIds;
+    private transient Map<String, String> localReplyGroups;
+    private transient boolean channelRequest;
+
+    public void markChannelRequest() { channelRequest = true; }
+    public boolean isChannelRequest() { return channelRequest; }
+
+    public void setLocalReplyGroup(String address, String groupId) {
+        localReplyGroups = Collections.singletonMap(address, groupId);
+    }
+
+    public String getLocalReplyGroup(String address) {
+        return localReplyGroups == null ? null : localReplyGroups.get(address);
+    }
 
     public TalkToTrace(String cascadeId, String messageId, String parentMessageId,
                        int hopCount, long startedAt) {
@@ -62,8 +75,16 @@ public final class TalkToTrace {
             ids.addAll(trace.getCascadeIds());
         }
         if (deepest == null) throw new IllegalArgumentException("No traces to merge");
-        return new TalkToTrace(deepest.cascadeId, deepest.messageId, deepest.parentMessageId,
+        TalkToTrace merged = new TalkToTrace(deepest.cascadeId, deepest.messageId, deepest.parentMessageId,
                 deepest.hopCount, earliest).withCascadeIds(ids);
+        Map<String, String> routes = new LinkedHashMap<>();
+        for (TalkToTrace trace : traces) {
+            if (trace.localReplyGroups != null) trace.localReplyGroups.forEach(
+                    (address, groupId) -> routes.merge(address, groupId,
+                            (left, right) -> left.equals(right) ? left : ""));
+        }
+        if (!routes.isEmpty()) merged.localReplyGroups = Collections.unmodifiableMap(routes);
+        return merged;
     }
 
     public String getCascadeId() { return cascadeId; }

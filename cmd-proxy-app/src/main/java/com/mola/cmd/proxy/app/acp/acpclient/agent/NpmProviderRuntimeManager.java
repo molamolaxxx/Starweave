@@ -1,5 +1,7 @@
 package com.mola.cmd.proxy.app.acp.acpclient.agent;
 
+import com.alibaba.fastjson.JSON;
+import com.alibaba.fastjson.JSONObject;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -14,7 +16,9 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.math.BigInteger;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -68,7 +72,8 @@ public final class NpmProviderRuntimeManager {
 
     public static final String ENV_EXECUTABLE = "CMD_PROXY_PROVIDER_EXECUTABLE";
     public static final String ENV_VERSION = "CMD_PROXY_PROVIDER_RUNTIME_VERSION";
-    public static final String DEFAULT_REGISTRY = "https://registry.npmjs.org/";
+    public static final String DEFAULT_REGISTRY = "https://registry.npmmirror.com/";
+    public static final String REGISTRY_SETTING = "npmRegistry";
 
     private static final Pattern EXACT_VERSION = Pattern.compile(
             "[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\\+[0-9A-Za-z.-]+)?");
@@ -106,8 +111,6 @@ public final class NpmProviderRuntimeManager {
                 thread.setDaemon(true);
                 return thread;
             });
-    private volatile Map<AgentProviderType, List<Map<String, String>>> autoLatestTargets =
-            Collections.emptyMap();
     private volatile Map<AgentProviderType, Set<String>> configuredVersions =
             Collections.emptyMap();
     private volatile Set<AgentProviderType> autoLatestProviders = Collections.emptySet();
@@ -129,6 +132,7 @@ public final class NpmProviderRuntimeManager {
         register(new Distribution(AgentProviderType.CLAUDE_AGENT_ACP,
                 "claude-agent-acp", "@agentclientprotocol/claude-agent-acp",
                 "claude-agent-acp"));
+        register(new Distribution(AgentProviderType.CODEX, "codex", "@openai/codex", "codex"));
         register(new Distribution(AgentProviderType.CODEX_ACP,
                 "codex-acp", "@agentclientprotocol/codex-acp", "codex-acp"));
         register(new Distribution(AgentProviderType.DEEPSEEK_HARNESS_ACP,
@@ -154,27 +158,6 @@ public final class NpmProviderRuntimeManager {
      */
     public synchronized void configureAutoLatest(Collection<AcpRobotParam> robots) {
         updateConfiguredReferences(robots);
-        Map<AgentProviderType, List<Map<String, String>>> targets = new EnumMap<>(
-                AgentProviderType.class);
-        if (robots != null) {
-            for (AcpRobotParam robot : robots) {
-                if (!followsAutoLatest(robot)) {
-                    continue;
-                }
-                AgentProviderType type = AgentProviderType.fromString(
-                        robot.getAgentProvider());
-                if (!supports(type)) continue;
-                targets.computeIfAbsent(type, ignored -> new ArrayList<>())
-                        .add(installerEnvironment(robot));
-            }
-        }
-        Map<AgentProviderType, List<Map<String, String>>> immutable =
-                new EnumMap<>(AgentProviderType.class);
-        for (Map.Entry<AgentProviderType, List<Map<String, String>>> entry
-                : targets.entrySet()) {
-            immutable.put(entry.getKey(), Collections.unmodifiableList(entry.getValue()));
-        }
-        autoLatestTargets = Collections.unmodifiableMap(immutable);
         if (!autoLatestStarted) {
             autoLatestStarted = true;
             autoLatestExecutor.scheduleWithFixedDelay(this::updateConfiguredLatestSafely,
@@ -183,7 +166,7 @@ public final class NpmProviderRuntimeManager {
         autoLatestExecutor.execute(this::updateConfiguredLatestSafely);
         requestCleanup("configuration-updated");
         logger.info("Provider 自动 latest 后台任务已配置, providers={}",
-                autoLatestTargets.keySet());
+                autoLatestProviders);
     }
 
     void updateConfiguredReferences(Collection<AcpRobotParam> robots) {
@@ -200,7 +183,7 @@ public final class NpmProviderRuntimeManager {
                 if (exactVersion != null && isExactVersion(exactVersion)) {
                     exactVersions.computeIfAbsent(type, ignored -> new HashSet<>())
                             .add(exactVersion);
-                } else if (robot.isEnabled() && exactVersion == null) {
+                } else if (followsAutoLatest(robot)) {
                     latestProviders.add(type);
                 }
             }
@@ -218,14 +201,14 @@ public final class NpmProviderRuntimeManager {
 
     public void prepareLaunch(AgentProviderType type, AcpRobotParam robot,
                               Map<String, String> environment) throws IOException {
-        RuntimeInstall installed = prepareInstalledRuntime(type, robot, environment);
+        RuntimeInstall installed = prepareInstalledRuntime(type, robot);
         applyPreparedRuntime(installed, environment);
     }
 
     public AgentProvider.RuntimeLease prepareRuntimeLaunch(
             AgentProviderType type, AcpRobotParam robot,
             Map<String, String> environment) throws IOException {
-        RuntimeInstall installed = prepareInstalledRuntime(type, robot, environment);
+        RuntimeInstall installed = prepareInstalledRuntime(type, robot);
         applyPreparedRuntime(installed, environment);
         synchronized (runtimeMutationMonitor) {
             return acquireRuntimeLease(installed.home, type, installed.version);
@@ -233,11 +216,10 @@ public final class NpmProviderRuntimeManager {
     }
 
     private RuntimeInstall prepareInstalledRuntime(AgentProviderType type,
-                                                   AcpRobotParam robot,
-                                                   Map<String, String> environment)
+                                                   AcpRobotParam robot)
             throws IOException {
         return ensureInstalled(type,
-                robot == null ? null : robot.getProviderVersion(), environment);
+                robot == null ? null : robot.getProviderVersion());
     }
 
     private void applyPreparedRuntime(RuntimeInstall installed,
@@ -262,8 +244,35 @@ public final class NpmProviderRuntimeManager {
     }
 
     public ReleaseCatalog fetchReleases(AgentProviderType type) throws IOException {
+        return fetchReleases(type, configuredRegistry());
+    }
+
+    private ReleaseCatalog fetchReleases(AgentProviderType type, String registry) throws IOException {
         Distribution distribution = requireDistribution(type);
-        JsonObject root = readRegistryMetadata(distribution.packageName);
+        JsonObject root = readRegistryMetadata(registry, distribution.packageName);
+        Map<String, String> distTags = readDistTags(root);
+        List<String> versions = new ArrayList<>();
+        JsonObject versionObject = root.getAsJsonObject("versions");
+        if (versionObject != null) {
+            for (String version : versionObject.keySet()) {
+                // OpenAI publishes platform payloads under the same package name as the CLI.
+                if (type == AgentProviderType.CODEX && version.matches(".*-(linux|darwin|win32)-(arm64|x64)$")) continue;
+                if (isExactVersion(version)) versions.add(version);
+            }
+        }
+        versions.sort(VERSION_DESCENDING);
+        if (versions.size() > MAX_CATALOG_VERSIONS) {
+            versions = new ArrayList<>(versions.subList(0, MAX_CATALOG_VERSIONS));
+        }
+        if (type == AgentProviderType.CODEX) {
+            for (String version : installedVersions(type)) if (!versions.contains(version)) versions.add(version);
+        }
+        return new ReleaseCatalog(type, distribution.packageName,
+                Collections.unmodifiableMap(distTags), Collections.unmodifiableList(versions),
+                installedVersions(type));
+    }
+
+    private static Map<String, String> readDistTags(JsonObject root) {
         Map<String, String> distTags = new LinkedHashMap<>();
         JsonObject tags = root.getAsJsonObject("dist-tags");
         if (tags != null) {
@@ -273,20 +282,7 @@ public final class NpmProviderRuntimeManager {
                 }
             }
         }
-        List<String> versions = new ArrayList<>();
-        JsonObject versionObject = root.getAsJsonObject("versions");
-        if (versionObject != null) {
-            for (String version : versionObject.keySet()) {
-                if (isExactVersion(version)) versions.add(version);
-            }
-        }
-        versions.sort(VERSION_DESCENDING);
-        if (versions.size() > MAX_CATALOG_VERSIONS) {
-            versions = new ArrayList<>(versions.subList(0, MAX_CATALOG_VERSIONS));
-        }
-        return new ReleaseCatalog(type, distribution.packageName,
-                Collections.unmodifiableMap(distTags), Collections.unmodifiableList(versions),
-                installedVersions(type));
+        return distTags;
     }
 
     public RuntimeStatus status(AgentProviderType type) {
@@ -296,22 +292,20 @@ public final class NpmProviderRuntimeManager {
                 defaultInstall == null ? null : defaultInstall.version);
     }
 
-    public InstallJob startInstall(AgentProviderType type, String exactVersion,
-                                   Map<String, String> environment) {
+    public InstallJob startInstall(AgentProviderType type, String exactVersion) {
         requireDistribution(type);
         requireExactVersion(exactVersion);
         String jobId = UUID.randomUUID().toString();
         InstallJob job = new InstallJob(jobId, type, exactVersion);
         jobs.put(jobId, job);
-        Map<String, String> copiedEnvironment = environment == null
-                ? Collections.emptyMap() : new LinkedHashMap<>(environment);
         installerExecutor.submit(() -> {
             try {
                 job.update("RESOLVING", 10, "正在核验发行版本");
-                verifyPublishedVersion(type, exactVersion);
+                String registry = configuredRegistry();
+                verifyPublishedVersion(type, exactVersion, registry);
                 job.update("INSTALLING", 35, "正在安装 npm package");
                 RuntimeInstall installed = ensureExactInstalled(
-                        requireDistribution(type), exactVersion, copiedEnvironment);
+                        requireDistribution(type), exactVersion, registry);
                 job.update("VERIFYING", 85, "正在核验实际安装版本");
                 verifyInstalled(requireDistribution(type), installed.home, exactVersion);
                 job.update("DONE", 100, "版本已安装，保存并刷新 Robot 后生效");
@@ -327,8 +321,7 @@ public final class NpmProviderRuntimeManager {
         return job == null ? null : job.snapshot();
     }
 
-    RuntimeInstall ensureInstalled(AgentProviderType type, String requestedVersion,
-                                   Map<String, String> environment) throws IOException {
+    RuntimeInstall ensureInstalled(AgentProviderType type, String requestedVersion) throws IOException {
         Distribution distribution = requireDistribution(type);
         String version = trimToNull(requestedVersion);
         if (version == null) {
@@ -341,19 +334,16 @@ public final class NpmProviderRuntimeManager {
             return installed;
         }
         requireExactVersion(version);
-        RuntimeInstall installed = ensureExactInstalled(distribution, version, environment);
-        return installed;
+        return ensureExactInstalled(distribution, version, configuredRegistry());
     }
 
     private void updateConfiguredLatestSafely() {
-        Map<AgentProviderType, List<Map<String, String>>> snapshot = autoLatestTargets;
         try {
-            for (Map.Entry<AgentProviderType, List<Map<String, String>>> entry
-                    : snapshot.entrySet()) {
+            for (AgentProviderType type : autoLatestProviders) {
                 try {
-                    updateLatest(entry.getKey(), entry.getValue());
+                    updateLatest(type, configuredRegistry());
                 } catch (Exception e) {
-                    logger.warn("Provider 自动 latest 更新失败, provider={}", entry.getKey(), e);
+                    logger.warn("Provider 自动 latest 更新失败, provider={}", type, e);
                 }
             }
         } finally {
@@ -361,10 +351,9 @@ public final class NpmProviderRuntimeManager {
         }
     }
 
-    private void updateLatest(AgentProviderType type,
-                              List<Map<String, String>> environments) throws IOException {
+    private void updateLatest(AgentProviderType type, String registry) throws IOException {
         Distribution distribution = requireDistribution(type);
-        String latest = fetchReleases(type).getDistTags().get("latest");
+        String latest = readDistTags(readRegistryMetadata(registry, distribution.packageName)).get("latest");
         if (latest == null || latest.trim().isEmpty()) {
             throw new IOException("npm registry did not publish a latest version for "
                     + distribution.packageName);
@@ -377,47 +366,39 @@ public final class NpmProviderRuntimeManager {
             return;
         }
 
-        IOException lastError = null;
-        List<Map<String, String>> candidates = environments == null
-                ? Collections.emptyList() : environments;
-        if (candidates.isEmpty()) {
-            candidates = Collections.singletonList(installerEnvironment(null));
-        }
-        for (Map<String, String> environment : candidates) {
-            try {
-                RuntimeInstall installed = ensureExactInstalled(
-                        distribution, latest, environment);
-                verifyInstalled(distribution, installed.home, latest);
-                writeDefaultVersion(distribution, latest);
-                logger.info("Provider 自动 latest 已准备完成, provider={}, previous={}, latest={}; 下次 ACP 启动生效",
-                        type, current == null ? null : current.version, latest);
-                return;
-            } catch (IOException e) {
-                lastError = e;
-            }
-        }
-        throw lastError == null ? new IOException("no installer environment available")
-                : lastError;
+        RuntimeInstall installed = ensureExactInstalled(distribution, latest, registry);
+        verifyInstalled(distribution, installed.home, latest);
+        writeDefaultVersion(distribution, latest);
+        logger.info("Provider 自动 latest 已准备完成, provider={}, previous={}, latest={}; 下次 ACP 启动生效",
+                type, current == null ? null : current.version, latest);
     }
 
-    private Map<String, String> installerEnvironment(AcpRobotParam robot) {
-        Map<String, String> environment = new LinkedHashMap<>(System.getenv());
-        if (robot != null && robot.isProxyEnabled()) {
-            String proxy = trimToNull(robot.getHttpProxy());
-            if (proxy != null) {
-                String url = proxy.contains("://") ? proxy : "http://" + proxy;
-                environment.put("HTTP_PROXY", url);
-                environment.put("http_proxy", url);
-                environment.put("HTTPS_PROXY", url);
-                environment.put("https_proxy", url);
-            }
-            String noProxy = trimToNull(robot.getNoProxy());
-            if (noProxy != null) {
-                environment.put("NO_PROXY", noProxy);
-                environment.put("no_proxy", noProxy);
+    public static String registryFromConfig(JSONObject config) {
+        Object value = config == null ? null : config.get(REGISTRY_SETTING);
+        if (value == null || value instanceof String && ((String) value).trim().isEmpty()) {
+            return DEFAULT_REGISTRY;
+        }
+        if (value instanceof String) {
+            String address = ((String) value).trim();
+            try {
+                URI uri = URI.create(address);
+                if (("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                        && uri.getHost() != null && uri.getUserInfo() == null
+                        && uri.getQuery() == null && uri.getFragment() == null) {
+                    return address.endsWith("/") ? address : address + "/";
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Report a consistent validation error in ConfigUI.
             }
         }
-        return environment;
+        throw new IllegalArgumentException("npm 镜像源须为有效的 HTTP 或 HTTPS 地址");
+    }
+
+    private String configuredRegistry() throws IOException {
+        Path path = CmdProxyHome.resolve("acpConfig.json");
+        JSONObject config = Files.exists(path)
+                ? JSON.parseObject(new String(Files.readAllBytes(path), StandardCharsets.UTF_8)) : null;
+        return registryFromConfig(config);
     }
 
     Map<String, String> prepareInstallerEnvironment(
@@ -432,7 +413,7 @@ public final class NpmProviderRuntimeManager {
     }
 
     private RuntimeInstall ensureExactInstalled(Distribution distribution, String version,
-                                                Map<String, String> environment)
+                                                String registry)
             throws IOException {
         Path target = providerRoot(distribution).resolve(version);
         if (isInstalled(distribution, target, version)) {
@@ -459,7 +440,7 @@ public final class NpmProviderRuntimeManager {
                             ".install-" + version + "-" + UUID.randomUUID());
                     try {
                         Files.createDirectories(staging);
-                        runNpmInstall(distribution, version, staging, environment);
+                        runNpmInstall(distribution, version, staging, registry);
                         verifyInstalled(distribution, staging, version);
                         promoteInstalledDirectory(distribution, version, staging, target);
                     } catch (Exception e) {
@@ -476,10 +457,10 @@ public final class NpmProviderRuntimeManager {
         }
     }
 
-    private void verifyPublishedVersion(AgentProviderType type, String version)
+    private void verifyPublishedVersion(AgentProviderType type, String version, String registry)
             throws IOException {
         Distribution distribution = requireDistribution(type);
-        JsonObject metadata = readRegistryMetadata(distribution.packageName);
+        JsonObject metadata = readRegistryMetadata(registry, distribution.packageName);
         JsonObject versions = metadata.getAsJsonObject("versions");
         if (versions == null || !versions.has(version)) {
             throw new IOException("npm version is not published: " + version);
@@ -487,10 +468,8 @@ public final class NpmProviderRuntimeManager {
     }
 
     private void runNpmInstall(Distribution distribution, String version, Path prefix,
-                               Map<String, String> environment) throws IOException {
-        Map<String, String> effective = prepareInstallerEnvironment(environment);
-        String registry = firstNonBlank(effective.get("npm_config_registry"),
-                effective.get("NPM_CONFIG_REGISTRY"), DEFAULT_REGISTRY);
+                               String registry) throws IOException {
+        Map<String, String> effective = prepareInstallerEnvironment(System.getenv());
         String npm = locateCommand(platformCommand("npm"), effective.get("PATH"));
         List<String> command = new ArrayList<>();
         command.add(npm);
@@ -523,9 +502,9 @@ public final class NpmProviderRuntimeManager {
         }
     }
 
-    private JsonObject readRegistryMetadata(String packageName) throws IOException {
+    private JsonObject readRegistryMetadata(String registry, String packageName) throws IOException {
         String encoded = URLEncoder.encode(packageName, "UTF-8").replace("+", "%20");
-        URL url = new URL(DEFAULT_REGISTRY + encoded);
+        URL url = new URL(registry + encoded);
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setConnectTimeout(10000);
         connection.setReadTimeout(30000);
@@ -665,6 +644,18 @@ public final class NpmProviderRuntimeManager {
     }
 
     private Path executable(Distribution distribution, Path home) {
+        if (distribution.type == AgentProviderType.CODEX) {
+            try {
+                Path modules = nodeModules(home);
+                Path binary = CodexNativeProvider.nativeBinary(modules);
+                if (!Files.isRegularFile(binary)) {
+                    binary = CodexNativeProvider.nativeBinary(packageRoot(modules, "@openai/codex").resolve("node_modules"));
+                }
+                return binary;
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+        }
         return (isWindows() ? home : home.resolve("bin"))
                 .resolve(platformCommand(distribution.binName));
     }
@@ -1211,13 +1202,6 @@ public final class NpmProviderRuntimeManager {
                 && trimToNull(robot.getProviderVersion()) == null;
     }
 
-    private static String firstNonBlank(String... values) {
-        for (String value : values) {
-            if (value != null && !value.trim().isEmpty()) return value.trim();
-        }
-        return "";
-    }
-
     static List<String> npmInstallArguments(Path prefix, String registry, String packageSpec) {
         return Arrays.asList("install", "--global", "--prefix", prefix.toString(),
                 "--registry", registry, "--include=optional", packageSpec);
@@ -1234,12 +1218,11 @@ public final class NpmProviderRuntimeManager {
     private static final Comparator<String> VERSION_DESCENDING = (left, right) ->
             compareVersions(right, left);
 
-    private static int compareVersions(String left, String right) {
+    static int compareVersions(String left, String right) {
         String[] leftParts = left.split("[-+]", 2)[0].split("\\.");
         String[] rightParts = right.split("[-+]", 2)[0].split("\\.");
         for (int i = 0; i < 3; i++) {
-            int comparison = Integer.compare(Integer.parseInt(leftParts[i]),
-                    Integer.parseInt(rightParts[i]));
+            int comparison = new BigInteger(leftParts[i]).compareTo(new BigInteger(rightParts[i]));
             if (comparison != 0) return comparison;
         }
         boolean leftPre = left.contains("-");

@@ -302,7 +302,9 @@ public final class WeComChannelAdapter extends WebSocketListener implements Chan
         try {
             TalkToDispatcher.InboundDeliveryResult result = bridge.onEvent(new ChannelEvent(
                     config.getId(), msgId, userId, displayName, parsed.getMessageType(),
-                    parsed.getText(), parsed.getQuote(), parsed.getAttachments(), route));
+                    parsed.getText(), parsed.getQuote(), parsed.getAttachments(), route,
+                    "group".equals(chatType) ? firstNonBlank(WeComProtocol.string(body, "chatname"),
+                            WeComProtocol.string(body, "chat_name"), "企微群聊") : displayName));
             markDelivery(recordId, result);
             if (result.getStatus() == TalkToDispatcher.InboundDeliveryResult.Status.REJECTED
                     && result.getReason() != null
@@ -477,6 +479,12 @@ public final class WeComChannelAdapter extends WebSocketListener implements Chan
         return sendAndAwait(route.getRequestId(),
                 WeComProtocol.respondStream(route.getRequestId(), streamId, content, finish),
                 "progress", 1);
+    }
+
+    @Override
+    public ChannelSendResult sendMarkdownReply(ChannelReplyRoute route, String markdown) {
+        return sendAndAwait(route.getRequestId(),
+                WeComProtocol.respondMarkdown(route.getRequestId(), markdown), "passive", 1);
     }
 
     @Override

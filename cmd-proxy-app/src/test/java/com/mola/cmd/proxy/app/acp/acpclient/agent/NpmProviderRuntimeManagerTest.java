@@ -32,10 +32,35 @@ public class NpmProviderRuntimeManagerTest {
             NpmProviderRuntimeManager.getInstance();
 
     @Test
+    public void directCodexUsesOnlyTheSelectedNativeBinary() throws Exception {
+        Path root = temporaryFolder.newFolder().toPath();
+        NpmProviderRuntimeManager local = new NpmProviderRuntimeManager(root, TimeUnit.DAYS.toMillis(1));
+        for (String version : Arrays.asList("0.176.1","0.177.1")) {
+            Path home = local.runtimeHome(AgentProviderType.CODEX, version);
+            Path modules = home.resolve(File.separatorChar == '\\' ? "node_modules" : "lib/node_modules");
+            Path manifest = modules.resolve("@openai/codex/package.json");
+            Files.createDirectories(manifest.getParent());
+            Files.write(manifest, ("{\"version\":\"" + version + "\"}").getBytes(StandardCharsets.UTF_8));
+            Path executable = CodexNativeProvider.nativeBinary(modules);
+            Files.createDirectories(executable.getParent());
+            Files.createFile(executable).toFile().setExecutable(true);
+            com.mola.cmd.proxy.app.acp.AcpRobotParam r = new com.mola.cmd.proxy.app.acp.AcpRobotParam();
+            r.setProviderVersion(version);
+            Map<String,String> env = new LinkedHashMap<>();
+            try (AgentProvider.RuntimeLease lease = local.prepareRuntimeLaunch(AgentProviderType.CODEX,r,env)) {
+                assertEquals(executable.toString(),local.preparedCommand(env));
+            }
+        }
+        assertEquals(2,local.status(AgentProviderType.CODEX).getInstalledVersions().size());
+        assertTrue(local.status(AgentProviderType.CODEX_ACP).getInstalledVersions().isEmpty());
+    }
+
+    @Test
     public void managesOnlyProvidersThatHaveAnNpmDistribution() {
         assertTrue(manager.supports(AgentProviderType.OPENCODE));
         assertTrue(manager.supports(AgentProviderType.CLAUDE_AGENT_ACP));
         assertTrue(manager.supports(AgentProviderType.CODEX_ACP));
+        assertTrue(manager.supportsManagedInstall(AgentProviderType.CODEX));
         assertTrue(manager.supports(AgentProviderType.DEEPSEEK_HARNESS_ACP));
         assertFalse(manager.supports(AgentProviderType.KIRO_CLI));
         assertTrue(manager.supportsManagedInstall(AgentProviderType.CODEX_ACP));
@@ -74,6 +99,14 @@ public class NpmProviderRuntimeManagerTest {
                 assertTrue(expected.getMessage().contains("exact provider version"));
             }
         }
+    }
+
+    @Test
+    public void comparesTimestampSizedVersionComponentsWithoutOverflow() {
+        assertTrue(NpmProviderRuntimeManager.compareVersions("0.1.2504161551", "0.1.2147483647") > 0);
+        assertTrue(NpmProviderRuntimeManager.compareVersions("0.1.2504161551", "0.2.0") < 0);
+        assertTrue(NpmProviderRuntimeManager.compareVersions("0.1.99999999999999999999", "0.1.2504161551") > 0);
+        assertTrue(NpmProviderRuntimeManager.compareVersions("0.1.2504161551", "0.1.2504161551-beta") > 0);
     }
 
     @Test

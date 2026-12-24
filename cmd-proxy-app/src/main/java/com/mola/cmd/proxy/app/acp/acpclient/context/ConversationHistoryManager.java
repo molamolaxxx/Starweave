@@ -167,6 +167,8 @@ public class ConversationHistoryManager {
 
     /** turn 完成回调，用于每 N 轮触发记忆提取等外部逻辑 */
     private Runnable onTurnFlushed;
+    private boolean directMemoryRequest;
+    public boolean hasDirectMemoryRequest() { return directMemoryRequest; }
 
     /**
      * @param robotName 机器人名称，用于按 robot 隔离 session 存储
@@ -551,7 +553,13 @@ public class ConversationHistoryManager {
             Path turnFile = sessionDir.resolve(String.format("turn_%04d.json", turn));
 
             JsonArray array = new JsonArray();
+            directMemoryRequest = false;
             for (ContextMessage msg : currentTurn) {
+                if (msg.getUserOrigin() == ContextMessage.UserOrigin.USER && msg.getContent() != null) {
+                    String text = msg.getContent();
+                    directMemoryRequest |= text.contains("记住") || text.contains("忘记") || text.contains("删除记忆")
+                            || text.contains("修改记忆") || text.contains("固定记忆");
+                }
                 array.add(serializeMessage(msg));
             }
 
@@ -765,6 +773,49 @@ public class ConversationHistoryManager {
             result.addAll(currentTurn);
         }
         return Collections.unmodifiableList(result);
+    }
+
+    public synchronized String findLatestUiMessage(String sessionId, boolean includeLiveTurn,
+                                                   java.util.function.Function<ContextMessage, String> preview) {
+        if (includeLiveTurn) {
+            String result = latestMatch(new ArrayList<>(acceptedUiMessages.values()), preview);
+            if (result == null) result = latestMatch(currentTurn, preview);
+            if (result != null) return result;
+        }
+        if (sessionId == null) return null;
+        Path directory = sessionBaseDir.resolve(sessionId);
+        if (!Files.isDirectory(directory)) return null;
+        try (Stream<Path> files = Files.list(directory)) {
+            java.util.Iterator<Path> turns = files.filter(path -> {
+                String name = path.getFileName().toString();
+                return name.startsWith("turn_") && name.endsWith(".json");
+            }).sorted(Comparator.reverseOrder()).iterator();
+            while (turns.hasNext()) {
+                Path turn = turns.next();
+                try {
+                    JsonArray messages = JsonParser.parseString(new String(
+                            Files.readAllBytes(turn), StandardCharsets.UTF_8)).getAsJsonArray();
+                    for (int i = messages.size() - 1; i >= 0; i--) {
+                        String result = preview.apply(deserializeMessage(messages.get(i).getAsJsonObject()));
+                        if (result != null) return result;
+                    }
+                } catch (IOException | com.google.gson.JsonParseException | IllegalStateException e) {
+                    logger.warn("读取最新会话输入失败: {}", turn, e);
+                }
+            }
+        } catch (IOException e) {
+            logger.warn("遍历 session 目录失败: {}", directory, e);
+        }
+        return null;
+    }
+
+    private static String latestMatch(List<ContextMessage> messages,
+                                      java.util.function.Function<ContextMessage, String> preview) {
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            String match = preview.apply(messages.get(i));
+            if (match != null) return match;
+        }
+        return null;
     }
 
     private void ensureCurrentUiIdentities() {

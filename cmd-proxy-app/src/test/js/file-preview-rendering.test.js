@@ -58,6 +58,17 @@ test('Markdown code fences and session resource previews use the same highlighte
     assert.doesNotMatch(context.renderMarkdownDocument('---\ntitle: <img src=x onerror=alert(1)>\n---\n正文'), /<img/)
 })
 
+test('session file dialogs bound large text and render the preview as plain text', () => {
+    const file = {fileName: 'notes.md', content: '<b>' + 'a'.repeat(128 * 1024) + 'END'}
+    for (const formatted of [true, false]) {
+        const rendered = context.renderSessionResourceText(file, formatted)
+        assert.match(rendered, /^<pre class="resource-code">&lt;b&gt;/)
+        assert.match(rendered, /预览已截断/)
+        assert.doesNotMatch(rendered, /END|markdown-body/)
+    }
+    assert.match(context.renderSessionResourceText({fileName: 'notes.md', content: '# Title'}, true), /<h1>Title<\/h1>/)
+})
+
 test('mobile and desktop previews fit the viewport and keep code line positioning in both themes', async () => {
     const {chromium} = require('playwright')
     const browser = await chromium.launch({executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',

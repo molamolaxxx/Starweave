@@ -25,6 +25,17 @@ public interface AgentProvider {
     /** Optional alternate transport; null preserves the existing process launch path. */
     default com.mola.starweave.agent.transport.AcpTransport openTransport(AcpRobotParam robot, Map<String, String> environment) throws IOException { return null; }
 
+    /** Called after environment, proxy, executable and runtime lease have been resolved. */
+    default Process startPreparedProcess(ProcessBuilder builder, String workspace, AcpRobotParam robot)
+            throws IOException {
+        return builder.start();
+    }
+
+    /** True when authenticate returns only after login has completed. */
+    default boolean waitsForLoginCompletion() { return false; }
+
+    default boolean acceptsLocalMedia() { return false; }
+
     default boolean isInProcess() { return false; }
 
     /** Optional in-JVM ACP stream runtime. Null preserves the existing OS process path. */
@@ -220,7 +231,6 @@ public interface AgentProvider {
 
     /**
      * 根据 robot 配置返回额外的命令行参数。
-     * 如 Kiro CLI 通过 --model 参数指定模型。
      *
      * @param robotParam robot 配置，可能为 null
      * @return 额外参数列表，空列表表示无额外参数
@@ -287,6 +297,16 @@ public interface AgentProvider {
         return Collections.emptyMap();
     }
 
+    /** Model to apply before READY, using the standard config option first for providers that also support legacy model selection. */
+    default String getInitialSessionModel(AcpRobotParam robotParam) {
+        return null;
+    }
+
+    /** Identifies provider notifications that carry informational updates only. */
+    default boolean isInformationalNotification(JsonObject message) {
+        return false;
+    }
+
     /**
      * 是否需要将图片以 base64 image block 内嵌到 prompt 中。
      * 某些 agent 的 Read 工具不支持返回图片内容，需要在 prompt 层面直接传递。
@@ -339,6 +359,10 @@ public interface AgentProvider {
     /**
      * 权限请求的自动处理策略。既有 Provider 保持历史行为；高风险 Provider 可覆写安全默认值。
      */
+    default PermissionPolicy getPermissionPolicy(AcpRobotParam robotParam, JsonObject request) {
+        return getPermissionPolicy(robotParam);
+    }
+
     default PermissionPolicy getPermissionPolicy(AcpRobotParam robotParam) {
         String configured = robotParam != null ? robotParam.getPermissionPolicy() : null;
         return PermissionPolicy.fromString(configured, PermissionPolicy.ALLOW_ALWAYS);

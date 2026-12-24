@@ -1,7 +1,9 @@
 package com.mola.cmd.proxy.app.acp.configui;
 
-import com.mola.cmd.proxy.app.acp.registry.RegistryManager;
+import com.mola.cmd.proxy.app.acp.registry.RegistryConfigStore;
 import com.mola.cmd.proxy.app.acp.registry.RegistryEnvironmentAccess;
+import com.mola.cmd.proxy.app.acp.registry.RegistryManager;
+import com.mola.cmd.proxy.app.acp.registry.RemoteEnvironmentRegistry;
 import com.mola.cmd.proxy.app.acp.registry.model.RegistryConfig;
 import com.sun.net.httpserver.HttpServer;
 import okhttp3.*;
@@ -101,6 +103,53 @@ public class RegistryEnvironmentAccessHttpTest {
             browser.connectionPool().evictAll(); browser.dispatcher().executorService().shutdownNow();
         }
     }
+    @Test public void centerCanRemoveOfflineRegistrationAfterPasswordVerification() throws Exception {
+        java.nio.file.Path directory = temporary.newFolder("offline-environment").toPath();
+        RegistryConfigStore store = new RegistryConfigStore(directory);
+        RemoteEnvironmentRegistry entries = new RemoteEnvironmentRegistry(store);
+        String id = entries.register("old-node", "old-source", "旧环境").id;
+        RegistryConfig config = new RegistryConfig();
+        config.serverEnabled = true;
+        try (java.net.ServerSocket port = new java.net.ServerSocket(0)) { config.tunnelPort = port.getLocalPort(); }
+        RegistryEnvironmentAccess.setPassword(config, "center-test-password");
+        store.save(config);
+        ConfigUiServer center = new ConfigUiServer(0, () -> { }, ignored -> { }) {
+            @Override RegistryManager createRegistryManager(int boundPort) throws IOException {
+                return new RegistryManager(directory, boundPort, "offline-removal-test");
+            }
+        };
+        OkHttpClient browser = new OkHttpClient();
+        center.start();
+        try {
+            String base = "http://127.0.0.1:" + center.getBoundPort();
+            Request list = new Request.Builder().url(base + "/api/instances").build();
+            try (Response response = browser.newCall(list).execute()) {
+                String body = response.body().string();
+                assertTrue(body.contains(id));
+                assertTrue(body.contains("\"removable\":true"));
+            }
+            Request remove = new Request.Builder().url(base + "/api/registry/environments/remove")
+                    .header("Origin", base)
+                    .post(RequestBody.create(MediaType.parse("application/json"), "{\"environmentId\":\"" + id + "\"}")).build();
+            try (Response response = browser.newCall(remove).execute()) { assertEquals(401, response.code()); }
+            Request access = login(base, "center-test-password").newBuilder().url(base + "/api/registry/access").build();
+            String cookie;
+            try (Response response = browser.newCall(access).execute()) {
+                assertEquals(200, response.code());
+                cookie = response.header("Set-Cookie").split(";", 2)[0];
+            }
+            remove = remove.newBuilder().header("Cookie", cookie).build();
+            try (Response response = browser.newCall(remove.newBuilder().header("Origin", "https://foreign.invalid").build()).execute()) {
+                assertEquals(403, response.code());
+            }
+            try (Response response = browser.newCall(remove).execute()) { assertEquals(200, response.code()); }
+            try (Response response = browser.newCall(list).execute()) { assertFalse(response.body().string().contains(id)); }
+        } finally {
+            center.stop();
+            browser.connectionPool().evictAll(); browser.dispatcher().executorService().shutdownNow();
+        }
+    }
+
     private Request login(String base, String password) {
         return new Request.Builder().url(base + "/api/registry/access?instance=remote-test").header("Origin", base)
                 .post(RequestBody.create(MediaType.parse("application/json"), "{\"password\":\"" + password + "\"}")).build();

@@ -1,14 +1,14 @@
 # 内嵌引擎 · 星核（StarCore）
 
 `starweave-agent` 是 Pi 0.75.3 的最小 Java 8 行为移植。目标是承接 Starweave
-当前内嵌 Pi 的会话、模型、工具、MCP、Skills 和压缩契约，不包含外部应用注册 SDK、
+Pi 的会话、模型、工具、MCP、Skills 和压缩契约，不包含外部应用注册 SDK、
 远程 ACP 服务、Pi TUI、Web UI、扩展和包管理器，也不引入第三方 Agent 框架。
 
 ## 使用
 
 新建智能体默认选择 **内嵌引擎 · 星核**（`JAVA_PI_ACP`），已有智能体也可在「运行引擎」中切换。填写模型、
 API 地址及独立 API Key，沿用 `embeddedPi` 配置、stateId、代理和上下文预算。
-原来的 `EMBEDDED_PI_ACP` 仍可选，便于对照和回退；编辑和复制智能体保留原引擎选择。
+旧配置中的 `EMBEDDED_PI_ACP` 自动按 Java 星核运行，保存配置时更新为 `JAVA_PI_ACP`。
 
 Java 路径不检查、下载或启动 Node，不启动独立 Java Agent 进程，也不监听新端口。
 业务工具中的 Shell 和 stdio MCP 仍按工具的含义启动相应子进程。
@@ -65,21 +65,20 @@ $CMD_PROXY_HOME/agents/<stateId>/embedded-pi/
 
 Java load 找不到自身快照时，可读取原 Pi JSONL 的当前父链、消息、模型和最近压缩摘要，
 转换后另存 Java 快照，不覆盖原文件。取消或崩溃遗留的缺失工具结果在恢复时补齐失败记录。
-Java 产生的后续历史不会写回 Node Pi，所以切回原 Pi 不会获得 Java 期间的新消息。
-此导入针对当前捆绑 Pi v3 JSONL；不承诺所有历史 Pi 版本或插件自定义消息兼容。
+导入支持原内嵌 Pi 使用的 v3 JSONL 格式。
 
 ## 验证与构建
 
 ```bash
 mvn -f starweave-agent/pom.xml install
 mvn -pl cmd-proxy-app -Dtest=JavaPiClientTest test
-node cmd-proxy-app/src/test/js/embedded-pi-browser-test.js
+node cmd-proxy-app/src/test/js/starcore-browser-test.js
 mvn -pl cmd-proxy-app -DskipTests package
 ```
 
 模块测试使用本机模拟 OpenAI/MCP，不需要真实 Key、Node 或外部模型服务。
 覆盖真实 ACP 字节流、三种 MCP、文件差异、权限、图片、恢复、压缩、长输出和取消。
-配置页浏览器测试覆盖两种 Pi 的桌面/移动端配置保存、预算和切换。
+配置页浏览器测试覆盖星核的桌面和移动端配置保存、预算和引擎切换。
 跨平台 CI 配置独立运行模块测试；源码支持与实际 Windows/macOS 验收须分别记录。
 
 上游版本、范围和 MIT 声明随模块 JAR 放入 `META-INF`。

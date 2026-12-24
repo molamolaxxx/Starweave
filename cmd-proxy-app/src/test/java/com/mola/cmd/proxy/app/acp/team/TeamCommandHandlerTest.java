@@ -176,11 +176,11 @@ public class TeamCommandHandlerTest {
     public void mixedFragmentPersistsLocalMembersAndGlobalRoster() throws Exception {
         Fixture fixture = fixture();
         AcpRobotParam shared = robot("Remote Robot");
-        shared.setTeamSharedWithChatterIds(Collections.singletonList("owner-1"));
+        shared.setSharedWithInstanceIds(Collections.singletonList("1"));
         String group = TeamSharedSourceIds.groupId("instance-b", "acp-Remote_Robot");
         fixture.sources.put(group, shared);
         String payload = "{\"schemaVersion\":\"1\",\"requestId\":\"mixed-1\","
-                + "\"teamId\":\"mixed-team\",\"ownerChatterId\":\"owner-1\","
+                + "\"teamId\":\"mixed-team\",\"ownerChatterId\":\"starweave-1\","
                 + "\"name\":\"Mixed\",\"mixedPlacement\":true,"
                 + "\"members\":[{\"teamMemberId\":\"remote-1\","
                 + "\"sourceRobotId\":\"acp-Remote_Robot\",\"sourceGroupId\":\""
@@ -205,7 +205,7 @@ public class TeamCommandHandlerTest {
         String group = TeamSharedSourceIds.groupId("instance-b", "acp-Remote_Robot");
         fixture.sources.put(group, shared);
         String payload = "{\"schemaVersion\":\"1\",\"requestId\":\"mixed-1\","
-                + "\"teamId\":\"mixed-team\",\"ownerChatterId\":\"owner-1\","
+                + "\"teamId\":\"mixed-team\",\"ownerChatterId\":\"starweave-1\","
                 + "\"name\":\"Mixed\",\"mixedPlacement\":true,"
                 + "\"members\":[{\"teamMemberId\":\"remote-1\","
                 + "\"sourceRobotId\":\"acp-Remote_Robot\",\"sourceGroupId\":\""

@@ -22,6 +22,21 @@ public final class ObservationManager implements AutoCloseable {
 
     public interface Delivery {
         boolean send(String prompt) throws Exception;
+
+        default boolean send(String prompt, String name, String summary) throws Exception {
+            return send(prompt);
+        }
+    }
+
+    @FunctionalInterface
+    public interface PreviewDelivery extends Delivery {
+        @Override
+        boolean send(String prompt, String name, String summary) throws Exception;
+
+        @Override
+        default boolean send(String prompt) throws Exception {
+            return send(prompt, null, null);
+        }
     }
 
     private static final class Target {
@@ -309,7 +324,13 @@ public final class ObservationManager implements AutoCloseable {
                 }
             }
             if (batch.isEmpty()) return;
-            boolean accepted = target.delivery.send(prompt(batch));
+            JsonObject latestInput = batch.get(batch.size() - 1);
+            String summary = text(latestInput, "after").trim();
+            if (summary.length() > 80 || summary.matches("(?s).*[\\r\\n].*")
+                    || summary.startsWith("{") || summary.startsWith("[") || summary.startsWith("<")) {
+                summary = "";
+            }
+            boolean accepted = target.delivery.send(prompt(batch), text(latestInput, "channelName"), summary);
             synchronized (this) {
                 for (JsonObject event : batch) {
                     JsonObject latest = event(text(event, "channelId"), text(event, "id"), owner);

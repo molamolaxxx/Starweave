@@ -9,7 +9,7 @@ import static org.junit.Assert.*;
 public class MemoryAcpClientEmbeddedPiTest {
     @Test public void memoryModelOverrideRetainsIndependentPiConnectionAndState() throws Exception {
         AcpRobotParam robot = new AcpRobotParam(); robot.setName("Pi"); robot.setWorkDir("/isolated workspace");
-        robot.setAgentProvider("EMBEDDED_PI_ACP"); robot.setModel("main-model");
+        robot.setAgentProvider("JAVA_PI_ACP"); robot.setModel("main-model");
         EmbeddedPiConfig config = new EmbeddedPiConfig(); config.setStateId("pi-state"); config.setApiKey("test-key"); robot.setEmbeddedPi(config);
         Method method = MemoryAcpClient.class.getDeclaredMethod("buildEffectiveParam", AcpRobotParam.class, String.class); method.setAccessible(true);
         AcpRobotParam effective = (AcpRobotParam) method.invoke(null, robot, "memory-model");

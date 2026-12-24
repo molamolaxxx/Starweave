@@ -71,6 +71,23 @@ public class NettyRegistryIntegrationTest {
             settings=new JSONObject();settings.put("clientEnabled",false);local.configure(settings);
             await(()->!center.environments().get(0).online,5000,()->"still online");
             try{center.resolve(id);fail("offline environment resolved");}catch(IllegalStateException expected){}
+
+            local.close();
+            local = new RegistryManager(temporary.newFolder("replacement").toPath(), localHttp.getAddress().getPort(), "replacement");
+            local.start(500);
+            settings = new JSONObject();
+            settings.put("clientEnabled", true);
+            settings.put("centerUrl", baseUrl());
+            settings.put("displayName", "我的电脑");
+            local.configure(settings);
+            await(() -> "REGISTERED".equals(local.settings().getString("clientStatus")), 60_000,
+                    () -> local.settings().toJSONString());
+            assertEquals(1, center.environments().size());
+            assertEquals("replacement", center.environments().get(0).sourceInstanceId);
+            String replacementId = center.environments().get(0).instanceId;
+            assertNotEquals(id, replacementId);
+            assertEquals(0, center.resolve(id));
+            checkDownload(replacementId);
         } catch (Throwable failure) {
             System.err.println("Identity diagnostic: " + identityDiagnostic());
             throw failure;

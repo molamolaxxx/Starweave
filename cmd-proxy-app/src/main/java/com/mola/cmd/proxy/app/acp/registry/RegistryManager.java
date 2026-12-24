@@ -1,6 +1,7 @@
 package com.mola.cmd.proxy.app.acp.registry;
 
 import com.alibaba.fastjson.JSON;
+import com.alibaba.fastjson.JSONException;
 import com.mola.cmd.proxy.app.utils.ConfigVersion;
 import com.alibaba.fastjson.JSONObject;
 import com.mola.cmd.proxy.app.acp.common.InstanceRegistry;
@@ -49,7 +50,11 @@ public final class RegistryManager implements AutoCloseable {
         Runtime.getRuntime().addShutdownHook(shutdownHook);
         worker.scheduleWithFixedDelay(this::tickSafely, 0, intervalMillis, TimeUnit.MILLISECONDS);
     }
-    public List<InstanceRegistry.InstanceInfo> environments() { return environments.list(); }
+    public List<InstanceRegistry.InstanceInfo> environments() {
+        List<InstanceRegistry.InstanceInfo> result = environments.list();
+        if (isCenterEnabled()) for (InstanceRegistry.InstanceInfo info : result) info.removable = !info.online;
+        return result;
+    }
     public int resolve(String instanceId) { return environments.resolve(instanceId); }
     public boolean isCenterEnabled() { return config.serverEnabled; }
     public String localInstanceId() { return localInstanceId; }
@@ -165,6 +170,10 @@ public final class RegistryManager implements AutoCloseable {
     public void handleControl(HttpExchange exchange) throws IOException {
         String path = exchange.getRequestURI().getPath();
         String action = path.substring("/api/registry/".length());
+        if ("environments/remove".equals(action)) {
+            handleRemoveEnvironment(exchange);
+            return;
+        }
         try {
             if ("identity".equals(action)) {
                 if (!"GET".equals(exchange.getRequestMethod())) { respond(exchange, 405, error("Method Not Allowed")); return; }
@@ -196,9 +205,37 @@ public final class RegistryManager implements AutoCloseable {
                 result.put("online", entry.online);
             } else { environments.unregister(input.getString("environmentId"), input.getString("lease")); result.put("success", true); }
             respond(exchange, 200, result);
-        } catch (IllegalArgumentException e) { respond(exchange, 400, error(e.getMessage())); }
+        } catch (RemoteEnvironmentRegistry.NameConflict e) { respond(exchange, 409, error(e.getMessage())); }
+        catch (IllegalArgumentException e) { respond(exchange, 400, error(e.getMessage())); }
         catch (IOException e) { respond(exchange, 503, error("注册服务请求失败")); }
     }
+    private void handleRemoveEnvironment(HttpExchange exchange) throws IOException {
+        if (!"POST".equals(exchange.getRequestMethod())) {
+            respond(exchange, 405, error("此操作不受支持")); return;
+        }
+        if (!RegistryEnvironmentAccess.sameOrigin(exchange)) {
+            respond(exchange, 403, error("请从中心管理页面移除环境")); return;
+        }
+        if (!allowEnvironmentAccess(exchange)) return;
+        try {
+            JSONObject input = JSON.parseObject(RegistryClient.read(exchange.getRequestBody()));
+            removeOfflineEnvironment(input == null ? null : input.getString("environmentId"));
+        } catch (JSONException | IllegalArgumentException e) {
+            respond(exchange, 400, error("无效的远程环境标识")); return;
+        } catch (IllegalStateException e) {
+            respond(exchange, 409, error(e.getMessage())); return;
+        } catch (IOException e) {
+            respond(exchange, 503, error("移除环境失败，请重试")); return;
+        }
+        JSONObject result = new JSONObject(); result.put("success", true);
+        respond(exchange, 200, result);
+    }
+
+    private synchronized void removeOfflineEnvironment(String id) throws IOException {
+        if (closed.get() || !config.serverEnabled) throw new IllegalStateException("注册中心未启用");
+        environments.removeOffline(id);
+    }
+
     public void handleAdmin(HttpExchange exchange) throws IOException {
         try {
             String path = exchange.getRequestURI().getPath();

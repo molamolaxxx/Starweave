@@ -239,6 +239,7 @@ public final class ChannelConfigFileStore {
             com.mola.cmd.proxy.app.acp.remote.RemoteAcpManager.validateSave(submitted, previous);
             JSONArray channels = submitted.getJSONArray("channels");
             com.mola.cmd.proxy.app.acp.acpclient.agent.EmbeddedPiConfigStore.merge(submitted, previous, secretMask);
+            com.mola.cmd.proxy.app.acp.memory.MemoryEmbeddingSettings.merge(submitted, previous);
             JSONArray oldChannels = previous.getJSONArray("channels");
             if (channels != null) {
                 for (int i = 0; i < channels.size(); i++) {

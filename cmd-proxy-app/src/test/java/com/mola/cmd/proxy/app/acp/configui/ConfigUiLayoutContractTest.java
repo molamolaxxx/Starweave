@@ -306,7 +306,7 @@ public class ConfigUiLayoutContractTest {
         assertTrue(html.contains("function mergeTeamSessionMembers("));
         assertTrue(html.contains("function sendTeamSessionMessage("));
         assertTrue(html.contains("var ready=isAgentOperable(member.state),retry=member.state==='ERROR',busy=member.state==='BUSY',canSend=ready"));
-        assertTrue(html.contains("队长模式：用户可选择任意成员继续其独立 ACP 会话"));
+        assertTrue(html.contains("选择成员查看会话"));
         assertFalse(html.contains("队长模式下普通队员会话仅供查看"));
         assertFalse(html.contains("队长模式下附件只能发送给队长"));
         assertFalse(html.contains("队长模式下新消息只能发送给队长"));
@@ -385,8 +385,8 @@ public class ConfigUiLayoutContractTest {
     public void presentsLatestAsABackgroundMaintainedMovingVersion() throws Exception {
         String html = loadConfigUi();
 
-        assertTrue(html.contains("自动跟随 latest"));
-        assertTrue(html.contains("后台每 6 小时检查并准备 latest"));
+        assertTrue(html.contains("自动更新至最新版"));
+        assertTrue(html.contains("指定版本后不再自动更新"));
         assertTrue(html.contains("下次启动智能体时生效"));
         assertTrue(html.contains("catalog.distTags&&catalog.distTags.latest"));
     }
@@ -470,7 +470,7 @@ public class ConfigUiLayoutContractTest {
     }
 
     @Test
-    public void keepsEnableControlAndAllowsSelfSubAgentAndRemoteContactInput() throws Exception {
+    public void keepsEnableControlAndUsesEnvironmentGrantsForRemoteContacts() throws Exception {
         String html = loadConfigUi();
 
         assertTrue(html.contains("class=\"agent-enable-control\">'+toggle+"));
@@ -479,8 +479,8 @@ public class ConfigUiLayoutContractTest {
         assertTrue(html.contains("aria-label=\"选择子智能体\""));
         assertTrue(html.contains("configuredRobotOptions(s.name||'',true)"));
         assertTrue(html.contains("可以选择当前智能体，以创建 self-fork"));
-        assertTrue(html.contains("aria-label=\"远程联系人智能体名称\""));
-        assertTrue(html.contains("placeholder=\"输入远程智能体名称\""));
+        assertTrue(html.contains("dSharedEnvironments"));
+        assertFalse(html.contains("目标ChatterId"));
         assertTrue(html.contains("aria-label=\"选择联系人智能体\""));
         assertTrue(html.contains("configuredRobotOptions(s.name||'')"));
         assertTrue(html.contains("openRobotDialog('+i+',\\'copy\\')"));
@@ -516,6 +516,8 @@ public class ConfigUiLayoutContractTest {
         String html = loadConfigUi();
 
         assertTrue(html.contains("id=\"dProviderVersion\""));
+        assertTrue(html.contains("完全访问（高风险）"));
+        assertFalse(html.contains("与 Codex · ACP 默认一致"));
         assertTrue(html.contains("id=\"providerInstallBtn\""));
         assertTrue(html.contains("id=\"providerInstallBar\""));
         assertTrue(html.contains("function isNpmProvider(provider)"));
@@ -546,8 +548,8 @@ public class ConfigUiLayoutContractTest {
         assertTrue(html.contains("function loadRobotModels(force)"));
         assertTrue(html.contains("function rememberRobotModels(robot)"));
         assertTrue(html.contains("/api/provider-models"));
-        assertTrue(html.contains("新建时尝试从当前引擎模型目录选择小模型"));
-        assertTrue(html.contains("留空则沿用主模型"));
+        assertTrue(html.contains("robotMemoryModelAutoValue=selectSmallMemoryModel(models)"));
+        assertTrue(html.contains("留空使用主模型"));
         assertTrue(html.contains("await rememberRobotModels(robot)"));
     }
 

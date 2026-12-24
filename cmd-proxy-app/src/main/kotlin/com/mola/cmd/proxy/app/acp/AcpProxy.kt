@@ -16,6 +16,7 @@ import com.mola.cmd.proxy.app.acp.memory.MemoryManager
 import com.mola.cmd.proxy.app.acp.memory.MemoryManagerRegistry
 import com.mola.cmd.proxy.app.acp.memory.PendingMemoryExtractionRecovery
 import com.mola.cmd.proxy.app.acp.memory.model.MemoryConfig
+import com.mola.cmd.proxy.app.acp.observation.ObservationManager
 import com.mola.cmd.proxy.app.acp.subagent.SubAgentContextInjector
 import com.mola.cmd.proxy.app.acp.subagent.SubAgentDispatcher
 import com.mola.cmd.proxy.app.acp.schedule.ScheduleTaskManager
@@ -96,9 +97,11 @@ object AcpProxy {
     }
 
     @JvmStatic
-    fun memoryDreamStatus(robotName: String): Map<String, Boolean> {
+    fun memoryDreamStatus(robotName: String): Map<String, Any> {
         val owner = memoryDreamOwner(robotName)
+        val health = owner?.let { it.first.health(it.second) }
         return mapOf(
+            "health" to (health ?: emptyMap<String, Any>()),
             "available" to (owner?.first?.canDream() ?: false),
             "running" to (owner?.let { it.first.isDreaming(it.second) } ?: false)
         )
@@ -346,17 +349,39 @@ object AcpProxy {
                 // Enables local same-surface routing when no MolaChat MAIN slot
                 // has already claimed this robot name. Full multi-surface routing
                 // remains tracked separately by SW-604.
-                robotToGroupIdMap.putIfAbsent(robot.name, groupId)
+                if (starweaveSessionManager?.isReplicaGroup(groupId) == true) {
+                    globalRobotRegistry[robot.name] = robot
+                } else {
+                    robotToGroupIdMap.putIfAbsent(robot.name, groupId)
+                }
                 robotToGroupIdMap["STARWEAVE:${robot.name}"] = groupId
                 robotToGroupIdMap[
                     "STARWEAVE:${StarweaveIdentity.ownerId(CmdProxyHome.instanceId())}:${robot.name}"
                 ] = groupId
-                globalGroupRobotRegistry[groupId] = robot
+                if (starweaveSessionManager?.isReplicaGroup(groupId) != true) {
+                    globalGroupRobotRegistry[groupId] = robot
+                }
                 taskRobotRegistry[groupId] = robot
-            }
+            },
+            { configuredRobotRegistry.values }
         )
+        starweaveSessionManager!!.onReplicaDeleted { groupId ->
+            val robot = taskRobotRegistry.remove(groupId)
+            globalGroupRobotRegistry.remove(groupId)
+            talkToDispatcher.removeInbox(groupId)
+            if (robot != null) {
+                val route = "STARWEAVE:${StarweaveIdentity.ownerId(CmdProxyHome.instanceId())}:${robot.name}"
+                if (robotToGroupIdMap.remove(route, groupId)) {
+                    robotToGroupIdMap.remove("STARWEAVE:${robot.name}", groupId)
+                    globalRobotRegistry.remove(robot.name, robot)
+                }
+            }
+        }
         talkToDispatcher.setStarweaveSessionStarter { robotName ->
             starweaveSessionManager!!.open(robotName)
+        }
+        talkToDispatcher.setStarweaveReplicaAddress { address ->
+            starweaveSessionManager?.hasReplicaAddress(address) == true
         }
         StarweaveSessionApiBridge.install(starweaveSessionManager!!)
         initializeTeamTransport()
@@ -386,14 +411,6 @@ object AcpProxy {
             acpSyncRobotsSnapshot.resultMap()
         }
 
-        // 注册 crossTalkTo callback 通道（建立到 MolaChat 的 RPC 连接）
-        CmdReceiver.register("crossTalkTo", "crossTalkTo") { param ->
-            // dummy handler：MolaChat 不会 send crossTalkTo 到 cmd-proxy
-            // 注册的目的是建立 RPC 连接，使 CmdReceiver.callback() 有可用的 consumer
-            mutableMapOf<String, String>("result" to "ok")
-        }
-
-        // 注册 cmdGroupList 维度的命令处理器
         registerGroupCommands(cmdGroupList)
 
         // 冷加载：并行启动所有 groupId 的 client
@@ -669,6 +686,10 @@ object AcpProxy {
         teamManager = manager
         com.mola.cmd.proxy.app.acp.team.coordinator.TeamCoordinationBridge.installParticipant(
             manager, java.util.function.Supplier { teamTransportDescriptor })
+        val mainDispatcher = talkToDispatcher
+        com.mola.cmd.proxy.app.acp.team.coordinator.TeamCoordinationBridge.participant().setMainReceiver { payload ->
+            mainDispatcher.receiveRemote(payload, CmdProxyHome.instanceId())
+        }
         var recovered = false
         try {
             val recoveredCount = manager.recoverPersistedDefinitions(
@@ -919,97 +940,6 @@ object AcpProxy {
                     params.cmdId, "INVALID_ARGUMENT", "invalid readTextFile request", false
                 ).toResultMap()
             }
-        }
-
-        CmdReceiver.register("crossTalkToCircuitOpen", groupIds, "关闭跨 Chatter 通信链（不触发 Agent）") { params ->
-            try {
-                val json = com.alibaba.fastjson.JSON.parseObject(params.cmdArgs[0])
-                val cascadeId = json.getString("cascadeId") ?: throw IllegalArgumentException("cascadeId required")
-                require(cascadeId.matches(Regex("[a-zA-Z0-9._-]{1,128}")))
-                val startedAt = json.getLongValue("cascadeStartedAt")
-                require(startedAt > 0 && startedAt <= System.currentTimeMillis() + 60_000L)
-                val targetGroup = robotToGroupIdMap[json.getString("targetRobotName")]
-                val client = targetGroup?.let { registry.getClient(it) }
-                    ?: throw IllegalArgumentException("target not active")
-                val trace = com.mola.cmd.proxy.app.acp.talkto.model.TalkToTrace(
-                    cascadeId, json.getString("messageId"), json.getString("parentMessageId"),
-                    json.getIntValue("depth"), startedAt
-                ).withCascadeIds(json.getString("cascadeIds")?.let {
-                    com.alibaba.fastjson.JSON.parseArray(it, String::class.java)
-                })
-                talkToDispatcher.openRemoteCircuit(client, trace, json.getString("reason") ?: "REMOTE_CIRCUIT_OPEN")
-                mapOf("success" to "true", "result" to "cascade closed without prompt")
-            } catch (e: Exception) {
-                mapOf("success" to "false", "result" to (e.message ?: "invalid circuit control"))
-            }
-        }
-
-        // 注册 crossTalkToDeliver 命令处理器（接收 MolaChat 转发的跨 chatter 消息）
-        CmdReceiver.register("crossTalkToDeliver", groupIds, "接收跨chatter的talkTo消息") { params ->
-            val resultMap = mutableMapOf<String, String>()
-            try {
-                val jsonStr = params.cmdArgs[0]
-                val json = com.alibaba.fastjson.JSON.parseObject(jsonStr)
-                val senderChatterId = json.getString("senderChatterId") ?: ""
-                val senderRobotName = json.getString("senderRobotName") ?: ""
-                val targetRobotName = json.getString("targetRobotName") ?: ""
-                val content = json.getString("content") ?: ""
-                val depth = json.getIntValue("depth")
-                val cascadeId = json.getString("cascadeId")
-                // Legacy gateways forwarded the sender request depth and receivers incremented it.
-                // New gateways forward the server-owned message hop directly.
-                val receivedHop = if (cascadeId.isNullOrBlank()) depth + 1 else depth
-                val trace = com.mola.cmd.proxy.app.acp.talkto.model.TalkToTrace(
-                    cascadeId,
-                    json.getString("messageId"),
-                    json.getString("parentMessageId"),
-                    receivedHop,
-                    json.getLongValue("cascadeStartedAt")
-                ).withCascadeIds(json.getString("cascadeIds")?.let {
-                    com.alibaba.fastjson.JSON.parseArray(it, String::class.java)
-                })
-                val authPrincipalId = json.getString("authPrincipalId")
-                val authContext = if (authPrincipalId.isNullOrBlank()) null else
-                    com.mola.cmd.proxy.app.acp.mcpauth.AuthPrincipalContext(
-                        authPrincipalId,
-                        json.getString("authPrincipalName") ?: "",
-                        json.getString("authSourceType") ?: "CHANNEL",
-                        json.getString("authSourceId") ?: "")
-
-                val targetGroupId = robotToGroupIdMap[targetRobotName]
-                val targetClient = if (targetGroupId != null) registry.getClient(targetGroupId) else null
-                val targetRobot = targetClient?.robotParam
-
-                if (targetClient == null || targetRobot == null) {
-                    log.warn("crossTalkToDeliver 目标不存在: targetRobotName={}", targetRobotName)
-                    resultMap["result"] = "目标 robot '$targetRobotName' 不存在或未启动"
-                    resultMap["success"] = "false"
-                    return@register resultMap
-                }
-
-                val senderFullName = "$senderChatterId:$senderRobotName"
-                val message = com.mola.cmd.proxy.app.acp.talkto.model.TalkToMessage(
-                    senderFullName, content, trace.hopCount, emptyList(), authContext, trace
-                )
-
-                val delivery = talkToDispatcher.deliverInbound(targetGroupId, targetClient, message)
-                resultMap["result"] = when (delivery.status) {
-                    com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher.InboundDeliveryResult.Status.DIRECT -> "已直接投递"
-                    com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher.InboundDeliveryResult.Status.QUEUED -> if (delivery.isInterruptRequested)
-                        "消息已放入 inbox，已请求停止当前轮次，等待处理" else "目标忙碌，已放入 inbox"
-                    else -> delivery.reason ?: "投递被拒绝"
-                }
-                resultMap["success"] = (delivery.status !=
-                    com.mola.cmd.proxy.app.acp.talkto.TalkToDispatcher.InboundDeliveryResult.Status.REJECTED).toString()
-                log.info("crossTalkToDeliver: {}:{} → {}, status={}, cascadeId={}",
-                    senderChatterId, senderRobotName, targetRobot.name, delivery.status,
-                    trace.cascadeId)
-            } catch (e: Exception) {
-                log.error("crossTalkToDeliver 处理失败", e)
-                resultMap["result"] = "处理异常: ${e.message}"
-                resultMap["success"] = "false"
-            }
-            resultMap
         }
 
         CmdReceiver.register("acpCancelPrompt", groupIds, "取消ACP当前正在进行的prompt turn，groupId必填") { params ->
@@ -1264,6 +1194,20 @@ object AcpProxy {
             resultMap
         }
 
+        CmdReceiver.register("acpMemoryPin", groupIds, "固定或取消固定，需 groupId、memoryId、pinned") { params ->
+            val result = runCatching {
+                val input = JSON.parse(params.cmdArgs[0]) as JSONObject
+                val group = requireNotNull(input.getString("groupId"))
+                val id = requireNotNull(input.getString("memoryId"))
+                val pinned = input["pinned"] as? Boolean ?: error("pinned 必须为布尔值")
+                val manager = memoryManagers.get(group).orElse(null) ?: error("未启用记忆")
+                val client = registry.getClient(group) ?: error("会话不存在")
+                manager.setPinned(client.workspacePath, id, pinned)
+                if (pinned) "已固定" else "已取消固定"
+            }
+            mutableMapOf("result" to result.getOrElse { "操作失败: ${it.message}" })
+        }
+
         CmdReceiver.register("acpMemoryDelete", groupIds, "删除指定记忆，groupId和memoryId必填") { params ->
             val resultMap = mutableMapOf<String, String>()
             try {
@@ -1297,32 +1241,8 @@ object AcpProxy {
             resultMap
         }
 
-        CmdReceiver.register("acpMemoryClean", groupIds, "清理过期记忆，groupId必填") { params ->
-            val resultMap = mutableMapOf<String, String>()
-            try {
-                val param: JSONObject = JSON.parse(params.cmdArgs[0]) as JSONObject
-                val groupId = param.getString("groupId")
-                if (groupId.isNullOrBlank()) {
-                    resultMap["result"] = "groupId不能为空"
-                    return@register resultMap
-                }
-                val mgr = memoryManagers.get(groupId).orElse(null)
-                if (mgr == null) {
-                    resultMap["result"] = "该 robot 未启用记忆系统"
-                    return@register resultMap
-                }
-                val client = registry.getClient(groupId)
-                if (client == null) {
-                    resultMap["result"] = "会话不存在"
-                    return@register resultMap
-                }
-                val count = mgr.cleanExpiredMemories(client.workspacePath)
-                resultMap["result"] = "已清理 $count 条过期记忆"
-            } catch (e: Exception) {
-                log.error("acpMemoryClean 失败", e)
-                resultMap["result"] = "清理记忆失败: ${e.message}"
-            }
-            resultMap
+        CmdReceiver.register("acpMemoryClean", groupIds, "已取消按时间清理记忆") {
+            mutableMapOf("result" to "统一记忆库不再按时间清理，未修改任何记忆")
         }
 
         CmdReceiver.register("acpMemoryDream", groupIds, "手动触发记忆整理（Memory Dream），groupId必填") { params ->
@@ -1450,8 +1370,8 @@ object AcpProxy {
 
         val turnCount = AtomicInteger(0)
         client.historyManager.setOnTurnFlushed {
-            if (turnCount.incrementAndGet() % interval == 0) {
-                log.info("每 {} 轮触发记忆提取, groupId={}", interval, client.groupId)
+            if (turnCount.incrementAndGet() % interval == 0 || client.historyManager.hasDirectMemoryRequest()) {
+                log.info("触发记忆提取, groupId={}", client.groupId)
                 memoryManager.submitExtract(
                     client.currentHistoryReference(),
                     client.workspacePath,
@@ -1577,12 +1497,14 @@ object AcpProxy {
                 configuredRobotRegistry[robot.name]?.let {
                     it.isEnabled && it.isObservationEnabled && !it.isOnlySubAgent && !it.isOnlyTeamMember
                 } ?: false
-            }, if (robot.agentProvider == com.mola.cmd.proxy.app.acp.remote.RemoteAcpManager.PROVIDER) robot.name else null) { prompt ->
-                if (registry.getClient(identity.logicalId) == null) {
-                    checkNotNull(starweaveSessionManager).open(robot.name)
-                }
-                registry.sendObservation(identity.logicalId, prompt)
-            }
+            }, if (robot.agentProvider == com.mola.cmd.proxy.app.acp.remote.RemoteAcpManager.PROVIDER) robot.name else null,
+                ObservationManager.PreviewDelivery { prompt, name, summary ->
+                    if (registry.getClient(identity.logicalId) == null) {
+                        checkNotNull(starweaveSessionManager).open(robot.name)
+                    }
+                    registry.sendObservation(identity.logicalId, prompt, name, summary)
+                })
+
         }
     }
 
@@ -1623,10 +1545,11 @@ object AcpProxy {
             client.clientIdentity.ownerId ?: client.clientIdentity.logicalId,
             client.clientIdentity.surface, client.clientIdentity.logicalId,
             robot?.name ?: context.featureOwnerKey)
-        client.setObservationSupport(observationManager, observationOwner) { prompt ->
-            if (observationOwner.isTeam) teamManager?.sendObservation(observationOwner, prompt) ?: false
-            else registry.sendObservation(context.sourceGroupId, prompt)
-        }
+        client.setObservationSupport(observationManager, observationOwner,
+            ObservationManager.PreviewDelivery { prompt, name, summary ->
+                if (observationOwner.isTeam) teamManager?.sendObservation(observationOwner, prompt) ?: false
+                else registry.sendObservation(context.sourceGroupId, prompt, name, summary)
+            })
         log.info("定时任务支持初始化完成, owner={}, scheduleEnabled={}",
             owner, robot?.isScheduleEnabled ?: true)
     }
@@ -1653,18 +1576,21 @@ object AcpProxy {
         val result = com.alibaba.fastjson.JSONArray()
         val instanceId = CmdProxyHome.instanceId()
         val clients = registry.snapshotClients()
-        fun addMain(robot: AcpRobotParam, owner: String, starweave: Boolean) {
+        fun addMain(robot: AcpRobotParam, owner: String, starweave: Boolean, replicaGroup: String? = null) {
             if (robot.isOnlySubAgent || robot.isOnlyTeamMember) return
-            val logicalId = if (starweave) StarweaveIdentity.groupId(instanceId, robot.name) else mainGroupId(owner, robot.name)
+            val logicalId = replicaGroup ?: if (starweave) StarweaveIdentity.groupId(instanceId, robot.name) else mainGroupId(owner, robot.name)
             val client = clients[logicalId]
             val row = JSONObject(true)
             row["instance_id"] = instanceId; row["visibility_surface"] = if (starweave) "STARWEAVE" else "MOLACHAT"
             row["owner_id"] = owner; row["logical_id"] = logicalId; row["scope"] = "main"
             row["agent_id"] = StarweaveIdentity.acpId(robot.name); row["agent"] = robot.name; row["display_name"] = robot.name
-            row["history_namespace"] = client?.queryNamespaceKey ?: if (starweave) StarweaveIdentity.historyNamespace(robot.name) else com.mola.cmd.proxy.app.acp.common.PathUtils.sanitizePath(robot.name)
+            row["description"] = robot.signature.orEmpty()
+            row["history_namespace"] = client?.queryNamespaceKey ?: if (replicaGroup != null) "starweave/$replicaGroup"
+                else if (starweave) StarweaveIdentity.historyNamespace(robot.name)
+                else com.mola.cmd.proxy.app.acp.common.PathUtils.sanitizePath(robot.name)
             row["enabled"] = robot.isEnabled
             val remote = robot.agentProvider == com.mola.cmd.proxy.app.acp.remote.RemoteAcpManager.PROVIDER
-            val connected = !remote || com.mola.cmd.proxy.app.acp.remote.RemoteAcpManager.online(robot.name)
+            val connected = !remote || com.mola.cmd.proxy.app.acp.remote.RemoteAcpManager.online(robot.runtimeSource().name)
             row["execution_location"] = if (remote) "REMOTE" else "LOCAL"
             row["connection_state"] = if (connected) "CONNECTED" else "DISCONNECTED"
             row["state"] = if (!connected) "UNKNOWN" else client?.state?.name ?: "NOT_STARTED"
@@ -1679,6 +1605,9 @@ object AcpProxy {
             addMain(robot, StarweaveIdentity.ownerId(instanceId), true)
             for (owner in activeChatterIds.sorted()) addMain(robot, owner, false)
         }
+        starweaveSessionManager?.replicaRobots()?.forEach { (groupId, robot) ->
+            addMain(robot, StarweaveIdentity.ownerId(instanceId), true, groupId)
+        }
         val manager = teamManager
         manager?.snapshotDefinitions()?.filter { !it.state.isTerminal }?.sortedBy { it.teamId }?.forEach { team ->
             team.members.sortedBy { it.teamMemberId }.forEach { member ->
@@ -1691,6 +1620,7 @@ object AcpProxy {
                 row["member_id"] = member.teamMemberId; row["is_captain"] = team.isCaptain(member.teamMemberId); row["team_state"] = team.state.name
                 row["history_namespace"] = client?.queryNamespaceKey ?: "team/${team.teamId}/${member.teamMemberId}"
                 val robot = configuredRobotRegistry[member.sourceRobotName]
+                row["description"] = member.remark?.takeUnless { it.isBlank() } ?: robot?.signature.orEmpty()
                 val remote = robot?.agentProvider == com.mola.cmd.proxy.app.acp.remote.RemoteAcpManager.PROVIDER
                 val connected = !remote || (robot != null && com.mola.cmd.proxy.app.acp.remote.RemoteAcpManager.online(robot.name))
                 row["execution_location"] = if (remote) "REMOTE" else "LOCAL"; row["connection_state"] = if (connected) "CONNECTED" else "DISCONNECTED"
@@ -1830,6 +1760,12 @@ object AcpProxy {
                     registry, manager)
             val promptSink = com.mola.cmd.proxy.app.acp.task.dispatch.LocalTaskPromptSink(
                 registry, manager, projector, service) { assignee ->
+                val groupId = assignee.getString("groupId")
+                val sessions = checkNotNull(starweaveSessionManager)
+                if (sessions.isReplicaGroup(groupId)) {
+                    sessions.openGroup(groupId)
+                    return@LocalTaskPromptSink
+                }
                 val robotName = assignee.getString("robotNameSnapshot")
                 val expectedGroup = StarweaveIdentity.identity(
                     CmdProxyHome.instanceId(), robotName).logicalId
@@ -1839,7 +1775,11 @@ object AcpProxy {
                 checkNotNull(starweaveSessionManager).open(robotName)
             }
             adapter = com.mola.cmd.proxy.app.acp.task.dispatch.LocalTaskDeliveryAdapter(
-                service, promptSink)
+                service, promptSink) { assignee ->
+                val groupId = assignee.getString("groupId")
+                val sessions = starweaveSessionManager
+                sessions != null && sessions.isReplicaGroup(groupId) && !sessions.isActiveReplica(groupId)
+            }
             val localAdapter = adapter
             val router = com.mola.cmd.proxy.app.acp.task.dispatch.TaskDeliveryRouter { assignee ->
                 val targetInstance = assignee?.getString("instanceId")?.trim().orEmpty()
@@ -2470,8 +2410,7 @@ object AcpProxy {
                     .replace("\u3000", "_")
                 val sharedGroup = TeamSharedSourceIds.groupId(
                     CmdProxyHome.instanceId(), sourceRobotId)
-                val grantedOwners = robot.teamSharedWithChatterIds.map { it.trim() }
-                    .filter { it.isNotEmpty() }.toSet()
+                val grantedOwners = robot.sharedWithInstanceIds.map { StarweaveIdentity.ownerId(it) }.toSet()
                 val fragmentOwners = definitions.filter { team ->
                     team.isMixedPlacement
                             && team.members.any { it.sourceGroupId == sharedGroup }
@@ -2482,7 +2421,7 @@ object AcpProxy {
                                     && team.members.any { it.sourceGroupId == sharedGroup }
                         }
                         linkedMapOf<String, Any>(
-                            "granteeOwnerChatterId" to owner,
+                            "granteeInstanceId" to owner.takeIf { StarweaveIdentity.isReservedOwner(it) }?.removePrefix(StarweaveIdentity.OWNER_PREFIX).orEmpty(),
                             "robotName" to robot.name,
                             "teamCount" to teams.size,
                             "memberCount" to teams.sumOf { team ->
@@ -2712,6 +2651,12 @@ object AcpProxy {
                 startupFailures.add("Starweave: ${e.message ?: e.javaClass.simpleName}")
             }
         }
+        try {
+            starweaveSessionManager?.refreshReplicas(runtimeRobotName.ifEmpty { robotName }, robotName)
+        } catch (e: Exception) {
+            log.warn("Starweave 副本刷新失败: robot={}", robotName, e)
+            startupFailures.add("Starweave replicas: ${e.message ?: e.javaClass.simpleName}")
+        }
         if (TeamSourceEligibility.isEligible(robot)) {
             try {
                 val refreshedMembers = teamManager?.refreshSourceRobot(acpId) ?: 0
@@ -2840,7 +2785,7 @@ object AcpProxy {
             .forEach { robot ->
                 val sourceRobotId = "acp-" + robot.name.replace(" ", "_")
                     .replace("\u3000", "_")
-                if (robot.teamSharedWithChatterIds.isNotEmpty()) {
+                if (robot.sharedWithInstanceIds.isNotEmpty()) {
                     globalGroupRobotRegistry[
                         TeamSharedSourceIds.groupId(instanceId, sourceRobotId)
                     ] = robot
@@ -2859,37 +2804,16 @@ object AcpProxy {
                 val sourceRobotId = "acp-" + robot.name.replace(" ", "_")
                     .replace("\u3000", "_")
                 val sourceGroupId = TeamSharedSourceIds.groupId(instanceId, sourceRobotId)
-                robot.teamSharedWithChatterIds.map { it.trim() }
+                robot.sharedWithInstanceIds.map { it.trim() }
                     .filter { it.isNotEmpty() }.distinct().sorted()
-                    .forEach { owner -> result.add(RemoteTeamMemberSourceDescriptor(
-                        owner, instanceId, sourceGroupId, sourceRobotId,
+                    .forEach { grantee -> result.add(RemoteTeamMemberSourceDescriptor(
+                        grantee, instanceId, sourceGroupId, sourceRobotId,
                         robot.name, robot.name, robot.avatar,
-                        ContactRemarkResolver.resolve(null, robot)
+                        ContactRemarkResolver.resolve(null, robot), robot.isOnlyTeamMember
                     )) }
             }
         return result
     }
 
-    /**
-     * 从 crossTalkToDeliver 命令参数中找到目标 client。
-     * MolaChat 通过 CmdSender.send(cmdName, targetGroupId, args) 路由到正确的 group，
-     * 但 CmdReceiver 的 handler 是按 cmdGroupList 注册的，需要从 groupRobotMap 中匹配。
-     */
-    private fun findClientForDelivery(
-        params: com.mola.cmd.proxy.client.param.CmdInvokeParam,
-        groupRobotMap: Map<String, AcpRobotParam>
-    ): AcpClient? {
-        // CmdReceiver 的 invoke 会通过 routeTag 路由到正确的 group
-        // 但 handler 内部无法直接获取 group 信息，需要通过 cmdArgs 中的信息反查
-        // 实际上 MolaChat send 时指定了 targetGroupId，RPC 框架会路由到对应 group 的 provider
-        // 这里遍历所有 client 找到匹配的（单 cmd-proxy 实例内 robot 数量有限，性能无问题）
-        for ((groupId, robot) in groupRobotMap) {
-            if (robot == null) continue
-            val client = registry.getClient(groupId) ?: continue
-            // 返回第一个匹配的 client（单 chatter 场景下每个 robot 只有一个 client）
-            return client
-        }
-        return null
-    }
 
 }

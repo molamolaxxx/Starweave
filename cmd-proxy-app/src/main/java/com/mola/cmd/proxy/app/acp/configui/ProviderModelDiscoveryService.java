@@ -93,12 +93,13 @@ public final class ProviderModelDiscoveryService {
             String provider, JSONObject request, boolean force) throws IOException {
         AgentProviderType type = AgentProviderType.fromString(provider);
         switch (type) {
-            case EMBEDDED_PI_ACP:
             case JAVA_PI_ACP:
             case REMOTE_STARCORE_ACP:
                 return discoverEmbeddedPi(request);
             case OPENCODE:
                 return discoverOpenCode(request, force);
+            case CODEX:
+                return com.mola.cmd.proxy.app.acp.acpclient.agent.CodexNativeProvider.discover(request);
             case CODEX_ACP:
                 return discoverOpenAi(request);
             case CLAUDE_AGENT_ACP:

@@ -65,6 +65,19 @@ public class WeComProtocolTest {
     }
 
     @Test
+    public void ordinaryMarkdownReplyUsesIncomingRequestWithoutCreatingAStream() {
+        JsonObject reply = JsonParser.parseString(WeComProtocol.respondMarkdown("incoming-req", "done"))
+                .getAsJsonObject();
+        JsonObject body = reply.getAsJsonObject("body");
+        assertEquals("aibot_respond_msg", reply.get("cmd").getAsString());
+        assertEquals("incoming-req", reply.getAsJsonObject("headers").get("req_id").getAsString());
+        assertEquals("markdown", body.get("msgtype").getAsString());
+        assertEquals("done", body.getAsJsonObject("markdown").get("content").getAsString());
+        assertFalse(body.has("stream"));
+        assertFalse(body.has("chatid"));
+    }
+
+    @Test
     public void cancellingProgressFinishesTheOriginalStreamWithEmptyContent() {
         WeComFrame running = WeComProtocol.parse(
                 WeComProtocol.respondStream("req-a", "stream-a", "正在处理", false));
